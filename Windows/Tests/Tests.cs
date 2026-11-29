@@ -17,7 +17,7 @@ namespace ClipBubble.Tests;
 
 /// A tiny runner with no test framework, so the repo stays dependency-free. Exit code is the number of failures.
 /// `--snapshots <dir>` renders the panel, peek and settings with the press-image data for a side-by-side with the Mac.
-static class Program
+static partial class Program
 {
     static readonly string Home = Path.Combine(Path.GetTempPath(), "clipbubble-tests-" + Guid.NewGuid().ToString("N").Substring(0, 8));
 
@@ -30,7 +30,7 @@ static class Program
         {
             if (args.Length == 2 && args[0] == "--snapshots") { Snapshots.Run(args[1]); return 0; }
             var failures = 0;
-            foreach (var (name, test) in All())
+            foreach (var (name, test) in All().Concat(ProTests()))
             {
                 try { Reset(); test(); Console.WriteLine("ok   " + name); }
                 catch (Exception e) { failures++; Console.WriteLine("FAIL " + name + "\n     " + e.Message); }
@@ -52,6 +52,9 @@ static class Program
         File.Delete(Path.Combine(Paths.Dir, "forgotten.json"));
         if (Directory.Exists(Mascots.Dir)) Directory.Delete(Mascots.Dir, true);
         Mascots.SetActive("blob");
+        // Lists show everything unless a test is about free ClipBubble (ProTests.cs).
+        Tier.Set(true);
+        ProStore.Shared = null;
     }
 
     static void Check(bool ok, string what) { if (!ok) throw new Exception(what); }

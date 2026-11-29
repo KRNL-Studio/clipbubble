@@ -576,9 +576,11 @@ sealed class DirectServer : IDisposable
         if (mode == "pair-qr")
         {
             if (!ClaimQr(DirectWire.Field(fields, "code"))) return DirectWire.Reply("Invalid or expired pairing code.");
+            if (OverLimit(peer) is { } limit) return limit;
         }
         else
         {
+            if (OverLimit(peer) is { } limit) return limit;
             var request = new DirectPairRequest(peer.Name, peer.Os, DirectSas.Formatted(identity.Fingerprint, peer.Fingerprint));
             if (!await DirectPairingClient.Confirm(Approve, request, token).ConfigureAwait(false))
                 return DirectWire.Reply($"Declined on {name()}.");
@@ -592,6 +594,19 @@ sealed class DirectServer : IDisposable
         reply["name"] = name();
         reply["os"] = DirectWire.Os;
         return reply;
+    }
+
+    /// Asked with the other device's id before pairing saves a device this one hasn't linked. ClipBubble Pro sets it
+    /// (free links one device, see Pro.cs); the default allows everything.
+    public static Func<string, bool> MayLink = _ => true;
+    /// Told the name of a device turned away by MayLink.
+    public static Action<string> RefusedForLimit = _ => { };
+
+    Dictionary<string, object?>? OverLimit(DirectPeer peer)
+    {
+        if (peers.ById(peer.Id) != null || MayLink(peer.Id)) return null;
+        RefusedForLimit(peer.Name);
+        return DirectWire.Reply($"{name()} is on free ClipBubble, which links one device. Unlink the one it has, or get ClipBubble Pro there.");
     }
 
     bool AllowRequest()

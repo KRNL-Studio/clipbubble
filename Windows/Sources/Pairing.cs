@@ -30,6 +30,17 @@ static class AuthorizedKeys
         Write(file, lines);
     }
 
+    /// Takes out the lines with this key. False when the file doesn't have it.
+    public static bool Remove(string file, string keyBody)
+    {
+        var lines = Lines(file);
+        var kept = lines.Where(l => !Has(l, keyBody)).ToList();
+        if (kept.Count == lines.Count) return false;
+        while (kept.Count > 0 && kept[kept.Count - 1].Length == 0) kept.RemoveAt(kept.Count - 1);
+        Write(file, kept);
+        return true;
+    }
+
     static List<byte[]> Lines(string file)
     {
         var lines = new List<byte[]>();
@@ -57,6 +68,29 @@ static class AuthorizedKeys
     }
 }
 
+/// Phones and computers that linked to this PC over SSH, remembered so they can be listed, counted and unlinked:
+/// an administrator's keys are in a file only an elevated process can read.
+static class LinkedPhones
+{
+    const string Pref = "sync.phones";
+
+    /// Each one's name and key body (the base64 after "ssh-ed25519").
+    public static (string Name, string Key)[] All() =>
+        (Prefs.Get<object?>(Pref, null) is System.Collections.IEnumerable e and not string ? e.OfType<string>() : Enumerable.Empty<string>())
+        .Select(line => line.Split(new[] { ' ' }, 2))
+        .Where(p => p[0].Length > 0)
+        .Select(p => (p.Length > 1 ? p[1] : "Linked device", p[0]))
+        .ToArray();
+
+    public static void Add(string keyBody, string name) =>
+        Save(All().Where(p => p.Key != keyBody).Append((name, keyBody)));
+
+    public static void Remove(string keyBody) => Save(All().Where(p => p.Key != keyBody));
+
+    static void Save(IEnumerable<(string Name, string Key)> phones) =>
+        Prefs.Set(Pref, phones.Select(p => p.Key + " " + p.Name).ToArray());
+}
+
 /// Links an iPhone without a terminal, as the Mac (Sources/Pairing.swift) and Linux do. The QR code carries this PC's
 /// addresses and a one-time code. The phone sends its SSH key back over the local network, and the key goes where
 /// OpenSSH Server reads it, allowed to run only ClipBubble's relay.
@@ -77,6 +111,13 @@ sealed class Pairing
     readonly Action<string> done;
     readonly Timer expiry;
     int stopped;
+    /// Who was turned away because free links one device, if anyone.
+    string? limited;
+
+    /// Asked with the key before a phone or computer this PC hasn't linked is added. ClipBubble Pro sets it (Pro.cs).
+    public static Func<string, bool> MayLink = _ => true;
+    /// Told, on a background thread, when a device was turned away by MayLink.
+    public Action? OnLimit;
 
     /// `done` gets what to show once it's over (linked, expired or failed), on a background thread.
     public Pairing(string name, Action<string> done)
@@ -144,6 +185,12 @@ sealed class Pairing
             {
                 var phone = Answer(c);
                 if (phone != null) { Finish($"Linked {phone}. It syncs whenever ClipBubble is open there."); return; }
+                if (limited != null)
+                {
+                    Finish($"{limited} wanted to link, but free ClipBubble links one device. Unlink the one you have, or get ClipBubble Pro to link them all.");
+                    OnLimit?.Invoke();
+                    return;
+                }
                 if (wrong >= MaxWrong) { Finish("Too many wrong codes, so linking stopped. Click Link iPhone… for a new code."); return; }
             }
         }
@@ -175,7 +222,14 @@ sealed class Pairing
             if (req != null && req.TryGetValue("code", out var got) && got is string given && SameCode(given)
                 && req.TryGetValue("key", out var k) && k is string key && req.TryGetValue("name", out var nm) && nm is string phoneName)
             {
+                if (!MayLink(key))
+                {
+                    limited = phoneName;
+                    throw new PairingException($"{name} is on free ClipBubble, which links one device. Unlink the one it has, or get ClipBubble Pro there.");
+                }
                 Authorize(key, phoneName);
+                try { LinkedPhones.Add(key.Split(' ').Last(), phoneName); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
                 reply = new Dictionary<string, object> { ["ok"] = true, ["user"] = Environment.UserName, ["name"] = name, ["hostKey"] = HostKey() ?? "" };
                 phone = phoneName;
             }
@@ -222,6 +276,32 @@ sealed class Pairing
         var line = $"restrict,command=\"\\\"{exe}\\\" --peer\" {key} ClipBubble on {label}";
         if (UsesAdministratorsKeys()) WriteElevated(line, parts[1]);
         else WriteUserKeys(line, parts[1]);
+    }
+
+    /// Takes a linked phone or computer's key back out, so it can't connect any more.
+    public static void Unlink(string keyBody)
+    {
+        var file = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".ssh", "authorized_keys");
+        try
+        {
+            if (!AuthorizedKeys.Remove(file, keyBody) && UsesAdministratorsKeys()) RemoveElevated(keyBody);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            throw new PairingException("Couldn't take the key out of " + file + ".");
+        }
+        LinkedPhones.Remove(keyBody);
+    }
+
+    static void RemoveElevated(string keyBody)
+    {
+        static string Quote(string s) => "'" + s.Replace("'", "''") + "'";
+        var script = $@"$ErrorActionPreference = 'Stop'
+$f = Join-Path $env:ProgramData 'ssh\administrators_authorized_keys'
+if (-not (Test-Path $f)) {{ exit 0 }}
+$lines = @(Get-Content $f | Where-Object {{ $_ -and -not $_.Contains({Quote(keyBody)}) }})
+[IO.File]::WriteAllText($f, $(if ($lines.Count) {{ ($lines -join ""`n"") + ""`n"" }} else {{ '' }}))";
+        if (RunElevated(script) != 0) throw new PairingException("Windows couldn't take the key out of the administrators' keys.");
     }
 
     static void WriteUserKeys(string line, string keyBody)
@@ -517,11 +597,28 @@ sealed class DirectPairing : IDisposable
     public DirectNearby[] NearbyDevices() => discovery?.Nearby() ?? Array.Empty<DirectNearby>();
     public void RefreshNearby() => discovery?.Browse();
 
-    public Task<DirectPeer> PairNearby(DirectNearby device, Func<DirectPairRequest, CancellationToken, Task<bool>> approve,
-        CancellationToken token = default) => Save(DirectPairingClient.Nearby(Identity, name(), device, approve, token), token);
+    /// Asked with the other device's id before linking one this PC hasn't linked. ClipBubble Pro sets it (Pro.cs).
+    public static Func<string, bool> MayLink = _ => true;
 
-    public Task<DirectPeer> PairQr(string link, CancellationToken token = default) =>
-        Save(DirectPairingClient.Scan(Identity, name(), DirectQr.Parse(link), token), token);
+    public Task<DirectPeer> PairNearby(DirectNearby device, Func<DirectPairRequest, CancellationToken, Task<bool>> approve,
+        CancellationToken token = default)
+    {
+        CheckLimit(device.Id);
+        return Save(DirectPairingClient.Nearby(Identity, name(), device, approve, token), token);
+    }
+
+    public Task<DirectPeer> PairQr(string link, CancellationToken token = default)
+    {
+        var qr = DirectQr.Parse(link);
+        CheckLimit(qr.Id);
+        return Save(DirectPairingClient.Scan(Identity, name(), qr, token), token);
+    }
+
+    void CheckLimit(string id)
+    {
+        if (Peers.ById(id) == null && !MayLink(id))
+            throw new DirectException("limit", "Free ClipBubble links one device. Unlink the one you have, or get ClipBubble Pro to link them all.");
+    }
 
     async Task<DirectPeer> Save(Task<DirectPeer> exchange, CancellationToken token)
     {

@@ -28,7 +28,7 @@ namespace ClipBubble;
 // MARK: - Model
 
 /// What changed in the model, so views redraw only the part they show.
-enum Change { Clips, Recent, Query, Filter, Selection, Previewing, ShowSettings, Unseen, Mascot, Prefs, Shown, Transfers, Sync }
+enum Change { Clips, Recent, Query, Filter, Selection, Previewing, ShowSettings, Unseen, Mascot, Prefs, Shown, Transfers, Sync, Upgrade }
 
 /// The app's state. Views subscribe to `Changed` and redraw the part named in it, like a SwiftUI ObservableObject.
 sealed class Model
@@ -51,6 +51,11 @@ sealed class Model
     public bool ShowSettings { get => showSettings; set { showSettings = value; Raise(Change.ShowSettings); } }
     public int Unseen { get => unseen; set { unseen = value; Raise(Change.Unseen); } }
     int unseen;
+    /// Items free ClipBubble keeps but doesn't show, older than its 24 hours (Pro.cs).
+    public int Locked { get; private set; }
+    /// The ClipBubble Pro page over the panel, and why it opened ("history", "devices" or "settings"); null when closed.
+    public string? Upgrade { get => upgrade; set { upgrade = value; Raise(Change.Upgrade); } }
+    string? upgrade;
     public Mascot Mascot { get; private set; } = Mascots.Active();
     public List<Mascot> AllMascots { get; private set; } = Mascots.All();
     /// Reads happen here on the UI thread; every write goes through `Writer`.
@@ -90,6 +95,7 @@ sealed class Model
         Raise(Change.Filter);
         Previewing = false;
         ShowSettings = false;
+        if (upgrade != null) Upgrade = null;
         Reload();
         Selection = Clips.FirstOrDefault()?.Id;
     }
@@ -98,7 +104,9 @@ sealed class Model
     {
         var kind = Store.ParseKind(Filter);
         var source = Filter switch { "shots" => "Screenshot", "downloads" => "Downloads", _ => null };
-        Clips = Db.Clips(kind: kind, source: source, query: Query).Where(c => !deleting.Contains(c.Id)).ToList();
+        var since = Tier.SinceHours;
+        Clips = Db.Clips(kind: kind, source: source, query: Query, sinceHours: since).Where(c => !deleting.Contains(c.Id)).ToList();
+        Locked = since is { } hours ? (int)Db.CountOlder(hours, kind, source, Query) : 0;
         if (Clips.Any(c => c.Origin.Length > 0)) Devices = Db.DeviceNames();
         if (!Clips.Any(c => c.Id == Selection)) selection = Clips.FirstOrDefault()?.Id;
         Thumbs.Prewarm(Clips.Take(40));
@@ -107,7 +115,7 @@ sealed class Model
 
     public void ReloadRecent()
     {
-        Recent = Db.Clips(limit: 3 + deleting.Count).Where(c => !deleting.Contains(c.Id)).Take(3).ToList();
+        Recent = Db.Clips(limit: 3 + deleting.Count, sinceHours: Tier.SinceHours).Where(c => !deleting.Contains(c.Id)).Take(3).ToList();
         Thumbs.Prewarm(Recent);
         Raise(Change.Recent);
     }
@@ -1241,7 +1249,9 @@ sealed class PanelView : Grid
     readonly ListBox list;
     readonly Grid main = new();
     readonly TranslateTransform lift = new();
+    readonly LockedRow locked;
     SettingsView? settings;
+    UpgradeView? upgrade;
 
     public PanelView(Model model, Func<SettingsView> makeSettings)
     {
@@ -1289,7 +1299,15 @@ sealed class PanelView : Grid
 
         list = LazyList();
         listArea.Children.Add(list);
-        Add(listArea, 3);
+        // Below the list, the row that stands in for history free doesn't show.
+        var listColumn = new Grid();
+        listColumn.RowDefinitions.Add(new RowDefinition());
+        listColumn.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        listColumn.Children.Add(listArea);
+        locked = new LockedRow(model);
+        Grid.SetRow(locked, 1);
+        listColumn.Children.Add(locked);
+        Add(listColumn, 3);
         Add(UI.Divider(), 4);
         Add(Footer(), 5);
         Children.Add(main);
@@ -1311,6 +1329,7 @@ sealed class PanelView : Grid
                     if (model.ShowSettings) { settings = makeSettings(); Children.Add(settings); main.Visibility = Visibility.Hidden; }
                     else { if (settings != null) Children.Remove(settings); settings = null; main.Visibility = Visibility.Visible; search.Focus(); }
                     break;
+                case Change.Upgrade: ShowUpgrade(); break;
                 case Change.Shown: Opened(); break;
             }
         };
@@ -1319,6 +1338,18 @@ sealed class PanelView : Grid
     }
 
     void Add(UIElement e, int row) { Grid.SetRow(e, row); main.Children.Add(e); }
+
+    /// ClipBubble Pro's page covers the list or Settings, whichever is showing, and gives it back when it closes.
+    void ShowUpgrade()
+    {
+        if (upgrade != null) Children.Remove(upgrade);
+        upgrade = model.Upgrade is { } reason ? new UpgradeView(model, reason) : null;
+        if (upgrade != null) Children.Add(upgrade);
+        var covered = upgrade != null;
+        if (settings != null) settings.Visibility = covered ? Visibility.Hidden : Visibility.Visible;
+        main.Visibility = covered || settings != null ? Visibility.Hidden : Visibility.Visible;
+        if (!covered) { if (settings != null) Keyboard.Focus(settings); else search.Focus(); }
+    }
 
     void Opened()
     {
@@ -1376,6 +1407,7 @@ sealed class PanelView : Grid
         listArea.Children.Clear();
         listArea.Children.Add(list);
         list.ItemsSource = model.Clips.Select((c, i) => new RowItem(c, i, i == model.Clips.Count - 1, model)).ToList();
+        locked.Update();
         if (backToTop && list.Items.Count > 0) list.ScrollIntoView(list.Items[0]);
         backToTop = false;
         if (model.Clips.Count == 0)
@@ -1521,7 +1553,7 @@ sealed class PeekView : StackPanel
 // MARK: - Settings
 
 /// Settings, shown in place of the list (gear in the footer, Esc to go back).
-sealed class SettingsView : Grid
+sealed partial class SettingsView : Grid
 {
     readonly Model model;
     readonly App app;
@@ -1570,8 +1602,17 @@ sealed class SettingsView : Grid
         ticker.Tick += (_, _) => { if (Folders() != shown) Render(); };
         Action<Change> changed = what => { if (what is Change.Prefs or Change.Mascot or Change.Sync) Render(); };
         Action updated = Render;
-        Loaded += (_, _) => { ticker.Start(); model.Changed += changed; Updater.Shared.Changed += updated; Keyboard.Focus(this); };
-        Unloaded += (_, _) => { ticker.Stop(); model.Changed -= changed; Updater.Shared.Changed -= updated; };
+        Action proChanged = () => Dispatcher.BeginInvoke(new Action(Render));
+        Loaded += (_, _) =>
+        {
+            ticker.Start(); model.Changed += changed; Updater.Shared.Changed += updated; Keyboard.Focus(this);
+            if (ProStore.Shared is { } pro) pro.Changed += proChanged;
+        };
+        Unloaded += (_, _) =>
+        {
+            ticker.Stop(); model.Changed -= changed; Updater.Shared.Changed -= updated;
+            if (ProStore.Shared is { } pro) pro.Changed -= proChanged;
+        };
     }
 
     (string Shots, bool ShotsOk, string? Downloads, bool DownloadsOk) shown;
@@ -1587,6 +1628,7 @@ sealed class SettingsView : Grid
     /// Rebuilt whole (it's small) when something it shows changes.
     void Render()
     {
+        var refocusKey = ProKeyFocused();
         shown = Folders();
         content.Children.Clear();
 
@@ -1659,6 +1701,8 @@ sealed class SettingsView : Grid
         agents.Children.Add(copy);
         agents.Children.Add(Note("Paste it into your agent and it connects itself.", top: 4));
 
+        RenderPro(refocusKey);
+
         var general = Section("General");
         general.Children.Add(UpdateRow());
         general.Children.Add(Row(UI.Power, "Open at login", null, Switch(App.OpenAtLogin, on => Save(() => App.OpenAtLogin = on))));
@@ -1717,8 +1761,14 @@ sealed class SettingsView : Grid
         foreach (var h in hosts)
         {
             var state = paused && enabled.Contains(h) ? "Paused" : model.Sync?.Statuses.TryGetValue(h, out var st) == true ? st!.Text : null;
-            sync.Children.Add(Row(UI.Network, h, state, Switch(enabled.Contains(h), on => Save(() => SetHost(h, on)))));
+            sync.Children.Add(Row(UI.Network, h, state, Switch(enabled.Contains(h), on =>
+            {
+                // Free links one device: switching on another host opens ClipBubble Pro instead.
+                if (on && !Tier.MayLink(LinkedDevices.Ssh(h))) { model.Upgrade = "devices"; return false; }
+                return Save(() => SetHost(h, on));
+            })));
         }
+        RenderLinkedPhones(sync);
         sync.Children.Add(Row(UI.Pause, "Pause sync", null, Switch(paused, on => Save(() => SetPaused(on)))));
         var linked = model.Sync?.Linked.Select(p => p.Name).ToList() ?? new List<string>();
         sync.Children.Add(Note($"This PC shows up as {model.Sync?.Name ?? Environment.MachineName}." +
@@ -1746,6 +1796,7 @@ sealed class SettingsView : Grid
                     Pairing.SetUp();
                 }
                 var p = new Pairing(name, note => Show(null, note));
+                p.OnLimit = () => Dispatcher.BeginInvoke(new Action(() => model.Upgrade = "devices"));
                 Dispatcher.BeginInvoke(new Action(() => pairing = p));
                 Show(p.Link, "Scan with the iPhone's Camera, or in ClipBubble on the iPhone. It needs the same Wi-Fi as this PC.\n\n" +
                              $"Linking another computer instead? In its Add a computer…, enter {p.TypedAddress} and the code {p.ShortCodeShown}.");
@@ -2055,6 +2106,10 @@ sealed class App : Application
         DispatcherUnhandledException += (_, x) => { Log.Error(x.Exception); x.Handled = true; };
         AppDomain.CurrentDomain.UnhandledException += (_, x) => { if (x.ExceptionObject is Exception ex) Log.Error(ex); };
         ShutdownMode = ShutdownMode.OnExplicitShutdown;
+        // Before anything writes, so an earlier version's history and settings decide early supporters.
+        var pro = ProLaunch.Install();
+        pro.Changed += () => Dispatcher.BeginInvoke(new Action(model.Refresh));
+        DirectServer.RefusedForLimit = _ => Dispatcher.BeginInvoke(new Action(() => { if (!panel.IsVisible) ShowPanel(); model.Upgrade = "devices"; }));
         model.Writer.Write(db => db.Prune());   // storage only: lists already leave out anything older than 7 days
         model.Refresh();
 
@@ -2110,6 +2165,7 @@ sealed class App : Application
             : FolderWatcher.DownloadsFolder ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
         var sync = new Engine();
         model.Sync = sync;
+        LinkedDevices.DirectIds = () => sync.Direct?.Peers.All().Select(p => p.Id) ?? Enumerable.Empty<string>();
         sync.Apply = c => Dispatcher.BeginInvoke(new Action(() => ApplySynced(c)));
         // Many items arrive at once when a link first reconciles: one refresh covers them all.
         sync.Received = () => { if (Interlocked.Exchange(ref receivedPending, 1) == 0) Dispatcher.BeginInvoke(new Action(() => { receivedPending = 0; RefreshLists(); })); };
@@ -2119,6 +2175,7 @@ sealed class App : Application
         Microsoft.Win32.SystemEvents.PowerModeChanged += (_, x) => { if (x.Mode == Microsoft.Win32.PowerModes.Resume) sync.Redial(); };
         sync.Start();
         Updater.Shared.Start();
+        ProStore.Shared?.Start();
     }
 
     /// A fresh copy from another machine goes on this clipboard. Capture then sees it as ours and leaves history alone.
@@ -2341,6 +2398,11 @@ sealed class App : Application
 
     void HandleKey(object sender, KeyEventArgs e)
     {
+        if (model.Upgrade != null)
+        {
+            if (e.Key == Key.Escape) { model.Upgrade = null; e.Handled = true; }
+            return;
+        }
         if (model.ShowSettings)
         {
             if (e.Key == Key.Escape && (Keyboard.FocusedElement as FrameworkElement)?.Tag is not SettingsView.Recording) { model.ShowSettings = false; e.Handled = true; }

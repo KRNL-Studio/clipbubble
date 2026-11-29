@@ -19,6 +19,8 @@
   <ItemGroup>
     <Compile Include="Sources\*.cs" />
     <Reference Include="System.Web.Extensions" />
+    <!-- DPAPI (ProtectedData), which keeps the ClipBubble Pro license readable only by this Windows account. -->
+    <Reference Include="System.Security" />
     <InternalsVisibleTo Include="ClipBubble.Tests" />
   </ItemGroup>
 </Project>

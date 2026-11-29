@@ -7,8 +7,8 @@ import SwiftUI
 final class Pro: ObservableObject {
     static let shared = Pro()
     static let productID = "studio.krnl.clipbubble.pro"
-    /// The last build from before Pro (2.0.0). Whoever first downloaded one of these keeps everything for free. If 2.0.0
-    /// ships with a later build, raise this to it.
+    /// Builds up to this one shipped before Pro. ClipBubble launches on the App Store with Pro in 2.1, so no App Store
+    /// download is older than this; it only keeps the check honest if a pre-Pro build is ever released.
     static let lastFreeBuild = 2611281017
 
     /// Why the upgrade screen opened, which sets what it leads with.
@@ -56,8 +56,11 @@ final class Pro: ObservableObject {
         }
         if !owned {
             do {
-                if case .verified(let app) = try await AppTransaction.shared,
-                   let build = Int(app.originalAppVersion), build <= Self.lastFreeBuild { owned = true }
+                if case .verified(let app) = try await AppTransaction.shared {
+                    // TestFlight runs in the sandbox: beta testers get everything so they can try every computer.
+                    if app.environment == .sandbox { owned = true }
+                    if let build = Int(app.originalAppVersion), build <= Self.lastFreeBuild { owned = true }
+                }
             } catch {
                 // Offline or signed out: keep what we knew rather than take things away.
                 owned = unlocked

@@ -84,6 +84,8 @@ struct SyncSettings: View {
                 Spacer(minLength: 8)
                 if enabled.contains(host), !model.syncPaused { action(host, peer: peer, state: model.links[host]) }
                 Toggle("", isOn: Binding(get: { enabled.contains(host) }, set: { on in
+                    // A host from ~/.ssh/config counts as a linked device once it's on.
+                    if on, peer == nil, !Tier.mayLink(LinkedDevices.ssh(host)) { return Upgrade.show(.devices) }
                     if on { enabled.insert(host) } else { enabled.remove(host) }
                     SyncEngine.shared.setHost(host, on: on)
                 }))
@@ -197,6 +199,12 @@ struct AddComputer: View {
     }
 
     private func link() {
+        // Free links one device. Linking the same computer again is fine.
+        let same = Peers.all.contains { $0.host.caseInsensitiveCompare(LinkClient.target(address: address, code: code)?.hosts.first ?? "") == .orderedSame }
+        if relinking == nil, !same, !Tier.mayLinkAnother {
+            error = "Free ClipBubble links one device. Unlink the one you have, or get ClipBubble Pro to link them all."
+            return Upgrade.show(.devices)
+        }
         busy = true
         error = nil
         Task { @MainActor in
@@ -331,6 +339,10 @@ struct PhonePairing: View {
         s.onReady = { qr = PairingServer.qr($0); note = "Scan with the iPhone's Camera, or in ClipBubble on the iPhone. Same Wi-Fi as this Mac." }
         s.onPaired = { name in qr = nil; server = nil; phones = AuthorizedKeys.phones(); note = "Linked \(name). It syncs whenever ClipBubble is open there." }
         s.onGaveUp = { qr = nil; server = nil; note = "Too many wrong codes. Choose Link iPhone (SSH)… for a new code." }
+        s.onLimit = {
+            note = "Free ClipBubble links one device, so that one wasn't added. Unlink the one you have, or get ClipBubble Pro."
+            Upgrade.show(.devices)
+        }
         server = s
         s.start()
     }
@@ -860,6 +872,7 @@ final class Screencapture {
 struct DevicesPage: View {
     @ObservedObject var model: Model
     @EnvironmentObject private var nav: AppNav
+    @ObservedObject private var pro = ProStore.shared
     @State private var advanced = false
     @State private var pairing: NearbyPairing?
     @State private var pairingTask: Task<Void, Never>?
@@ -892,6 +905,15 @@ struct DevicesPage: View {
             SettingsCard(title: "Linked Devices") {
                 if model.directPeers.isEmpty { note("No devices linked yet. Choose a nearby device or scan a QR code.").padding(.vertical, 6) }
                 ForEach(model.directPeers) { peer in linkedRow(peer) }
+                if !pro.isPro, !Tier.mayLinkAnother {
+                    HStack(spacing: 8) {
+                        Image(systemName: "lock.fill").font(.system(size: 10)).foregroundStyle(.secondary)
+                        note("Free ClipBubble links one device. To link a different one, unlink this one first.")
+                        Spacer(minLength: 8)
+                        Button("Link them all with Pro") { Upgrade.show(.devices) }.buttonStyle(.link).font(.system(size: 11.5))
+                    }
+                    .padding(.vertical, 4)
+                }
                 Divider().padding(.vertical, 5)
                 Toggle("Pause sync", isOn: Binding(get: { model.syncPaused }, set: {
                     model.syncPaused = $0
@@ -1018,6 +1040,7 @@ struct DevicesPage: View {
     }
 
     private func pairNearby(_ peer: DiscoveredPeer) {
+        guard Tier.mayLink(LinkedDevices.direct(peer.id)) else { return Upgrade.show(.devices) }
         let attempt = NearbyPairing(peer: peer)
         pairing = attempt
         pairingError = nil

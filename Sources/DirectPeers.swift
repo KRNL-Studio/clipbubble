@@ -28,6 +28,12 @@ enum DirectPeers {
 
     static func alias(for id: String) -> String { prefix + id.lowercased() }
 
+    /// Asked before an incoming pairing saves a device this one hasn't linked. Desktop ClipBubble Pro sets it (free
+    /// links one device); it allows everything otherwise. Called on the sync queue.
+    static var mayLink: (_ deviceId: String) -> Bool = { _ in true }
+    /// Told the name of a device refused because of `mayLink`.
+    static var refusedForLimit: (_ name: String) -> Void = { _ in }
+
     static func deviceId(from alias: String) -> String? {
         guard isDirect(alias) else { return nil }
         let id = String(alias.dropFirst(prefix.count))

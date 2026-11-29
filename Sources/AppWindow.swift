@@ -6,7 +6,7 @@ import SwiftUI
 // MARK: - Pages
 
 enum AppPage: String, CaseIterable, Identifiable {
-    case history, general, capture, screenshots, devices, mascot, agents, about
+    case history, general, capture, screenshots, devices, pro, mascot, agents, about
     var id: String { rawValue }
 
     var title: String {
@@ -16,6 +16,7 @@ enum AppPage: String, CaseIterable, Identifiable {
         case .capture: return "Capture"
         case .screenshots: return "Screenshots"
         case .devices: return "Devices"
+        case .pro: return "ClipBubble Pro"
         case .mascot: return "Mascot"
         case .agents: return "AI Agents"
         case .about: return "About"
@@ -29,6 +30,7 @@ enum AppPage: String, CaseIterable, Identifiable {
         case .capture: return "What ClipBubble saves, and the access it needs."
         case .screenshots: return "Every screenshot you take, ready to paste or share."
         case .devices: return "Your other computers and your iPhone, synced over your own network."
+        case .pro: return "Your whole history and every device, for one small price."
         case .mascot: return "Who lives in the bubble."
         case .agents: return "Let AI agents use your clipboard history."
         case .about: return "ClipBubble, and where to get help."
@@ -42,6 +44,7 @@ enum AppPage: String, CaseIterable, Identifiable {
         case .capture: return "tray.and.arrow.down.fill"
         case .screenshots: return "camera.viewfinder"
         case .devices: return "laptopcomputer.and.iphone"
+        case .pro: return "crown.fill"
         case .mascot: return "face.smiling.inverse"
         case .agents: return "sparkles"
         case .about: return "info.circle.fill"
@@ -55,6 +58,7 @@ enum AppPage: String, CaseIterable, Identifiable {
         case .capture: return .teal
         case .screenshots: return .pink
         case .devices: return .green
+        case .pro: return .orange
         case .mascot: return .orange
         case .agents: return .purple
         case .about: return .indigo
@@ -64,7 +68,7 @@ enum AppPage: String, CaseIterable, Identifiable {
     /// The sidebar groups pages under these.
     static let groups: [(String?, [AppPage])] = [
         (nil, [.history]),
-        ("Settings", [.general, .capture, .screenshots, .devices]),
+        ("Settings", [.general, .capture, .screenshots, .devices, .pro]),
         ("Extras", [.mascot, .agents]),
         (nil, [.about]),
     ]
@@ -103,6 +107,13 @@ final class AppWindow: NSObject, NSWindowDelegate {
         history = HistoryBrowser(model: model)
         super.init()
         nav.runSetup = { [weak self] in self?.showSetup() }
+        // Pro on or off changes how far back every list reaches.
+        ProStore.shared.onChange.append { [weak self] in
+            guard let self else { return }
+            self.model.reload()
+            self.model.reloadRecent()
+            self.history.reload()
+        }
     }
 
     var isVisible: Bool { window?.isVisible ?? false }
@@ -116,6 +127,12 @@ final class AppWindow: NSObject, NSWindowDelegate {
 
     func confirmDirectPairing(_ request: DirectPairRequest, decide: @escaping (Bool) -> Void) {
         guard !confirmingDirectPair else { return decide(false) }
+        // Free links one device: a new one opens the upgrade instead of asking.
+        guard Tier.mayLink(LinkedDevices.direct(request.deviceId)) else {
+            decide(false)
+            Upgrade.show(.devices)
+            return
+        }
         confirmingDirectPair = true
         let alert = NSAlert()
         alert.messageText = "Link with \(request.name)?"
@@ -386,6 +403,7 @@ struct AppRootView: View {
                 case .capture: CapturePage(model: model)
                 case .screenshots: ScreenshotsPage(model: model)
                 case .devices: DevicesPage(model: model)
+                case .pro: ProPage()
                 case .mascot: MascotPage(model: model)
                 case .agents: AgentsPage()
                 case .about: AboutPage()
@@ -466,6 +484,8 @@ final class HistoryBrowser: ObservableObject {
     let model: Model
     @Published private(set) var clips: [Clip] = []
     @Published private(set) var count = 0
+    /// Kept items older than the free tier shows, for the row that offers Pro.
+    @Published private(set) var locked = 0
     @Published var query = "" { didSet { if query != oldValue { reload(resetPages: true) } } }
     @Published var filter = "all" { didSet { if filter != oldValue { reload(resetPages: true) } } }
     @Published var selection: Int64? { didSet { if selection != oldValue { clearCopyFeedback() } } }
@@ -485,6 +505,7 @@ final class HistoryBrowser: ObservableObject {
         guard let total = matchingCount(), let rows = matchingClips(limit: limit) else { return }
         count = total
         clips = rows
+        locked = lockedCount() ?? 0
         if selection != nil, selected == nil { selection = nil }
         Thumbs.prewarm(clips.prefix(60))
     }
@@ -498,6 +519,14 @@ final class HistoryBrowser: ObservableObject {
 
     private func matchingCount() -> Int? {
         readMatches("count(*)") { s in
+            sqlite3_step(s) == SQLITE_ROW ? Int(sqlite3_column_int64(s, 0)) : nil
+        }
+    }
+
+    private func lockedCount() -> Int? {
+        guard let hours = Tier.sinceHours else { return 0 }
+        return readMatches("count(*)", tail: " AND created < ?", bindings: [Date().timeIntervalSince1970 - hours * 3600],
+                           sinceHours: nil) { s in
             sqlite3_step(s) == SQLITE_ROW ? Int(sqlite3_column_int64(s, 0)) : nil
         }
     }
@@ -529,7 +558,7 @@ final class HistoryBrowser: ObservableObject {
 
     /// Apply the same filters to the count, every page and a selection outside the loaded pages.
     private func readMatches<T>(_ columns: String, tail: String = "", bindings: [Any?] = [],
-                                read: (OpaquePointer?) -> T?) -> T? {
+                                sinceHours: Double? = Tier.sinceHours, read: (OpaquePointer?) -> T?) -> T? {
         var db: OpaquePointer?
         defer { sqlite3_close(db) }
         guard sqlite3_open_v2(Paths.db.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else { return nil }
@@ -537,7 +566,7 @@ final class HistoryBrowser: ObservableObject {
 
         let kind = ["text", "image", "file"].contains(filter) ? filter : nil
         let source = ["iphone": "iPhone", "shots": "Screenshot", "downloads": "Downloads"][filter]
-        let (whereClause, args) = DB.clipFilter(kind: kind, source: source, query: query)
+        let (whereClause, args) = DB.clipFilter(kind: kind, source: source, query: query, sinceHours: sinceHours)
         let sql = "SELECT \(columns) FROM clips " + whereClause + tail
         guard let statement = DB.prepare(db, sql, args + bindings) else { return nil }
         defer { sqlite3_finalize(statement) }
@@ -637,7 +666,9 @@ struct HistoryPage: View {
                 Image(systemName: browser.query.isEmpty ? "doc.on.clipboard" : "magnifyingglass")
                     .font(.system(size: 34, weight: .light)).foregroundStyle(.tertiary)
                 Text(browser.query.isEmpty ? "Copy anything, and it lands here" : "No matches").font(.system(size: 13)).foregroundStyle(.secondary)
+                if browser.locked > 0 { LockedHistoryRow(count: browser.locked).frame(maxWidth: 460).padding(.top, 10) }
             }
+            .padding(20)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             ScrollView {
@@ -655,6 +686,10 @@ struct HistoryPage: View {
                     }
                 }
                 .padding(20)
+                // After the last page, so it never sits between items.
+                if browser.locked > 0, browser.clips.count >= browser.count {
+                    LockedHistoryRow(count: browser.locked).padding(.horizontal, 20).padding(.bottom, 20)
+                }
             }
         }
     }

@@ -17,7 +17,9 @@ if CommandLine.arguments.contains("--peer-stdio") {
 }
 if CommandLine.arguments.contains("--pair") {
     // The same pairing as Settings, from a terminal: prints the link the QR code would hold.
+    ProLaunch.install(gui: false)
     let p = PairingServer()
+    p.onLimit = { print(Tier.limitMessage(SyncEngine.shared.name) + " Choose Settings → ClipBubble Pro in the app.") }
     p.onReady = { url in
         print(url.absoluteString)
         print("On another computer, choose Add a computer… and enter \(p.typedAddress) and the code \(LinkCode.display(p.shortCode)).")
@@ -55,6 +57,8 @@ do {
         exit(0)
     }
     withExtendedLifetime(lock) {
+        // Before anything writes: whether this is an install from before Pro is decided now, once.
+        ProLaunch.install(gui: true)
         let app = NSApplication.shared
         let delegate = AppDelegate()
         app.delegate = delegate

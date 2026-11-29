@@ -23,6 +23,12 @@ final class PairingServer {
     var onGaveUp: () -> Void = {}
     private(set) var port: UInt16 = 0
 
+    /// Asked before a phone or computer this Mac hasn't linked is added, with its key. ClipBubble Pro sets it.
+    static var mayLink: (_ key: String) -> Bool = { _ in true }
+    static var limitMessage: () -> String = { "" }
+    /// Main thread: a device was turned away by `mayLink`.
+    var onLimit: () -> Void = {}
+
     /// The port Linux and Windows use too, so one firewall rule covers every computer. Any free port does if it's taken.
     static let fixedPort: UInt16 = 47821
 
@@ -109,6 +115,12 @@ final class PairingServer {
         let req = try? JSONSerialization.jsonObject(with: line) as? [String: String]
         let given = req?["code"] ?? ""
         if given == code || LinkCode.same(given, shortCode), Date() < expires, let key = req?["key"], let name = req?["name"] {
+            guard Self.mayLink(key) else {
+                reply["error"] = Self.limitMessage()
+                SyncLog.write("pairing with \(name) refused: free links one device")
+                DispatchQueue.main.async { self.onLimit() }
+                return send(reply, on: c)
+            }
             do {
                 try AuthorizedKeys.add(key: key, name: name)
                 reply = ["ok": true, "user": NSUserName(), "name": SyncEngine.shared.name, "hostKey": Self.hostKey() ?? ""]
@@ -128,6 +140,10 @@ final class PairingServer {
                 DispatchQueue.main.async { self.onGaveUp() }
             }
         }
+        send(reply, on: c)
+    }
+
+    private func send(_ reply: [String: Any], on c: NWConnection) {
         var out = (try? JSONSerialization.data(withJSONObject: reply)) ?? Data()
         out.append(10)
         c.send(content: out, completion: .contentProcessed { _ in c.cancel() })

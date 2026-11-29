@@ -49,6 +49,7 @@ guiInstanceLockTests()
 folderWatcherTests()
 screencaptureTests()
 onboardingTests()
+proTests()
 // The quit checks permanently close this process's handoffs.
 do { try editorHandoffQuit() }
 catch { check(false, "handoff quit fixtures: \(error)") }

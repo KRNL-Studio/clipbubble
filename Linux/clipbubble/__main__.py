@@ -38,8 +38,11 @@ def desktop_appeared():
 
 
 def run_app():
+    from . import pro
     from .engine import Engine
     from .store import DB
+    # Checks the license key now, then once a day. Offline never turns Pro off.
+    pro.shared().start()
     gui = has_display()
     if gui:
         from .ui import run
@@ -85,7 +88,9 @@ def run_pair_ssh():
         sys.exit(1)
     done, result = threading.Event(), []
     server = pairing.Server(os.environ.get("CLIPBUBBLE_DEVICE_NAME") or socket.gethostname(),
-                            lambda name: (result.append(name), done.set()), on_expired=done.set)
+                            lambda name: (result.append(name), done.set()), on_expired=done.set,
+                            on_limit=lambda: print("Free ClipBubble links one device, so that one wasn't added. Unlink "
+                                                   "the one you have, or get ClipBubble Pro in Settings.", flush=True))
     link = server.link()
     print(qr.terminal(link))
     print("Scan this with the iPhone's Camera, or in ClipBubble on the iPhone. It needs the same Wi-Fi as this machine.")
@@ -185,6 +190,13 @@ def run_link(args):
               "For SSH, run clipbubble --pair-ssh on the other computer.")
         sys.exit(2)
     name = os.environ.get("CLIPBUBBLE_DEVICE_NAME") or socket.gethostname()
+    from . import pro
+    t = peers.target(rest[0], rest[1] if len(rest) > 1 else "")
+    again = t and any(p.get("host") in t[0] for p in peers._ssh_peers())
+    if not again and not pro.may_link_another():
+        print("Free ClipBubble links one device. Unlink the one you have, or get ClipBubble Pro "
+              f"({pro.PRICE}, in Settings) to link them all.")
+        sys.exit(1)
     try:
         host, user, their_name, host_key = peers.link(rest[0], rest[1] if len(rest) > 1 else "", name)
     except (peers.LinkError, OSError, ValueError, subprocess_error()) as e:
@@ -231,6 +243,10 @@ def run_status():
 
 def main():
     args = sys.argv[1:]
+    if not any(a in args for a in ("--version", "--peer", "--peer-stdio", "--mcp", "--status")):
+        # Before anything writes: whether this is an install from before Pro is decided now, once.
+        from . import pro
+        pro.install()
     if "--version" in args:
         from .engine import VERSION
         print(VERSION)

@@ -507,6 +507,10 @@ final class DirectServer {
         private func approve(_ device: DirectDevice, fingerprint: String) {
             guard let server else { return close() }
             let existing = DirectPeers.peer(id: device.id, defaults: server.defaults)
+            guard existing != nil || DirectPeers.mayLink(device.id) else {
+                DirectPeers.refusedForLimit(device.name)
+                return refuse("\(server.device.name) is on free ClipBubble, which links one device. Unlink the one it has, or get ClipBubble Pro there.")
+            }
             let known = existing?.fingerprint == fingerprint ? existing : nil
             // The incoming TCP source port belongs to this connection, not to a peer's listener.
             let peer = device.peer(fingerprint: fingerprint, addresses: known?.addresses ?? [], port: known?.port ?? 0)

@@ -36,6 +36,15 @@ _NO_RX_CERT_COMPRESSION = getattr(ssl, "OP_NO_RX_CERTIFICATE_COMPRESSION", 1 << 
 FINGERPRINT = re.compile(r"[0-9a-f]{64}")
 TOKEN = re.compile(r"[0-9a-f]{32}")
 RATE_ERROR = "Too many pairing requests. Wait a moment and try again."
+# Asked, with the other device's id, before pairing saves a device this one hasn't linked. ClipBubble Pro sets it
+# (free links one device, see pro.py); None allows everything.
+may_link = None
+# Told the name of a device turned away by may_link.
+on_limit = None
+
+
+def limit_error(here):
+    return f"{here} is on free ClipBubble, which links one device. Unlink the one it has, or get ClipBubble Pro there."
 CODE_ERROR = "Invalid or expired pairing code."
 
 
@@ -500,6 +509,11 @@ class DirectServer:
             stream.send_json({"ok": False, "error": "Invalid pairing request."}, deadline)
             return
         old = self.peers.by_id(device)
+        if old is None and may_link is not None and not may_link(device):
+            stream.send_json({"ok": False, "error": limit_error(self.name)}, deadline)
+            if on_limit is not None:
+                on_limit(_name(name))
+            return
         endpoints = (addr, *(a for a in old.addresses if a != addr)) if old else (addr,)
         peer = DirectPeer(device, _name(name), os_name, fingerprint, endpoints, old.port if old else PORT)
         if request["mode"] == "pair":
@@ -690,6 +704,9 @@ class DirectPairingClient:
     def _pair(self, target, request, show_code=None, expected=None):
         if target.id == self.identity.device:
             raise DirectError("This pairing link belongs to this device.")
+        if self.peers.by_id(target.id) is None and may_link is not None and not may_link(target.id):
+            raise DirectError("Free ClipBubble links one device. Unlink the one you have, or get ClipBubble Pro "
+                              "to link them all.")
         stream, fingerprint, deadline = _connect(self.identity, target.addresses, target.port, expected)
         with stream:
             if show_code is not None:

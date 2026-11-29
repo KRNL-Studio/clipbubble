@@ -13,6 +13,8 @@ final class Model: ObservableObject {
 
     @Published var clips: [Clip] = []
     @Published var recent: [Clip] = []
+    /// Kept items older than free ClipBubble shows (see `Tier`).
+    @Published var locked = 0
     @Published var query = "" { didSet { if query != oldValue { reload() } } }
     @Published var filter = "all" { didSet { if filter != oldValue { reload() } } }
     @Published var selection: Int64?
@@ -103,7 +105,8 @@ final class Model: ObservableObject {
     func reload() {
         let kind = ["text", "image", "file"].contains(filter) ? filter : nil
         let source = ["iphone": "iPhone", "shots": "Screenshot", "downloads": "Downloads"][filter]
-        clips = db.clips(kind: kind, source: source, query: query)
+        clips = db.clips(kind: kind, source: source, query: query, sinceHours: Tier.sinceHours)
+        locked = Tier.sinceHours.map { db.count(kind: kind, source: source, query: query, olderThanHours: $0) } ?? 0
         if clips.contains(where: { !$0.origin.isEmpty }) { refreshDeviceNames() }
         if !clips.contains(where: { $0.id == selection }) { selection = clips.first?.id }
         Thumbs.prewarm(clips.prefix(40))
@@ -118,7 +121,7 @@ final class Model: ObservableObject {
     }
 
     func reloadRecent() {
-        recent = db.clips(limit: 3)
+        recent = db.clips(limit: 3, sinceHours: Tier.sinceHours)
         Thumbs.prewarm(recent)
     }
 
@@ -723,6 +726,7 @@ struct PanelView: View {
                 Image(systemName: "doc.on.clipboard").font(.system(size: 26, weight: .light)).foregroundStyle(.tertiary)
                 Text(model.query.isEmpty ? "Copy anything — it lands here" : "No matches")
                     .font(.system(size: 12)).foregroundStyle(.secondary)
+                if model.locked > 0 { LockedHistoryRow(count: model.locked, compact: true).padding(.horizontal, 12).padding(.top, 6) }
             }
         } else {
             ScrollViewReader { proxy in
@@ -733,6 +737,7 @@ struct PanelView: View {
                                 transfer: model.transfers[c.hash], polishStatus: model.polishStatus(for: c), model: model)
                                 .equatable().id(c.id)
                         }
+                        if model.locked > 0 { LockedHistoryRow(count: model.locked, compact: true).padding(.top, 4) }
                     }
                     .padding(6)
                 }

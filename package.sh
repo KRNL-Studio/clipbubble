@@ -36,7 +36,8 @@ if [[ -v CLIPBUBBLE_TIMESTAMP ]]; then
   lipo -create $BIN.arm64 $BIN.x86_64 -output $BIN
   rm $BIN.arm64 $BIN.x86_64
 else
-  swiftc -O -swift-version 5 -target $(uname -m)-apple-macos14 Sources/*.swift -o $BIN
+  # Development builds can force a tier with -pro YES|NO (see Tier.override); releases only honor -pro NO.
+  swiftc -O -swift-version 5 -D CLIPBUBBLE_DEV -target $(uname -m)-apple-macos14 Sources/*.swift -o $BIN
 fi
 if [[ -n $ID ]]; then
   codesign --force "${SIGN_OPTIONS[@]}" -s "$ID" "$APP"

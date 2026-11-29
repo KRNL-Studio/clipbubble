@@ -125,6 +125,15 @@ final class DB {
         return sqlite3_step(s) == SQLITE_ROW ? Int(sqlite3_column_int64(s, 0)) : 0
     }
 
+    /// How many items matching these filters are kept from before the last `hours`: what a free desktop hides.
+    func count(kind: String?, source: String?, query: String?, olderThanHours hours: Double) -> Int {
+        let (filter, args) = Self.clipFilter(kind: kind, source: source, query: query)
+        guard let s = prepare("SELECT COUNT(*) FROM clips " + filter + " AND created < ?",
+                              args + [Date().timeIntervalSince1970 - hours * 3600]) else { return 0 }
+        defer { sqlite3_finalize(s) }
+        return sqlite3_step(s) == SQLITE_ROW ? Int(sqlite3_column_int64(s, 0)) : 0
+    }
+
     private func select(_ tail: String, _ args: [Any?], preview: Bool = false) -> [Clip] {
         selectChecked(tail, args, preview: preview) ?? []
     }

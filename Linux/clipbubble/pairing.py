@@ -25,6 +25,8 @@ SSH_DIR = Path.home() / ".ssh"
 PORT = 47821
 # Interfaces a phone can't reach: containers, bridges and VMs on this machine.
 _VIRTUAL = re.compile(r"^(lo|docker|br-|veth|virbr|vmnet|vboxnet|podman|cni|flannel|lxc|lxd)")
+# Asked, with the key, before a phone or computer this one hasn't linked is added. ClipBubble Pro sets it (pro.py).
+may_link = None
 
 
 class Server:
@@ -33,7 +35,7 @@ class Server:
 
     MAX_WRONG = 5
 
-    def __init__(self, name, on_paired, on_expired=lambda: None, timeout=600):
+    def __init__(self, name, on_paired, on_expired=lambda: None, timeout=600, on_limit=lambda: None):
         self.code = secrets.token_hex(16)
         # What a person types on another computer. Short, so a few wrong guesses end the listener.
         self.short_code = peers.make_code()
@@ -41,6 +43,9 @@ class Server:
         self.name = name
         self.on_paired = on_paired
         self.on_expired = on_expired
+        # A device was turned away because free links one.
+        self.limited = False
+        self.on_limit = on_limit
         try:
             self.sock = socket.create_server(("0.0.0.0", PORT))
         except OSError:
@@ -98,7 +103,11 @@ class Server:
         reply, paired = {"ok": False}, False
         given = str(req.get("code", "")) if isinstance(req, dict) else ""
         right = hmac.compare_digest(given.encode(), self.code.encode()) or peers.same_code(given, self.short_code)
-        if right and isinstance(req.get("key"), str) and isinstance(req.get("name"), str):
+        if (right and isinstance(req.get("key"), str) and isinstance(req.get("name"), str) and may_link is not None
+                and not may_link(req["key"])):
+            reply["error"] = direct.limit_error(self.name)
+            self.limited = True
+        elif right and isinstance(req.get("key"), str) and isinstance(req.get("name"), str):
             try:
                 authorize(req["key"], req["name"])
                 reply = {"ok": True, "user": getpass.getuser(), "name": self.name, "hostKey": host_key() or ""}
@@ -115,6 +124,8 @@ class Server:
             pass
         if paired:
             self.on_paired(req["name"])
+        elif self.limited:
+            self.on_limit()
         return paired
 
 

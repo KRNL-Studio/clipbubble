@@ -44,7 +44,8 @@ final class PolishModel: ObservableObject {
             guard tool != oldValue else { return }
             if oldValue == .crop { applyCrop() }
             if tool == .crop { cropDraft = doc.crop; selection = nil }
-            if tool.kind != nil { pane = .markup }
+            if tool.kind != nil || tool == .pick { pane = .markup }
+            if tool == .pick { selection = nil; loadElements() }
         }
     }
     @Published var selection: UUID? { didSet { if selection != nil { pane = .markup } } }
@@ -73,12 +74,16 @@ final class PolishModel: ObservableObject {
     @Published var copied = false
     @Published var redactKinds: Set<Redactor.Kind> = Set(Redactor.Kind.allCases)
     @Published var redactFaces = false
+    /// What click to redact can cover, once Vision has looked. Nil until then.
+    @Published private(set) var elements: [RedactElement]?
+    @Published private(set) var findingElements = false
 
     var history = DocHistory()
     var onClose: () -> Void = {}
     var onSaved: (URL) -> Void = { _ in }
     var pasteboard = NSPasteboard.general
     var detectRedactions: (CGImage, Set<Redactor.Kind>, Bool) throws -> [(Redactor.Kind?, CGRect)] = Redactor.find
+    var detectElements: (CGImage) throws -> [RedactElement] = Redactor.elements
 
     private static let thumbnailQueue = DispatchQueue(label: "polish.thumbnails", qos: .userInitiated)
     private var thumbnailWork: DispatchWorkItem?
@@ -390,10 +395,10 @@ final class PolishModel: ObservableObject {
 
     func close() { onClose() }
 
-    func say(_ text: String, _ symbol: String) {
+    func say(_ text: String, _ symbol: String, for seconds: TimeInterval = 2) {
         let t = Toast(text: text, symbol: symbol)
         withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) { toast = t }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
             guard self?.toast?.id == t.id else { return }
             withAnimation(.easeOut(duration: 0.25)) { self?.toast = nil }
         }
@@ -450,6 +455,93 @@ final class PolishModel: ObservableObject {
         guard doc.marks.contains(where: \.auto) else { return }
         history.record(doc)
         doc.marks.removeAll(where: \.auto)
+    }
+
+    // MARK: Click to redact
+
+    static let pickHint = "Click a line to hide it. ⌥-click hides one word."
+    private static let pickHintSeen = "polish.pickHintSeen"
+
+    /// Looks for lines, words, faces and pictures in the background. The scan is kept, so it's once per screenshot.
+    func loadElements() {
+        guard elements == nil, !findingElements else { return }
+        findingElements = true
+        let src = source, detect = detectElements
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let found = try? detect(src)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.findingElements = false
+                guard let found else {
+                    // Left unloaded, so coming back to the tool tries again.
+                    if self.tool == .pick { self.say("Couldn't read this image. Draw over it with Redact (B) instead.", "exclamationmark.triangle", for: 3) }
+                    return
+                }
+                self.elements = found
+                guard self.tool == .pick else { return }
+                if found.isEmpty {
+                    self.say("Nothing to click on here. Draw a box with Redact (B) instead.", "eye.slash", for: 3)
+                } else if !UserDefaults.standard.bool(forKey: Self.pickHintSeen) {
+                    UserDefaults.standard.set(true, forKey: Self.pickHintSeen)
+                    self.say(Self.pickHint, "hand.point.up.left.and.text", for: 4)
+                }
+            }
+        }
+    }
+
+    /// The redactions on the screenshot, as click to redact sees them.
+    var covers: [RedactCover] { doc.marks.filter { $0.kind == .redact }.map { RedactCover(id: $0.id, rect: $0.rect) } }
+
+    private var imageBounds: CGRect { CGRect(x: 0, y: 0, width: source.width, height: source.height) }
+
+    /// What a click at `p` would do. `slop` is how near counts as on, in source pixels.
+    func pickHit(at p: CGPoint, word: Bool, slop: CGFloat = 0) -> RedactPick.Hit? {
+        guard let elements else { return nil }
+        return RedactPick.hit(at: p, elements: elements, covers: covers, word: word, bounds: imageBounds, slop: slop)
+    }
+
+    /// The covers a drag across `band` would add.
+    func pickBand(_ band: CGRect, word: Bool) -> [CGRect] {
+        guard let elements else { return [] }
+        return RedactPick.touched(by: band, elements: elements, covers: covers, word: word, bounds: imageBounds)
+    }
+
+    /// What a click or drag changed, so the canvas can animate it.
+    struct PickChange: Equatable {
+        var added: [CGRect] = []
+        var removed: [CGRect] = []
+    }
+
+    /// A click: covers the line (or word, face or picture) under the pointer, or takes its cover off.
+    @discardableResult
+    func pick(at p: CGPoint, word: Bool, slop: CGFloat = 0) -> PickChange {
+        guard let hit = pickHit(at: p, word: word, slop: slop) else { return PickChange() }
+        return hit.covering ? change(add: [hit.rect], remove: hit.redundant) : change(add: [], remove: hit.uncover)
+    }
+
+    /// A drag: covers everything it touched, as one undo.
+    @discardableResult
+    func pick(band: CGRect, word: Bool) -> PickChange {
+        let add = pickBand(band, word: word)
+        return change(add: add, remove: RedactPick.redundant(covers, under: add))
+    }
+
+    private func change(add: [CGRect], remove ids: [UUID]) -> PickChange {
+        guard !add.isEmpty || !ids.isEmpty else { return PickChange() }
+        history.record(doc)
+        lastCoalesce = nil
+        var marks = doc.marks
+        let removed = marks.filter { ids.contains($0.id) }.map(\.rect)
+        marks.removeAll { ids.contains($0.id) }
+        for r in add {
+            // Ordinary redactions in the current style, so undo, export and the inspector treat them like any other.
+            var m = newMark(.redact, at: r.origin)
+            m.points = [r.origin, CGPoint(x: r.maxX, y: r.maxY)]
+            marks.append(m)
+        }
+        doc.marks = marks
+        selection = nil
+        return PickChange(added: add, removed: add.isEmpty ? removed : [])
     }
 
     func copyText() {
@@ -887,7 +979,7 @@ private struct ToastView: View {
 
     var body: some View {
         Group {
-            if let busy = model.busy {
+            if let busy = model.busy ?? (model.findingElements && model.tool == .pick ? "Finding text, faces and pictures…" : nil) {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
                     Text(busy)
@@ -905,6 +997,7 @@ private struct ToastView: View {
             }
         }
         .animation(.spring(response: 0.32, dampingFraction: 0.82), value: model.busy)
+        .animation(.spring(response: 0.32, dampingFraction: 0.82), value: model.findingElements)
         .allowsHitTesting(false)
     }
 }
@@ -1132,16 +1225,17 @@ private struct Chip: View {
 }
 
 enum InspectorHint: CaseIterable, View {
-    case arrow, text, redact, spotlight, measure, tools, privacy
+    case arrow, text, redact, pick, spotlight, measure, tools, privacy
 
     private var message: String {
         switch self {
         case .arrow: return "Drag the middle handle to curve it."
         case .text: return "Double-click text to edit it. Return finishes, ⌥Return adds a line."
         case .redact: return "Covered pixels are replaced in the exported image, not just hidden."
+        case .pick: return PolishModel.pickHint + " Drag across to hide several. Click a cover again to take it off."
         case .spotlight: return "Everything outside the box is dimmed. Draw several to spotlight more than one thing."
         case .measure: return "Shows the distance in the screenshot's own pixels. Hold Shift for straight lines."
-        case .tools: return "Pick a tool above, or press its key: A for an arrow, R for a box, T for text, B to redact."
+        case .tools: return "Pick a tool above, or press its key: A for an arrow, R for a box, T for text, B to redact, X to redact with a click."
         case .privacy: return "Text is read on this Mac. Check the result: anything missed can be covered with the Redact tool."
         }
     }
@@ -1166,7 +1260,15 @@ private struct MarkupPane: View {
     private var kind: Mark.Kind? { model.selected?.kind ?? model.tool.kind }
 
     var body: some View {
-        if let kind {
+        if model.tool == .pick && model.selected == nil {
+            Section(title: "Click to redact") { EmptyView() }
+            redactionPicker
+            InspectorHint.pick
+            if let n = model.elements?.count, n > 0 {
+                InspectorHintLabel(text: Text("\(n) \(n == 1 ? "thing" : "things") you can hide on this screenshot").font(.system(size: 11)))
+            }
+            Divider()
+        } else if let kind {
             Section(title: model.selected != nil ? "Selected \(title(kind))" : "New \(title(kind))") { EmptyView() }
             if kind != .redact && kind != .highlight { colors }
             if [.arrow, .line, .rect, .ellipse, .pen].contains(kind) {
@@ -1212,12 +1314,7 @@ private struct MarkupPane: View {
                     .font(.system(size: 12))
             }
             if kind == .redact {
-                Picker("", selection: Binding(
-                    get: { model.selected?.redaction ?? model.ink.redaction },
-                    set: { v in model.style("redaction", ink: { $0.redaction = v }, mark: { $0.redaction = v }) })) {
-                    ForEach(Mark.Redaction.allCases, id: \.self) { Text($0.title).tag($0) }
-                }
-                .pickerStyle(.segmented).labelsHidden()
+                redactionPicker
                 InspectorHint.redact
             }
             if kind == .highlight {
@@ -1252,6 +1349,15 @@ private struct MarkupPane: View {
             .controlSize(.small)
             InspectorHint.privacy
         }
+    }
+
+    private var redactionPicker: some View {
+        Picker("", selection: Binding(
+            get: { model.selected?.redaction ?? model.ink.redaction },
+            set: { v in model.style("redaction", ink: { $0.redaction = v }, mark: { $0.redaction = v }) })) {
+            ForEach(Mark.Redaction.allCases, id: \.self) { Text($0.title).tag($0) }
+        }
+        .pickerStyle(.segmented).labelsHidden()
     }
 
     private func title(_ k: Mark.Kind) -> String {

@@ -159,30 +159,160 @@ enum Redactor {
 
     /// Boxes to cover, in the image's pixels. Slow: call it off the main thread.
     static func find(in image: CGImage, kinds: Set<Kind> = Set(Kind.allCases), faces: Bool = false) throws -> [(Kind?, CGRect)] {
-        let size = CGSize(width: image.width, height: image.height)
+        let scan = Scan.of(image)
         var boxes: [(Kind?, CGRect)] = []
-        for obs in try recognize(image, corrected: false) {
-            guard let best = obs.topCandidates(1).first else { continue }
-            let s = best.string
+        for line in try scan.lines() {
+            let s = line.string
             for m in matches(in: s, kinds: kinds) {
-                guard let range = Range(m.range, in: s), let box = try best.boundingBox(for: range) else {
+                guard let range = Range(m.range, in: s), let box = try line.text.boundingBox(for: range) else {
                     throw DetectionError.missingBounds
                 }
-                let r = pixels(box.boundingBox, in: size)
+                let r = pixels(box.boundingBox, in: scan.size)
                 // A little extra all round, so the tops of letters aren't left showing.
                 let pad = max(2, r.height * 0.18)
                 boxes.append((m.kind, r.insetBy(dx: -pad, dy: -pad)))
             }
         }
         if faces {
-            let req = VNDetectFaceRectanglesRequest()
-            try VNImageRequestHandler(cgImage: image).perform([req])
-            for f in req.results ?? [] {
-                let r = pixels(f.boundingBox, in: size)
+            for r in try scan.faces() {
                 boxes.append((nil, r.insetBy(dx: -r.width * 0.15, dy: -r.height * 0.2)))
             }
         }
         return boxes
+    }
+
+    /// Every line of text (with its words), face and picture that one click can cover. Slow: call it off the main thread.
+    static func elements(in image: CGImage) throws -> [RedactElement] {
+        let scan = Scan.of(image)
+        let lines = try scan.lines().map { RedactElement(kind: .text, rect: $0.box, words: $0.words) }
+        return RedactPick.clean(lines: lines, faces: try scan.faces(), islands: try scan.islands(), pictures: try scan.pictures(), size: scan.size,
+                                detail: try scan.detail())
+    }
+
+    /// What Vision found in one image, worked out once and shared by Find and Hide and click to redact.
+    private final class Scan {
+        struct Line {
+            let text: VNRecognizedText
+            var string: String { text.string }
+            let box: CGRect
+            let words: [CGRect]
+        }
+
+        let image: CGImage
+        let size: CGSize
+        private let textOnce: Once<[Line]>, facesOnce: Once<[CGRect]>, picturesOnce: Once<[CGRect]>
+        private let detailOnce: Once<DetailMap>, islandsOnce: Once<[CGRect]>
+
+        init(_ image: CGImage) {
+            self.image = image
+            let size = CGSize(width: image.width, height: image.height)
+            self.size = size
+            textOnce = Once { try Scan.readLines(image, size: size) }
+            facesOnce = Once {
+                let req = VNDetectFaceRectanglesRequest()
+                try VNImageRequestHandler(cgImage: image).perform([req])
+                return (req.results ?? []).map { pixels($0.boundingBox, in: size) }
+            }
+            detailOnce = Once { try Scan.detail(of: image) }
+            islandsOnce = Once { [textOnce, detailOnce] in try detailOnce.get().islands(excluding: try textOnce.get().map(\.box)) }
+            picturesOnce = Once { try Scan.findPictures(image, size: size) }
+        }
+
+        func lines() throws -> [Line] { try textOnce.get() }
+        func faces() throws -> [CGRect] { try facesOnce.get() }
+        func pictures() throws -> [CGRect] { try picturesOnce.get() }
+        func detail() throws -> DetailMap { try detailOnce.get() }
+        func islands() throws -> [CGRect] { try islandsOnce.get() }
+
+        private static let lock = NSLock()
+        private static var recent: [Scan] = []
+
+        /// The scan for this image, kept for the last few images so reopening a tool is instant.
+        static func of(_ image: CGImage) -> Scan {
+            lock.withLock {
+                if let i = recent.firstIndex(where: { $0.image === image }) {
+                    let scan = recent.remove(at: i)
+                    recent.append(scan)
+                    return scan
+                }
+                let scan = Scan(image)
+                recent.append(scan)
+                if recent.count > 4 { recent.removeFirst() }
+                return scan
+            }
+        }
+
+        private static func readLines(_ image: CGImage, size: CGSize) throws -> [Line] {
+            try recognize(image, corrected: false).compactMap { obs in
+                guard let best = obs.topCandidates(1).first else { return nil }
+                let box = pixels(obs.boundingBox, in: size)
+                let s = best.string
+                let ranges = RedactPick.wordRanges(s)
+                var words: [CGRect] = ranges.map { range in
+                    guard let b = try? best.boundingBox(for: range) else { return RedactPick.estimate(range, in: s, line: box) }
+                    return pixels(b.boundingBox, in: size)
+                }
+                // Some text gives each word the whole line's box; share the line out instead.
+                if words.count > 1, words.contains(where: { $0.width > box.width * 0.95 }) {
+                    words = ranges.map { RedactPick.estimate($0, in: s, line: box) }
+                }
+                return Line(text: best, box: box, words: words)
+            }
+        }
+
+        private enum ScanError: Error { case unreadable }
+
+        /// A grayscale copy about 1,000 cells across: fine enough for small icons, quick to walk.
+        private static func detail(of image: CGImage) throws -> DetailMap {
+            let cell = max(1, CGFloat(max(image.width, image.height)) / 1000)
+            let w = max(1, Int((CGFloat(image.width) / cell).rounded())), h = max(1, Int((CGFloat(image.height) / cell).rounded()))
+            var gray = [UInt8](repeating: 0, count: w * h)
+            let drawn = gray.withUnsafeMutableBytes { buffer -> Bool in
+                guard let ctx = CGContext(data: buffer.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
+                                          space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
+                ctx.interpolationQuality = .medium
+                ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+                return true
+            }
+            guard drawn else { throw ScanError.unreadable }
+            // The context's rows run top down in memory, matching the map.
+            return DetailMap(gray: gray, width: w, height: h, cell: CGFloat(image.width) / CGFloat(w))
+        }
+
+        /// Photos, avatars, icons and other pictures: rectangles with strong edges, and whatever stands out.
+        private static func findPictures(_ image: CGImage, size: CGSize) throws -> [CGRect] {
+            let rects = VNDetectRectanglesRequest()
+            rects.maximumObservations = 32
+            rects.minimumConfidence = 0.6
+            rects.minimumAspectRatio = 0.2
+            rects.minimumSize = 0.02
+            rects.quadratureTolerance = 6
+            let salient = VNGenerateObjectnessBasedSaliencyImageRequest()
+            let animals = VNRecognizeAnimalsRequest()
+            try VNImageRequestHandler(cgImage: image).perform([rects, salient, animals])
+            var out = (rects.results ?? []).map { pixels($0.boundingBox, in: size) }
+            out += (animals.results ?? []).map { pixels($0.boundingBox, in: size) }
+            out += (salient.results ?? []).flatMap { $0.salientObjects ?? [] }.map { pixels($0.boundingBox, in: size) }
+            return out
+        }
+    }
+
+    /// Works something out the first time it's asked for, then hands back the same answer. A failure is tried again next time.
+    private final class Once<T> {
+        private let lock = NSLock()
+        private var value: T?
+        private let make: () throws -> T
+
+        init(_ make: @escaping () throws -> T) { self.make = make }
+
+        func get() throws -> T {
+            try lock.withLock {
+                if let value { return value }
+                let v = try make()
+                value = v
+                return v
+            }
+        }
     }
 
     /// All the text, in reading order. Slow: call it off the main thread.

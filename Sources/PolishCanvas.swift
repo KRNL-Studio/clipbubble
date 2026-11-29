@@ -6,7 +6,7 @@ import QuartzCore
 // with the same painter the export uses, so nothing shifts between the editor and the copy.
 
 enum PolishTool: String, CaseIterable, Identifiable {
-    case select, crop, arrow, line, rect, ellipse, pen, text, step, measure, highlight, redact
+    case select, crop, arrow, line, rect, ellipse, pen, text, step, measure, highlight, redact, pick
     var id: String { rawValue }
 
     var title: String {
@@ -23,6 +23,7 @@ enum PolishTool: String, CaseIterable, Identifiable {
         case .measure: return "Measure"
         case .highlight: return "Spotlight"
         case .redact: return "Redact"
+        case .pick: return "Click to Redact"
         }
     }
 
@@ -40,6 +41,7 @@ enum PolishTool: String, CaseIterable, Identifiable {
         case .measure: return "m"
         case .highlight: return "h"
         case .redact: return "b"
+        case .pick: return "x"
         }
     }
 
@@ -57,13 +59,14 @@ enum PolishTool: String, CaseIterable, Identifiable {
         case .measure: return "ruler"
         case .highlight: return "light.max"
         case .redact: return "eye.slash"
+        case .pick: return "hand.point.up.left.and.text"
         }
     }
 
     var kind: Mark.Kind? { Mark.Kind(rawValue: rawValue) }
 
     /// The toolbar's groups.
-    static let groups: [[PolishTool]] = [[.select, .crop], [.arrow, .line, .rect, .ellipse, .pen], [.text, .step, .measure], [.highlight, .redact]]
+    static let groups: [[PolishTool]] = [[.select, .crop], [.arrow, .line, .rect, .ellipse, .pen], [.text, .step, .measure], [.highlight, .redact, .pick]]
 }
 
 /// Where the picture sits in the view, and how big.
@@ -152,6 +155,8 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
         case handle(Mark, Handle, CGPoint)
         case pan(CGPoint)
         case cropNew(CGPoint), cropMove(CGPoint), cropHandle(Int, Int, CGRect)
+        /// Click to redact: where it started in source pixels and in the view, whether ⌥ was down, and the band once it's a drag.
+        case pick(CGPoint, CGPoint, Bool, CGRect?)
     }
     private var drag = Drag.none
     private var recorded = false
@@ -164,6 +169,17 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
     private var editingBefore = ""
 
     private let animDuration: CFTimeInterval = 0.24, fadeDuration: CFTimeInterval = 0.16
+
+    // Click to redact. The hover box glides toward what's under the pointer; covers flash as they go on and off.
+    private var pickShown: [RedactElement]?
+    private var pickAppear: CFTimeInterval = 0
+    private var pointer: CGPoint?
+    private var hoverTarget: RedactPick.Hit?, hoverShown: CGRect?, hoverAlpha: CGFloat = 0, hoverCovering = true
+    private var bandPreview: [CGRect] = []
+    private var flashes: [(rect: CGRect, start: CFTimeInterval, adding: Bool)] = []
+    private var lastTick: CFTimeInterval = 0
+    private let outlineFade: CFTimeInterval = 0.32, flashDuration: CFTimeInterval = 0.42
+    private var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
 
     // MARK: Sync
 
@@ -178,6 +194,7 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
         requestBase()
         if let id = editingID, m.mark(id) == nil { endTextEdit(commit: false) }
         layoutEditor()
+        syncPick(m)
         needsDisplay = true
         window?.invalidateCursorRects(for: self)
     }
@@ -305,8 +322,9 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
             layoutEditor()
         }
         if oldBase != nil, now - fadeStart >= fadeDuration { oldBase = nil }
+        let picking = tickPick(now)
         needsDisplay = true
-        if anim == nil && oldBase == nil { link?.invalidate(); link = nil }
+        if anim == nil && oldBase == nil && !picking { link?.invalidate(); link = nil }
     }
 
     // MARK: Drawing
@@ -330,6 +348,7 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
             PolishRenderer.drawImage(m.preview.cropping(to: previewRect(m, g.crop)) ?? m.preview, in: g.view(g.crop), ctx: ctx)
         }
         drawMarks(m, g, ctx)
+        if m.tool == .pick { drawPick(m, g, ctx) }
         drawSelection(m, g, ctx)
     }
 
@@ -527,6 +546,12 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
         guard v.hasFiniteCoordinates, p.hasFiniteCoordinates else { return }
 
         if m.tool == .crop { cropDown(m, g, v, p); return }
+        if m.tool == .pick {
+            // A double-click would cover and then uncover at once; the first click has done the work.
+            if e.clickCount == 1 { drag = .pick(p, v, e.modifierFlags.contains(.option), nil) }
+            if m.elements == nil { m.loadElements() }
+            return
+        }
 
         // The selected mark's handles come first, whatever the tool.
         if let id = m.selection, let mk = m.mark(id), let h = handle(at: v, for: mk, g) {
@@ -653,6 +678,15 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
             drag = .cropMove(p)
         case .cropHandle(let dx, let dy, let rect):
             m.cropDraft = clampCrop(m, PolishCanvas.resize(rect, dx, dy, to: p, square: shift))
+        case .pick(let start, let startView, let word, let band):
+            // A few points of wobble is still a click.
+            guard band != nil || hypot(v.x - startView.x, v.y - startView.y) > 4 else { return }
+            let r = CGRect(x: min(start.x, p.x), y: min(start.y, p.y), width: abs(p.x - start.x), height: abs(p.y - start.y))
+            drag = .pick(start, startView, word, r)
+            bandPreview = m.pickBand(r, word: word)
+            hoverTarget = nil
+            startLink()
+            needsDisplay = true
         }
     }
 
@@ -674,6 +708,11 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
                 if mk.kind == .pen { mk.points = Mark.smooth(mk.points, minGap: 1.5 / g.layout.scale) }
                 m.update(id) { $0 = mk }
             }
+        case .pick(let start, _, let word, let band):
+            bandPreview = []
+            let change = band.map { m.pick(band: $0, word: word) } ?? m.pick(at: start, word: word, slop: 3 / g.layout.scale)
+            flash(change)
+            needsDisplay = true
         default: break
         }
     }
@@ -734,7 +773,7 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
         }
         let cursor: NSCursor
         switch m.tool {
-        case .select: cursor = .arrow
+        case .select, .pick: cursor = .arrow
         case .text: cursor = .iBeam
         default: cursor = .crosshair
         }
@@ -748,6 +787,11 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
         }
         if m.tool == .select {
             for mk in m.doc.marks { add(g.view(mk.bounds).insetBy(dx: -4, dy: -4), .openHand) }
+        }
+        if m.tool == .pick {
+            let image = g.view(g.crop)
+            for e in m.elements ?? [] { add(g.view(e.rect).intersection(image), .pointingHand) }
+            return
         }
         if let id = m.selection, let mk = m.mark(id) {
             for (_, p) in handles(mk, g) {
@@ -884,6 +928,227 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
             m.selection = nil
         } else {
             m.doc.marks[index].text = text
+        }
+    }
+}
+
+// MARK: - Click to redact
+
+extension PolishCanvas {
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        for area in trackingAreas where area.owner === self { removeTrackingArea(area) }
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                                       owner: self, userInfo: nil))
+    }
+
+    override func mouseMoved(with e: NSEvent) {
+        guard model?.tool == .pick, let g = geometry else { return super.mouseMoved(with: e) }
+        let p = g.source(convert(e.locationInWindow, from: nil))
+        pointer = p.hasFiniteCoordinates ? p : nil
+        updateHover()
+    }
+
+    override func mouseExited(with e: NSEvent) {
+        pointer = nil
+        updateHover()
+    }
+
+    override func flagsChanged(with e: NSEvent) {
+        super.flagsChanged(with: e)
+        // ⌥ switches the highlight between the line and the word under the pointer.
+        if model?.tool == .pick { updateHover(); needsDisplay = true }
+    }
+
+    private var optionDown: Bool { NSEvent.modifierFlags.contains(.option) }
+
+    private func syncPick(_ m: PolishModel) {
+        guard m.tool == .pick else {
+            pointer = nil; hoverTarget = nil; hoverShown = nil; hoverAlpha = 0; bandPreview = []; pickShown = nil
+            return
+        }
+        if m.elements != pickShown {
+            // Outlines fade in when the scan lands, not every time the tool is picked again.
+            if pickShown == nil, m.elements != nil { pickAppear = CACurrentMediaTime() }
+            pickShown = m.elements
+            startLink()
+        }
+        if m.findingElements { startLink() }
+        updateHover()
+    }
+
+    private func updateHover() {
+        guard let m = model, m.tool == .pick, let g = geometry, let p = pointer, g.crop.contains(p), !isBanding else {
+            if hoverTarget != nil { hoverTarget = nil; startLink() }
+            return
+        }
+        let hit = m.pickHit(at: p, word: optionDown, slop: 3 / g.layout.scale)
+        guard hit != hoverTarget else { return }
+        hoverTarget = hit
+        if let hit {
+            // Appearing from nothing, the box starts where it lands; between targets, it glides.
+            if hoverShown == nil || hoverAlpha < 0.05 || reduceMotion { hoverShown = hit.rect }
+            hoverCovering = hit.covering
+        }
+        startLink()
+    }
+
+    private var isBanding: Bool {
+        if case .pick(_, _, _, let band) = drag { return band != nil }
+        return false
+    }
+
+    private func flash(_ change: PolishModel.PickChange) {
+        let now = CACurrentMediaTime()
+        flashes += change.added.map { ($0, now, true) } + change.removed.map { ($0, now, false) }
+        hoverTarget = nil
+        hoverAlpha = 0
+        if !flashes.isEmpty { startLink() }
+        // The pointer is still there: once the cover has landed, show what a second click would do.
+        DispatchQueue.main.asyncAfter(deadline: .now() + (reduceMotion ? 0 : 0.2)) { [weak self] in self?.updateHover() }
+    }
+
+    /// Steps the click-to-redact animations. Returns whether any are still running.
+    private func tickPick(_ now: CFTimeInterval) -> Bool {
+        let dt = lastTick == 0 ? 1.0 / 60 : min(0.1, now - lastTick)
+        lastTick = now
+        guard let m = model, m.tool == .pick else { flashes.removeAll(); lastTick = 0; return false }
+        flashes.removeAll { now - $0.start >= flashDuration }
+        var running = !flashes.isEmpty || m.findingElements || (pickShown != nil && now - pickAppear < outlineFade)
+        // Ease toward the target: quick to follow the pointer, never jumpy.
+        let k = CGFloat(1 - exp(-dt / 0.055))
+        let wantAlpha: CGFloat = hoverTarget == nil ? 0 : 1
+        hoverAlpha += (wantAlpha - hoverAlpha) * CGFloat(1 - exp(-dt / 0.07))
+        if abs(hoverAlpha - wantAlpha) < 0.01 { hoverAlpha = wantAlpha } else { running = true }
+        if let t = hoverTarget?.rect, let s = hoverShown {
+            if reduceMotion { hoverShown = t } else {
+                let next = CGRect(x: s.minX + (t.minX - s.minX) * k, y: s.minY + (t.minY - s.minY) * k,
+                                  width: s.width + (t.width - s.width) * k, height: s.height + (t.height - s.height) * k)
+                let close = abs(next.minX - t.minX) + abs(next.minY - t.minY) + abs(next.maxX - t.maxX) + abs(next.maxY - t.maxY) < 0.5
+                hoverShown = close ? t : next
+                if !close { running = true }
+            }
+        }
+        if !running { lastTick = 0 }
+        return running
+    }
+
+    private func rounded(_ r: CGRect) -> CGPath {
+        let c = min(4, r.width / 2, r.height / 4)
+        return CGPath(roundedRect: r, cornerWidth: c, cornerHeight: c, transform: nil)
+    }
+
+    private func drawPick(_ m: PolishModel, _ g: Geometry, _ ctx: CGContext) {
+        let now = CACurrentMediaTime(), accent = NSColor.controlAccentColor.cgColor
+        let image = g.view(g.crop)
+        ctx.saveGState()
+        defer { ctx.restoreGState() }
+        ctx.clip(to: image)
+
+        // A soft light sweeps across while Vision looks.
+        if m.findingElements && !reduceMotion {
+            let phase = CGFloat((now * 0.7).truncatingRemainder(dividingBy: 1))
+            let w = max(120, image.width * 0.3), x = image.minX - w + (image.width + w * 2) * phase
+            let colors = [accent.copy(alpha: 0)!, accent.copy(alpha: 0.13)!, accent.copy(alpha: 0)!] as CFArray
+            if let gradient = CGGradient(colorsSpace: nil, colors: colors, locations: [0, 0.5, 1]) {
+                ctx.drawLinearGradient(gradient, start: CGPoint(x: x, y: 0), end: CGPoint(x: x + w, y: 0), options: [])
+            }
+        }
+
+        let covers = m.covers
+        if let elements = pickShown {
+            let t = min(1, max(0, (now - pickAppear) / outlineFade)), fade = CGFloat(1 - pow(1 - t, 2))
+            // Already hidden: the cover speaks for itself.
+            let open = elements.filter { e in !covers.contains { $0.rect.insetBy(dx: -2, dy: -2).contains(e.rect) } }
+            let outlines = CGMutablePath()
+            for e in open { outlines.addPath(rounded(g.view(e.rect).insetBy(dx: -1.5, dy: -1.5))) }
+            ctx.addPath(outlines)
+            ctx.setFillColor(accent.copy(alpha: 0.05 * fade)!)
+            ctx.fillPath()
+            // A pale halo under the accent line keeps it visible on accent-colored backgrounds too.
+            ctx.addPath(outlines)
+            ctx.setStrokeColor(CGColor(gray: 1, alpha: 0.45 * fade))
+            ctx.setLineWidth(2.5)
+            ctx.strokePath()
+            ctx.addPath(outlines)
+            ctx.setStrokeColor(accent.copy(alpha: 0.5 * fade)!)
+            ctx.setLineWidth(1)
+            ctx.strokePath()
+            // With ⌥ held, the words of the line under the pointer show where one click lands.
+            if optionDown, let p = pointer, let i = RedactPick.element(at: p, in: elements, slop: 3 / g.layout.scale),
+               elements[i].kind == .text, elements[i].words.count > 1 {
+                ctx.setStrokeColor(accent.copy(alpha: 0.5 * fade)!)
+                for w in elements[i].words { ctx.addPath(rounded(g.view(w).insetBy(dx: -1, dy: -1))) }
+                ctx.strokePath()
+            }
+        }
+
+        if case .pick(_, _, _, let band?) = drag {
+            let r = g.view(band)
+            ctx.setFillColor(accent.copy(alpha: 0.08)!)
+            ctx.fill(r)
+            ctx.setStrokeColor(accent.copy(alpha: 0.75)!)
+            ctx.setLineWidth(1)
+            ctx.setLineDash(phase: 0, lengths: [4, 3])
+            ctx.stroke(r.insetBy(dx: 0.5, dy: 0.5))
+            ctx.setLineDash(phase: 0, lengths: [])
+            for c in bandPreview {
+                ctx.addPath(rounded(g.view(c)))
+                ctx.setFillColor(accent.copy(alpha: 0.22)!)
+                ctx.setStrokeColor(accent.copy(alpha: 0.9)!)
+                ctx.setLineWidth(1.5)
+                ctx.drawPath(using: .fillStroke)
+            }
+        }
+
+        if let r = hoverShown, hoverAlpha > 0.01 {
+            let a = hoverAlpha, path = rounded(g.view(r))
+            ctx.addPath(path)
+            ctx.setStrokeColor(CGColor(gray: 1, alpha: 0.8 * a))
+            ctx.setLineWidth(3.5)
+            ctx.strokePath()
+            ctx.addPath(path)
+            if hoverCovering {
+                ctx.setFillColor(accent.copy(alpha: 0.2 * a)!)
+                ctx.setStrokeColor(accent.copy(alpha: 0.95 * a)!)
+                ctx.setLineWidth(1.5)
+                ctx.drawPath(using: .fillStroke)
+            } else {
+                // Over a cover, a dashed outline says the click takes it off.
+                ctx.setFillColor(CGColor(gray: 1, alpha: 0.14 * a))
+                ctx.fillPath()
+                ctx.addPath(path)
+                ctx.setStrokeColor(accent.copy(alpha: 0.95 * a)!)
+                ctx.setLineWidth(1.5)
+                ctx.setLineDash(phase: 0, lengths: [4, 3])
+                ctx.strokePath()
+                ctx.setLineDash(phase: 0, lengths: [])
+            }
+        }
+
+        for f in flashes {
+            let t = CGFloat(min(1, (now - f.start) / flashDuration)), e = 1 - (1 - t) * (1 - t)
+            let r = g.view(f.rect)
+            if f.adding {
+                // The cover lands with a bright wash that settles, and a ring that spreads out.
+                ctx.addPath(rounded(r))
+                ctx.setFillColor(CGColor(gray: 1, alpha: 0.55 * (1 - e)))
+                ctx.fillPath()
+                let grow = reduceMotion ? 0 : 6 * e
+                ctx.addPath(rounded(r.insetBy(dx: -grow, dy: -grow)))
+                ctx.setStrokeColor(accent.copy(alpha: 0.9 * (1 - e))!)
+                ctx.setLineWidth(2)
+                ctx.strokePath()
+            } else {
+                // Taken off: the outline lingers and fades where the cover was.
+                let shrink = reduceMotion ? 0 : 3 * e
+                ctx.addPath(rounded(r.insetBy(dx: shrink, dy: shrink)))
+                ctx.setStrokeColor(accent.copy(alpha: 0.8 * (1 - e))!)
+                ctx.setLineWidth(1.5)
+                ctx.setLineDash(phase: 0, lengths: [4, 3])
+                ctx.strokePath()
+                ctx.setLineDash(phase: 0, lengths: [])
+            }
         }
     }
 }

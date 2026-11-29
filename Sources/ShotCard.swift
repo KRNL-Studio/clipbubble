@@ -10,6 +10,8 @@ final class ShotCardState: ObservableObject {
     enum CopyFeedback { case copied, failed }
 
     @Published var url: URL?
+    /// Bumps when a new screenshot replaces the one showing, so the card can nod at it.
+    @Published var arrivals = 0
     @Published var copyFeedback: CopyFeedback?
     @Published var polishStatus: OneShotStatus?
     @Published var polished: OneShot.Output? {
@@ -132,6 +134,7 @@ final class ShotCard {
     private var hovering = false
     private var dragging = false
     private var generation = 0
+    private var anchor = CGPoint(x: 1, y: 0)
 
     var onPolish: (URL, @escaping (OneShot.Output?) -> Void) -> Bool = { _, _ in false }
     var onEdit: (URL) -> Void = { _ in }
@@ -142,7 +145,8 @@ final class ShotCard {
     var frame: NSRect { panel.frame }
 
     init() {
-        let container = glass(frame: NSRect(origin: .zero, size: ShotCard.size), radius: 16)
+        panel.appearance = nil
+        let container = glass(frame: NSRect(origin: .zero, size: ShotCard.size), radius: Glass.radius, material: Glass.material)
         let host = ClickThroughHostingView(rootView: ShotCardView(state: state))
         host.frame = container.bounds
         host.autoresizingMask = [.width, .height]
@@ -211,7 +215,9 @@ final class ShotCard {
             if dropped { self.hide(animated: false) }
             else if !self.hovering { self.schedule(after: 2.5) }
         }
+        let replacing = panel.isVisible && state.url != nil && state.url != url
         state.url = url
+        if replacing { state.arrivals += 1 }
         dragging = false
         copyFeedbackWork?.cancel()
         polishFeedbackWork?.cancel()
@@ -225,20 +231,20 @@ final class ShotCard {
         x = min(max(x, area.minX + 8), area.maxX - s.width - 8)
         y = min(max(y, area.minY + 8), area.maxY - s.height - 8)
         let end = NSRect(x: x, y: y, width: s.width, height: s.height)
-        let start = end.offsetBy(dx: right ? 24 : -24, dy: 0)
+        anchor = Motion.anchor(facing: b, from: end)
+        // The window sits where it ends up at once; only its content moves, on Core Animation, so nothing redraws
+        // per frame and a screenshot taken mid-slide picks up from wherever the card is.
         let wasVisible = panel.isVisible
+        panel.setFrame(end, display: false)
         if !wasVisible {
             hovering = false
-            panel.setFrame(start, display: false)
             panel.contentView?.layoutSubtreeIfNeeded()
             panel.alphaValue = 0
             panel.orderFrontRegardless()
-        }
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.28
-            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.9, 0.25, 1)
-            panel.animator().setFrame(end, display: true)
-            panel.animator().alphaValue = 1
+            Motion.appear(panel, anchor: anchor, scale: 0.9, fade: 0.16)
+        } else {
+            // Already out, maybe still fading in or out: come back to full. A new screenshot gets a nod from the view.
+            Motion.appear(panel, anchor: anchor, scale: nil, fade: 0.12)
         }
         schedule(after: 6)
     }
@@ -248,20 +254,16 @@ final class ShotCard {
         guard panel.isVisible else { return }
         guard animated else { finishHide(); return }
         let generation = self.generation
-        let f = panel.frame
-        NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.18
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
-            panel.animator().alphaValue = 0
-            panel.animator().setFrame(f.offsetBy(dx: 0, dy: -8), display: true)
-        }, completionHandler: { [weak self] in
+        // Back into the bubble it came from.
+        Motion.disappear(panel, anchor: anchor, scale: 0.92, duration: 0.18) { [weak self] in
             guard let self, self.generation == generation, self.panel.isVisible, self.panel.alphaValue < 0.01 else { return }
             self.finishHide()
-        })
+        }
     }
 
     private func finishHide() {
         panel.orderOut(nil)
+        Motion.settle(panel)
         copyFeedbackWork?.cancel()
         polishFeedbackWork?.cancel()
         generation += 1
@@ -287,14 +289,16 @@ final class ShotCard {
 private struct ShotCardView: View {
     @ObservedObject var state: ShotCardState
     @State private var hoverThumb = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(spacing: 10) {
             ZStack(alignment: .topTrailing) {
                 if let url = state.url {
                     ZStack {
-                        Thumb(path: url.path, px: 640, fit: true)
+                        Thumb(path: url.path, px: 640, fit: true, corner: 7)
                             .id(url)
+                            .transition(.opacity)
                             .opacity(state.polishedThumbnail == nil ? 1 : 0)
                         if let thumbnail = state.polishedThumbnail {
                             Image(nsImage: thumbnail).resizable().scaledToFit()
@@ -302,19 +306,22 @@ private struct ShotCardView: View {
                         }
                     }
                         .animation(.easeInOut(duration: 0.22), value: state.polishedThumbnail != nil)
+                        .animation(.easeOut(duration: 0.2), value: url)
+                        .shadow(color: .black.opacity(0.18), radius: 4, y: 1)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .padding(6)
-                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.white.opacity(0.05)))
+                        .padding(8)
+                        .background(RoundedRectangle(cornerRadius: Glass.inner, style: .continuous).fill(Color.primary.opacity(0.05)))
                         .overlay(alignment: .bottomLeading) {
                             Label("Drag", systemImage: "hand.draw")
                                 .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(.white)
                                 .padding(.horizontal, 7).padding(.vertical, 3)
                                 .background(.black.opacity(0.55), in: Capsule())
                                 .padding(8)
                                 .opacity(hoverThumb ? 1 : 0)
                         }
-                        .scaleEffect(hoverThumb ? 1.015 : 1)
-                        .animation(.spring(response: 0.25, dampingFraction: 0.8), value: hoverThumb)
+                        .scaleEffect(hoverThumb && !reduceMotion ? 1.015 : 1)
+                        .animation(Motion.touch, value: hoverThumb)
                         .onHover { hoverThumb = $0 }
                         .overlay { ShotDragView(state: state) }
                         .help("Drag it anywhere")
@@ -323,58 +330,94 @@ private struct ShotCardView: View {
                     Image(systemName: "xmark")
                         .font(.system(size: 9, weight: .bold))
                         .frame(width: 20, height: 20)
-                        .background(.black.opacity(0.5), in: Circle())
+                        .background(.black.opacity(hoverThumb ? 0.6 : 0.4), in: Circle())
                         .foregroundStyle(.white.opacity(0.9))
+                        .frame(width: 28, height: 28)
+                        .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
-                .padding(6)
+                .buttonStyle(PressStyle())
+                .padding(2)
                 .help("Dismiss")
+                .accessibilityLabel("Dismiss")
             }
             .frame(height: 150)
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Button(action: state.polish) {
                     Group {
                         if state.polishStatus == .rendering {
                             ProgressView().controlSize(.small).colorScheme(.dark)
                         } else if state.polishStatus == .copied {
-                            HStack(spacing: 4) {
-                                Text("Copied")
-                                Image(systemName: "checkmark")
-                            }
+                            Label("Copied", systemImage: "checkmark")
                         } else {
                             Label(state.polishLabel, systemImage: state.polishStatus?.symbol ?? "sparkles")
                         }
                     }
                         .font(.system(size: 12.5, weight: .semibold))
+                        .contentTransition(.symbolEffect(.replace))
                         .frame(maxWidth: .infinity).frame(height: 30)
                         .background(LinearGradient(colors: [Color(red: 0.42, green: 0.36, blue: 0.98), Color(red: 0.84, green: 0.43, blue: 0.99)],
                                                    startPoint: .leading, endPoint: .trailing),
                                     in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(.white.opacity(0.18)))
                         .foregroundStyle(.white)
                 }
                 .buttonStyle(PressStyle())
                 .disabled(state.polishStatus == .rendering)
                 .accessibilityLabel(state.polishLabel)
                 .help("Polish and copy")
-                Button("Edit", action: state.edit)
-                    .buttonStyle(.link)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.primary)
-                    .help("Edit in Polish")
+                Button(action: state.edit) {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .frame(width: 30, height: 30)
+                }
+                .buttonStyle(CardButtonStyle())
+                .accessibilityLabel("Edit in Polish")
+                .help("Edit in Polish")
                 Button(action: state.copy) {
                     Label(state.copyLabel, systemImage: state.copyIcon)
                         .font(.system(size: 12.5, weight: .medium))
-                        .frame(width: state.polished == nil ? 92 : 108, height: 30)
-                        .background(Color.primary.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .foregroundStyle(.primary)
                         .contentTransition(.symbolEffect(.replace))
+                        .frame(width: state.polished == nil ? 92 : 112, height: 30)
                 }
-                .buttonStyle(PressStyle())
+                .buttonStyle(CardButtonStyle())
                 .help("Copy the original screenshot")
             }
+            .animation(Motion.snappy, value: state.polished == nil)
+            .animation(Motion.touch, value: state.copyLabel)
+            .animation(Motion.touch, value: state.polishLabel)
         }
         .padding(12)
+        .keyframeAnimator(initialValue: 1.0, trigger: reduceMotion ? 0 : state.arrivals) { v, scale in
+            v.scaleEffect(scale)
+        } keyframes: { _ in
+            KeyframeTrack {
+                SpringKeyframe(0.98, duration: 0.08, spring: .snappy)
+                SpringKeyframe(1, duration: 0.3, spring: .bouncy)
+            }
+        }
         .onHover { state.hovered($0) }
+    }
+}
+
+/// The card's plain buttons: a quiet fill that brightens under the pointer and gives under a press.
+private struct CardButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View { Face(configuration: configuration) }
+
+    private struct Face: View {
+        let configuration: Configuration
+        @State private var hover = false
+
+        var body: some View {
+            configuration.label
+                .foregroundStyle(.primary)
+                .background(Color.primary.opacity(configuration.isPressed ? 0.18 : hover ? 0.14 : 0.09),
+                            in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .scaleEffect(configuration.isPressed ? 0.96 : 1)
+                .animation(Motion.touch, value: configuration.isPressed)
+                .animation(.easeOut(duration: 0.12), value: hover)
+                .onHover { hover = $0 }
+        }
     }
 }
 
@@ -455,12 +498,21 @@ struct ShotDragView: NSViewRepresentable {
     }
 }
 
-/// A button that gives a little under the finger.
+/// A button that gives a little under the finger, and brightens under the pointer.
 private struct PressStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed ? 0.96 : 1)
-            .brightness(configuration.isPressed ? -0.05 : 0)
-            .animation(.spring(response: 0.2, dampingFraction: 0.7), value: configuration.isPressed)
+    func makeBody(configuration: Configuration) -> some View { Face(configuration: configuration) }
+
+    private struct Face: View {
+        let configuration: Configuration
+        @State private var hover = false
+
+        var body: some View {
+            configuration.label
+                .scaleEffect(configuration.isPressed ? 0.96 : 1)
+                .brightness(configuration.isPressed ? -0.05 : hover ? 0.04 : 0)
+                .animation(Motion.touch, value: configuration.isPressed)
+                .animation(.easeOut(duration: 0.12), value: hover)
+                .onHover { hover = $0 }
+        }
     }
 }

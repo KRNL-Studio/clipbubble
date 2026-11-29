@@ -139,6 +139,7 @@ enum Mascots {
 // MARK: - Views
 
 /// The mascot inside the bubble. Everything is a cheap transform; nothing animates while idle except a blink.
+/// Reduce Motion keeps the faces it pulls but drops the wiggle and the hop.
 struct MascotView: View {
     let mascot: Mascot
     let hover: Bool
@@ -146,14 +147,15 @@ struct MascotView: View {
     let happy: Bool
     let hoverTicks: Int
     let happyTicks: Int
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var mood: String { happy || pressed ? "active" : hover ? "hover" : "idle" }
 
     var body: some View {
         face
             .scaleEffect(x: pressed ? 1.14 : 1, y: pressed ? 0.84 : 1, anchor: .bottom)
-            .animation(.spring(response: 0.2, dampingFraction: 0.45), value: pressed)
-            .keyframeAnimator(initialValue: 0.0, trigger: hoverTicks) { v, angle in
+            .animation(reduceMotion ? .easeOut(duration: 0.1) : .spring(response: 0.2, dampingFraction: 0.45), value: pressed)
+            .keyframeAnimator(initialValue: 0.0, trigger: reduceMotion ? 0 : hoverTicks) { v, angle in
                 v.rotationEffect(.degrees(angle))
             } keyframes: { _ in
                 KeyframeTrack {
@@ -163,7 +165,7 @@ struct MascotView: View {
                     CubicKeyframe(0, duration: 0.12)
                 }
             }
-            .keyframeAnimator(initialValue: 0.0, trigger: happyTicks) { v, y in
+            .keyframeAnimator(initialValue: 0.0, trigger: reduceMotion ? 0 : happyTicks) { v, y in
                 v.offset(y: y)
             } keyframes: { _ in
                 KeyframeTrack {

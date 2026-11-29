@@ -273,7 +273,7 @@ func bubbleTests() {
 
     // Off again.
     r.model.hideBubble = false
-    check(until { bubble.isVisible && abs(bubble.alphaValue - 0.4) < 0.05 }, "switching it off brings the bubble back, dimmed")
+    check(until { bubble.isVisible && abs(bubble.alphaValue - AppDelegate.idleAlpha) < 0.05 }, "switching it off brings the bubble back, dimmed")
     r.settle()
     check(bubble.isVisible, "and it stays")
 

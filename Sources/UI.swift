@@ -1050,7 +1050,7 @@ struct PolishedFile: Hashable {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private static let restingAlpha: CGFloat = 0.4
     /// See-through at rest, unless Reduce Transparency asks for things to stay solid.
-    private static var idleAlpha: CGFloat { Motion.reducedTransparency ? 0.85 : restingAlpha }
+    static var idleAlpha: CGFloat { Motion.reducedTransparency ? 0.85 : restingAlpha }
     private static let margin: CGFloat = 10
     /// Seconds the bubble stays after the last thing that needed it, in Hide bubble until needed.
     static var hideAfter: TimeInterval = 3

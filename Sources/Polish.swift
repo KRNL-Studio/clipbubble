@@ -1,4 +1,8 @@
+#if os(macOS)
 import AppKit
+#elseif os(iOS)
+import UIKit
+#endif
 import CoreImage
 import ImageIO
 import UniformTypeIdentifiers
@@ -18,13 +22,25 @@ struct RGBA: Codable, Equatable, Hashable {
         self.init(CGFloat((hex >> 16) & 0xFF) / 255, CGFloat((hex >> 8) & 0xFF) / 255, CGFloat(hex & 0xFF) / 255, alpha)
     }
 
+#if os(macOS)
     init(_ ns: NSColor) {
         let c = ns.usingColorSpace(.sRGB) ?? .black
         self.init(c.redComponent, c.greenComponent, c.blueComponent, c.alphaComponent)
     }
 
-    var cg: CGColor { CGColor(srgbRed: r, green: g, blue: b, alpha: a) }
     var ns: NSColor { NSColor(srgbRed: r, green: g, blue: b, alpha: a) }
+#elseif os(iOS)
+    init(_ ui: UIColor) {
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let components = ui.cgColor.converted(to: space, intent: .defaultIntent, options: nil)?.components,
+              components.count == 4 else { self = .black; return }
+        self.init(components[0], components[1], components[2], components[3])
+    }
+
+    var ui: UIColor { UIColor(cgColor: cg) }
+#endif
+
+    var cg: CGColor { CGColor(srgbRed: r, green: g, blue: b, alpha: a) }
     func alpha(_ x: CGFloat) -> RGBA { RGBA(r, g, b, x) }
     /// Black or white, whichever reads better on this color.
     var contrast: RGBA { (0.299 * r + 0.587 * g + 0.114 * b) > 0.62 ? RGBA(0, 0, 0) : RGBA(1, 1, 1) }
@@ -407,10 +423,12 @@ enum PolishRenderer {
         return CGImageDestinationFinalize(dest) ? data as Data : nil
     }
 
+#if os(macOS)
     static var saveFolder: URL? {
         guard let path = UserDefaults.standard.string(forKey: "polish.folder"), !path.isEmpty else { return nil }
         return URL(fileURLWithPath: path)
     }
+#endif
 
     static func polishedFilename(base: String, copy: Int = 1) -> String {
         let suffix = copy == 1 ? " polished.png" : " polished \(copy).png"
@@ -424,6 +442,7 @@ enum PolishRenderer {
         return prefix + suffix
     }
 
+#if os(macOS)
     /// Temporary originals default to the watched screenshot folder. A saved copy always outlives the handoff.
     static func saveURL(for source: URL) -> URL? {
         let custom = saveFolder
@@ -454,14 +473,17 @@ enum PolishRenderer {
         }
         return url
     }
+#endif
 }
 
+#if os(macOS)
 extension PolishRenderer {
     /// A copy this editor saved, so the screenshot watcher doesn't treat it as a new screenshot.
     static func isPolished(_ url: URL) -> Bool {
         url.deletingPathExtension().lastPathComponent.range(of: #" polished( \d+)?$"#, options: .regularExpression) != nil
     }
 }
+#endif
 
 // MARK: - Undo
 

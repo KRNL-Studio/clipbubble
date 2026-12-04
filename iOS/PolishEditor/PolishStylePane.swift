@@ -138,6 +138,7 @@ struct PolishStylePane: View {
                     .font(.headline.weight(.bold))
                 Text(matchingPreset ?? "Custom")
                     .font(.caption.weight(.bold))
+                    .lineLimit(1)
                     .foregroundStyle(matchingPreset == nil ? .secondary : PolishTheme.ink)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 4)
@@ -419,11 +420,12 @@ struct PolishStylePane: View {
 
             switch session.doc.style.background {
             case .solid:
-                HStack(spacing: 6) {
+                // Each swatch shares the row's width, so six presets and the picker fit a 320pt iPhone SE card
+                // without spilling past its edge (fixed 40pt slots plus spacing overflowed on 375pt screens).
+                HStack(spacing: 0) {
                     ForEach(Self.solidSwatches) { item in
                         solidSwatch(item.color, label: item.label)
                     }
-                    Spacer(minLength: 0)
                     Button {
                         PolishHaptics.light()
                         beforeColor = session.doc
@@ -438,7 +440,7 @@ struct PolishStylePane: View {
                                     .foregroundStyle(Color(uiColor: rememberedSolid.contrast.ui))
                             }
                             .frame(width: 34, height: 34)
-                            .frame(width: 40, height: 40)
+                            .frame(maxWidth: .infinity, minHeight: 44)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(PolishScaleButtonStyle(scale: 0.9))
@@ -542,7 +544,7 @@ struct PolishStylePane: View {
                     }
                 }
                 .frame(width: 34, height: 34)
-                .frame(width: 40, height: 40)
+                .frame(maxWidth: .infinity, minHeight: 44)
                 .contentShape(Rectangle())
         }
         .buttonStyle(PolishScaleButtonStyle(scale: 0.9))

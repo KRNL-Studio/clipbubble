@@ -1,4 +1,5 @@
 import AppKit
+import CoreImage
 import QuartzCore
 
 // The editor's canvas: shows the polished picture, and draws, selects, moves and resizes marks on it.
@@ -120,16 +121,26 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
     override var acceptsFirstResponder: Bool { true }
     override var mouseDownCanMoveWindow: Bool { false }
 
-    // What's on screen. `shown` animates toward the target when the style changes.
+    // What's on screen. `shown` animates toward the target when the style or zoom changes.
     private var shown: Geometry?
     var geometry: Geometry? { shown }
-    private var anim: (from: Geometry, to: Geometry, start: CFTimeInterval)?
-    private var base: CGImage?, oldBase: CGImage?, fadeStart: CFTimeInterval = 0
+    /// `reshape` is a change of style or crop: until the new base lands, the canvas draws a live stand-in.
+    private var anim: (from: Geometry, to: Geometry, start: CFTimeInterval, reshape: Bool)?
+    private var base: CGImage?
     private var baseKey: BaseKey?, wantedKey: BaseKey?
     private var baseWork: DispatchWorkItem?
     private var generation = 0
+    /// A render skipped while a gesture was under way, owed when it ends.
+    private var deferredBase = false
+    /// The live stand-in was on screen last frame; the rendered base fades in over it.
+    private var drewLive = false, fading = false, fadeStart: CFTimeInterval = 0
+    /// A tiny blurred copy of the screenshot, for a blurred background's stand-in.
+    private var backdrop: (crop: CGRect, image: CGImage)?, backdropPending: CGRect?
     private var link: CADisplayLink?
     private var last: (style: PolishStyle, crop: CGRect, tool: PolishTool, zoom: CGFloat, pan: CGPoint)?
+    /// Until then, zoom changes snap instead of gliding: a pinch or scroll follows the fingers exactly.
+    private var snapUntil: CFTimeInterval = 0
+    private var wasCopied = false, copyFlash: CFTimeInterval?
     private static let renderQueue = DispatchQueue(label: "polish.render", qos: .userInteractive)
 
     struct BaseKey: Equatable {
@@ -145,13 +156,17 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
             // Blurred padding reads the same masked pixels as the renderer.
             redactions = style.background == .blurred ? MarkPainter.redactions(doc.marks, in: crop, source: source) : []
         }
+
+        /// Draws the same card in the same place: only the pixel density or the blurred padding's masks differ.
+        func sameShape(_ other: BaseKey) -> Bool { style == other.style && crop == other.crop }
     }
 
     private enum Handle: Equatable { case point(Int), box(Int, Int), rotation }
     private enum Drag {
         case none
         case create(Mark, CGPoint)
-        case move(UUID, CGPoint)
+        /// The mark as it was when the drag began, and where the drag began.
+        case move(Mark, CGPoint)
         case handle(Mark, Handle, CGPoint)
         case pan(CGPoint)
         case cropNew(CGPoint), cropMove(CGPoint), cropHandle(Int, Int, CGRect)
@@ -161,6 +176,26 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
     private var drag = Drag.none
     private var recorded = false
     private var creationBefore: PolishDoc?
+    /// The pointer has left the slop circle, so this press is a drag and not a wobbly click.
+    private var armed = false
+    private var downView: CGPoint = .zero
+    /// Where the pointer is during a drag, in the view and in source pixels.
+    private var dragPointer: (view: CGPoint, source: CGPoint)?
+    /// A live readout beside the pointer: an angle, a size, a length.
+    private var hud: String?
+    /// A pointer gesture or a pinch is under way: renders that don't change the picture's shape wait for it to end.
+    private var interacting = false {
+        didSet { if oldValue && !interacting { flushDeferredBase() } }
+    }
+    private var pinching = false {
+        didSet { if oldValue && !pinching { flushDeferredBase() } }
+    }
+    /// Only while a button is really down, so a press whose mouse-up went elsewhere can't hold renders back.
+    private var gestureUnderway: Bool { pinching || inLiveResize || (interacting && NSEvent.pressedMouseButtons != 0) }
+
+    // Hover feedback for the select tool.
+    private var hoverMark: UUID?
+    private var hoverHandle: Handle?
 
     // In-place text editing.
     private var editor: NSTextView?
@@ -168,7 +203,7 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
     private var editingNew = false
     private var editingBefore = ""
 
-    private let animDuration: CFTimeInterval = 0.24, fadeDuration: CFTimeInterval = 0.16
+    private let animDuration: CFTimeInterval = 0.24, fadeDuration: CFTimeInterval = 0.16, copyFlashDuration: CFTimeInterval = 0.38
 
     // Click to redact. The hover box glides toward what's under the pointer; covers flash as they go on and off.
     private var pickShown: [RedactElement]?
@@ -187,14 +222,23 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
     func sync() {
         guard let m = model else { return }
         let now = (m.doc.style, m.doc.crop, m.tool, m.zoom, m.pan)
-        let changed = last.map { $0.style != now.0 || $0.crop != now.1 || $0.zoom != now.3 } ?? false
+        let reshape = last.map { $0.style != now.0 || $0.crop != now.1 } ?? false
+        let zoomed = last.map { $0.zoom != now.3 } ?? false
         let toolSwitch = last.map { ($0.tool == .crop) != (now.2 == .crop) } ?? false
         last = now
-        relayout(animated: changed && !toolSwitch)
+        let glide = (reshape || (zoomed && CACurrentMediaTime() > snapUntil)) && !toolSwitch && !reduceMotion
+        relayout(animated: glide, reshape: reshape)
         requestBase()
         if let id = editingID, m.mark(id) == nil { endTextEdit(commit: false) }
+        if let id = hoverMark, m.mark(id) == nil || m.tool != .select { hoverMark = nil }
+        if m.selection == nil { hoverHandle = nil }
         layoutEditor()
         syncPick(m)
+        if m.copied != wasCopied {
+            wasCopied = m.copied
+            // A quick bright wash over the card says the picture went to the clipboard.
+            if m.copied && !reduceMotion { copyFlash = CACurrentMediaTime(); startLink() }
+        }
         needsDisplay = true
         window?.invalidateCursorRects(for: self)
     }
@@ -203,6 +247,11 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
         super.setFrameSize(s)
         relayout(animated: false)
         requestBase()
+    }
+
+    override func viewDidEndLiveResize() {
+        super.viewDidEndLiveResize()
+        flushDeferredBase()
     }
 
     override func viewDidChangeBackingProperties() {
@@ -220,12 +269,16 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
         return d
     }
 
+    /// The scale that fits the whole picture in the view, with a margin.
+    private func fitScale(_ d: PolishDoc) -> CGFloat {
+        let one = PolishLayout(doc: d, scale: 1)
+        return max(0.01, min((bounds.width - 72) / one.canvas.width, (bounds.height - 60) / one.canvas.height, 1))
+    }
+
     private func target() -> Geometry? {
         guard let m = model, let d = shownDoc, d.crop.hasFiniteBounds, !d.crop.isEmpty,
               bounds.hasFiniteBounds, bounds.width > 40, bounds.height > 40 else { return nil }
-        let one = PolishLayout(doc: d, scale: 1)
-        let fit = max(0.01, min((bounds.width - 72) / one.canvas.width, (bounds.height - 60) / one.canvas.height, 1))
-        let L = PolishLayout(doc: d, scale: fit * m.zoom)
+        let L = PolishLayout(doc: d, scale: fitScale(d) * m.zoom)
         let origin = CGPoint(x: ((bounds.width - L.canvas.width) / 2 + m.pan.x).rounded(),
                              y: ((bounds.height - L.canvas.height) / 2 + m.pan.y).rounded())
         guard origin.hasFiniteCoordinates, L.card.hasFiniteBounds, L.image.hasFiniteBounds,
@@ -233,16 +286,87 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
         return Geometry(origin: origin, layout: L, crop: d.crop)
     }
 
-    private func relayout(animated: Bool) {
+    private func relayout(animated: Bool, reshape: Bool = false) {
         guard let t = target() else { shown = nil; anim = nil; needsDisplay = true; return }
         if animated, let s = shown, s != t {
-            anim = (s, t, CACurrentMediaTime())
+            anim = (s, t, CACurrentMediaTime(), reshape || (anim?.reshape ?? false))
             startLink()
+        } else if let a = anim, a.to == t {
+            // Something else changed (a toast, the thumbnails, the selection): let the glide land where it was going.
         } else {
             anim = nil
             shown = t
         }
         needsDisplay = true
+    }
+
+    // MARK: Zoom and pan
+
+    /// Keeps a zoomed picture from sliding off: a margin of it always stays in view.
+    private func clampedPan(_ pan: CGPoint) -> CGPoint {
+        guard let m = model, m.zoom > 1, let d = shownDoc, pan.hasFiniteCoordinates else { return .zero }
+        let one = PolishLayout(doc: d, scale: 1).canvas, k = fitScale(d) * m.zoom
+        let mx = max(0, (one.width * k - bounds.width) / 2 + 48), my = max(0, (one.height * k - bounds.height) / 2 + 48)
+        return CGPoint(x: min(mx, max(-mx, pan.x)), y: min(my, max(-my, pan.y)))
+    }
+
+    /// ⌘+ and ⌘−: a glide in or out around the middle of the view, never losing the picture.
+    func zoomStep(in zoomIn: Bool) {
+        guard let m = model else { return }
+        zoom(to: zoomIn ? m.zoom * 1.25 : m.zoom / 1.25, at: CGPoint(x: bounds.midX, y: bounds.midY), glide: true)
+    }
+
+    /// Zooms to `level`, keeping the pixel under `anchor` (a point in the view) where it is.
+    private func zoom(to level: CGFloat, at anchor: CGPoint?, glide: Bool = false) {
+        guard let m = model, level.isFinite, level > 0 else { return }
+        let fixed = anchor.flatMap { v in target().map { (source: $0.source(v), view: v) } }
+        if !glide { snapUntil = CACurrentMediaTime() + 0.05 }
+        // Arithmetic drift shouldn't leave the label at 100% instead of Fit.
+        m.zoom = abs(level - 1) < 0.0001 ? 1 : min(8, max(0.25, level))
+        guard m.zoom > 1 else {
+            if m.pan != .zero { m.pan = .zero }
+            return
+        }
+        var pan = m.pan
+        if let fixed, fixed.source.hasFiniteCoordinates, let after = target() {
+            let now = after.view(fixed.source)
+            pan.x += fixed.view.x - now.x
+            pan.y += fixed.view.y - now.y
+        }
+        let clamped = clampedPan(pan)
+        if clamped != m.pan { m.pan = clamped }
+    }
+
+    override func magnify(with e: NSEvent) {
+        guard let m = model else { return }
+        if e.phase == .began || e.phase == .changed { pinching = true }
+        zoom(to: m.zoom * (1 + e.magnification), at: point(e))
+        if e.phase == .ended || e.phase == .cancelled || e.phase.isEmpty {
+            // Let go near fit: settle on it, centred.
+            if abs(m.zoom - 1) < 0.06 && m.zoom != 1 { m.zoom = 1; m.pan = .zero }
+            pinching = false
+        }
+    }
+
+    /// A two-finger double tap toggles between fit and a close look at what's under the pointer.
+    override func smartMagnify(with e: NSEvent) {
+        guard let m = model else { return }
+        if m.zoom > 1.01 { m.zoom = 1; m.pan = .zero } else { zoom(to: 2.5, at: point(e), glide: true) }
+    }
+
+    override func scrollWheel(with e: NSEvent) {
+        guard let m = model else { return }
+        let precise = e.hasPreciseScrollingDeltas
+        if e.modifierFlags.contains(.command) {
+            // Trackpads send many small deltas, wheels a few big notches.
+            zoom(to: m.zoom * exp(e.scrollingDeltaY * (precise ? 0.01 : 0.08)), at: point(e))
+        } else if m.zoom > 1 {
+            let k: CGFloat = precise ? 1 : 12
+            let pan = clampedPan(CGPoint(x: m.pan.x + e.scrollingDeltaX * k, y: m.pan.y + e.scrollingDeltaY * k))
+            if pan != m.pan { m.pan = pan }
+        } else {
+            super.scrollWheel(with: e)
+        }
     }
 
     // MARK: Base image
@@ -263,11 +387,23 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
         generation += 1
     }
 
+    private func flushDeferredBase() {
+        guard deferredBase else { return }
+        deferredBase = false
+        requestBase()
+    }
+
     private func requestBase() {
         guard let m = model, let key = currentBaseKey(), key != wantedKey else { return }
         // Undo can land on the image we already have while another render is pending.
         if wantedKey != nil { cancelBaseRequest() }
         guard key != baseKey else { return }
+        // Mid-gesture, a base of the right shape is good enough: dragging a mask over a blurred background, pinching
+        // or resizing the window would otherwise re-render the whole picture on every event. One render when it ends.
+        if base != nil, let have = baseKey, have.sameShape(key), gestureUnderway {
+            deferredBase = true
+            return
+        }
         wantedKey = key
         let gen = generation, doc = m.doc, src = m.source
         let work = DispatchWorkItem { [weak self] in
@@ -278,12 +414,8 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
                 self.wantedKey = nil
                 guard self.currentBaseKey() == key else { self.requestBase(); return }
                 guard let img else { return }
-                // A new style crossfades in; the same style at a new size just swaps.
-                let restyled = self.baseKey.map { $0.style != key.style || $0.crop != key.crop } ?? false
-                self.oldBase = restyled ? self.base : nil
                 self.base = img
                 self.baseKey = key
-                if restyled { self.fadeStart = CACurrentMediaTime(); self.startLink() }
                 self.needsDisplay = true
             }
         }
@@ -291,16 +423,47 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
         PolishCanvas.renderQueue.async(execute: work)
     }
 
+    /// The tiny blurred backdrop for a crop, made in the background the first time it's needed.
+    private func blurredBackdrop(_ m: PolishModel, crop: CGRect) -> CGImage? {
+        if let b = backdrop, b.crop == crop { return b.image }
+        guard backdropPending != crop else { return nil }
+        backdropPending = crop
+        let preview = m.preview, r = previewRect(m, crop)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let small = (preview.cropping(to: r) ?? preview).thumbnailed(maxSide: 120)
+            let ci = CIImage(cgImage: small)
+            let sigma = CGFloat(max(small.width, small.height)) * 0.045
+            let out = PolishRenderer.ci.createCGImage(ci.clampedToExtent().applyingGaussianBlur(sigma: sigma).cropped(to: ci.extent),
+                                                      from: ci.extent)
+            DispatchQueue.main.async {
+                guard let self, self.backdropPending == crop else { return }
+                self.backdropPending = nil
+                if let out { self.backdrop = (crop, out); self.needsDisplay = true }
+            }
+        }
+        return nil
+    }
+
     func detach() {
         model = nil
         cancelBaseRequest()
+        deferredBase = false
+        interacting = false
+        pinching = false
         link?.invalidate()
         link = nil
         anim = nil
         base = nil
-        oldBase = nil
         baseKey = nil
+        backdrop = nil
+        backdropPending = nil
         creationBefore = nil
+        drag = .none
+        dragPointer = nil
+        pickShown = nil
+        flashes.removeAll()
+        hoverTarget = nil
+        bandPreview = []
     }
 
     // MARK: Animation
@@ -318,49 +481,143 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
             // Ease out: quick to respond, gentle to land.
             let e = 1 - pow(1 - t, 3)
             shown = Geometry.lerp(a.from, a.to, CGFloat(e))
-            if t >= 1 { anim = nil; shown = a.to }
+            if t >= 1 { anim = nil; shown = a.to; window?.invalidateCursorRects(for: self) }
             layoutEditor()
         }
-        if oldBase != nil, now - fadeStart >= fadeDuration { oldBase = nil }
+        if fading, now - fadeStart >= fadeDuration { fading = false }
+        if let f = copyFlash, now - f >= copyFlashDuration { copyFlash = nil }
         let picking = tickPick(now)
         needsDisplay = true
-        if anim == nil && oldBase == nil && !picking { link?.invalidate(); link = nil }
+        if anim == nil && !fading && copyFlash == nil && !picking { link?.invalidate(); link = nil }
     }
 
     // MARK: Drawing
 
     override func draw(_ dirty: NSRect) {
         guard let m = model, let g = shown, let ctx = NSGraphicsContext.current?.cgContext else { return }
-        if m.tool == .crop { drawCrop(m, g, ctx); return }
+        if m.tool == .crop { drawCrop(m, g, ctx); drawLoupe(m, g, ctx); return }
         let canvas = g.canvasRect
         if m.doc.style.background == .none { drawChecker(in: g.view(g.crop).intersection(canvas), ctx) }
-        if let b = base {
-            if let old = oldBase {
-                let t = min(1, (CACurrentMediaTime() - fadeStart) / fadeDuration)
-                PolishRenderer.drawImage(old, in: canvas, ctx: ctx)
-                ctx.setAlpha(CGFloat(t))
-                PolishRenderer.drawImage(b, in: canvas, ctx: ctx)
-                ctx.setAlpha(1)
-            } else {
-                PolishRenderer.drawImage(b, in: canvas, ctx: ctx)
-            }
+        if let b = base, let k = baseKey, k.style == m.doc.style, k.crop == m.doc.crop, !(anim?.reshape ?? false) {
+            if drewLive, !fading, !reduceMotion { fading = true; fadeStart = CACurrentMediaTime(); startLink() }
+            drewLive = false
+            let t = fading ? min(1, (CACurrentMediaTime() - fadeStart) / fadeDuration) : 1
+            if t < 1 { drawLive(m, g, ctx); ctx.setAlpha(CGFloat(t)) }
+            PolishRenderer.drawImage(b, in: canvas, ctx: ctx)
+            ctx.setAlpha(1)
         } else {
-            PolishRenderer.drawImage(m.preview.cropping(to: previewRect(m, g.crop)) ?? m.preview, in: g.view(g.crop), ctx: ctx)
+            // The rendered picture is for another style or crop. Draw a quick one that matches the geometry exactly,
+            // so sliders and presets answer on the very next frame and marks never drift off their pixels.
+            drawLive(m, g, ctx)
+            drewLive = true
         }
         drawMarks(m, g, ctx)
+        drawCopyFlash(m, g, ctx)
         if m.tool == .pick { drawPick(m, g, ctx) }
+        drawHover(m, g, ctx)
         drawSelection(m, g, ctx)
+        drawLoupe(m, g, ctx)
+        if let hud, let v = dragPointer?.view { drawPill(hud, at: CGPoint(x: v.x, y: v.y + 22), ctx) }
     }
 
     private func drawMarks(_ m: PolishModel, _ g: Geometry, _ ctx: CGContext) {
         ctx.saveGState()
         ctx.translateBy(x: g.origin.x, y: g.origin.y)
         let L = g.layout
-        ctx.addPath(CGPath(roundedRect: L.card, cornerWidth: L.radius, cornerHeight: L.radius, transform: nil))
+        ctx.addPath(roundedPath(L.card, L.radius))
         ctx.clip()
         var doc = m.doc
         doc.crop = g.crop
         MarkPainter.draw(doc.marks, doc: doc, source: m.source, layout: L, in: ctx)
+        ctx.restoreGState()
+    }
+
+    /// A rounded rect whose corners always fit, even mid-animation.
+    private func roundedPath(_ r: CGRect, _ radius: CGFloat) -> CGPath {
+        let c = max(0, min(radius, r.width / 2, r.height / 2))
+        return CGPath(roundedRect: r, cornerWidth: c, cornerHeight: c, transform: nil)
+    }
+
+    /// A stand-in for the rendered picture, drawn straight from the style: background, a soft shadow, the title bar
+    /// and the screenshot. Cheap enough to draw every frame of a slider drag.
+    private func drawLive(_ m: PolishModel, _ g: Geometry, _ ctx: CGContext) {
+        let style = m.doc.style, L = g.layout, canvas = g.canvasRect
+        let card = L.card.offsetBy(dx: g.origin.x, dy: g.origin.y)
+        ctx.saveGState()
+        defer { ctx.restoreGState() }
+        ctx.clip(to: canvas)
+        switch style.background {
+        case .none: break
+        case .solid(let c):
+            ctx.setFillColor(c.cg)
+            ctx.fill(canvas)
+        case .gradient(let i):
+            let colors = Gradients.all[min(max(i, 0), Gradients.all.count - 1)].colors.map(\.cg) as CFArray
+            if let gradient = CGGradient(colorsSpace: CGColorSpace(name: CGColorSpace.sRGB), colors: colors, locations: [0, 1]) {
+                ctx.drawLinearGradient(gradient, start: canvas.origin, end: CGPoint(x: canvas.maxX, y: canvas.maxY),
+                                       options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+            }
+        case .blurred:
+            if let b = blurredBackdrop(m, crop: g.crop) {
+                let k = max(canvas.width / CGFloat(b.width), canvas.height / CGFloat(b.height))
+                let w = CGFloat(b.width) * k, h = CGFloat(b.height) * k
+                ctx.interpolationQuality = .medium
+                PolishRenderer.drawImage(b, in: CGRect(x: canvas.midX - w / 2, y: canvas.midY - h / 2, width: w, height: h), ctx: ctx)
+            } else {
+                ctx.setFillColor(gray: 0.4, alpha: 1)
+                ctx.fill(canvas)
+            }
+            ctx.setFillColor(gray: 0, alpha: 0.18)
+            ctx.fill(canvas)
+        }
+        if style.shadow > 0, !style.isPlain, style.background != .none {
+            // A few soft rings stand in for the real Gaussian shadow, which is too slow to draw every frame.
+            let s = style.shadow, d = max(card.width, card.height)
+            let spread = d * 0.05 * s, drop = d * 0.012 * s, alpha = 0.25 + 0.3 * s, steps = 12
+            for i in 0..<steps {
+                let grow = spread * CGFloat(steps - i) / CGFloat(steps)
+                ctx.addPath(roundedPath(card.offsetBy(dx: 0, dy: drop).insetBy(dx: -grow, dy: -grow), L.radius + grow))
+                ctx.setFillColor(gray: 0, alpha: alpha / CGFloat(steps))
+                ctx.fillPath()
+            }
+        }
+        let cardPath = roundedPath(card, L.radius)
+        ctx.saveGState()
+        ctx.addPath(cardPath)
+        ctx.clip()
+        if L.titleBar > 0 {
+            let bar = CGRect(x: card.minX, y: card.minY, width: card.width, height: L.titleBar)
+            ctx.setFillColor(style.frame == .dark ? CGColor(srgbRed: 0.17, green: 0.17, blue: 0.18, alpha: 1)
+                                                  : CGColor(srgbRed: 0.93, green: 0.93, blue: 0.94, alpha: 1))
+            ctx.fill(bar)
+            let dot = L.titleBar * 0.42, gap = dot * 0.55
+            for (i, hex) in [0xFF5F57, 0xFEBC2E, 0x28C840].enumerated() {
+                ctx.setFillColor(RGBA(hex: UInt32(hex)).cg)
+                ctx.fillEllipse(in: CGRect(x: bar.minX + L.titleBar * 0.55 + CGFloat(i) * (dot + gap), y: bar.midY - dot / 2,
+                                           width: dot, height: dot))
+            }
+            ctx.setFillColor(gray: 0, alpha: style.frame == .dark ? 0.6 : 0.08)
+            ctx.fill(CGRect(x: bar.minX, y: bar.maxY - 1, width: bar.width, height: 1))
+        }
+        ctx.interpolationQuality = .medium
+        PolishRenderer.drawImage(m.preview.cropping(to: previewRect(m, g.crop)) ?? m.preview, in: g.view(g.crop), ctx: ctx)
+        ctx.restoreGState()
+        if L.titleBar > 0 || L.radius > 0, !style.isPlain {
+            ctx.addPath(roundedPath(card.insetBy(dx: 0.5, dy: 0.5), L.radius))
+            ctx.setStrokeColor(gray: 0, alpha: style.frame == .dark ? 0.5 : 0.12)
+            ctx.setLineWidth(1)
+            ctx.strokePath()
+        }
+    }
+
+    private func drawCopyFlash(_ m: PolishModel, _ g: Geometry, _ ctx: CGContext) {
+        guard let start = copyFlash else { return }
+        let t = CGFloat(min(1, (CACurrentMediaTime() - start) / copyFlashDuration))
+        let card = g.layout.card.offsetBy(dx: g.origin.x, dy: g.origin.y)
+        ctx.saveGState()
+        ctx.addPath(roundedPath(card, g.layout.radius))
+        ctx.setFillColor(gray: 1, alpha: 0.42 * (1 - t) * (1 - t))
+        ctx.fillPath()
         ctx.restoreGState()
     }
 
@@ -388,46 +645,120 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
 
     private var accent: CGColor { NSColor.controlAccentColor.cgColor }
 
-    private func drawSelection(_ m: PolishModel, _ g: Geometry, _ ctx: CGContext) {
-        guard let id = m.selection, id != editingID, let mk = m.mark(id) else { return }
+    /// Strokes a path twice: a pale halo, then the accent, so it reads on dark, light and busy screenshots alike.
+    private func strokeWithHalo(_ path: CGPath, width: CGFloat, alpha: CGFloat = 1, dashed: Bool = false, _ ctx: CGContext) {
         ctx.saveGState()
-        var transform = g.rotationTransform(for: mk)
-        if !(mk.isBoxy || mk.isLiney) {
-            let r = g.view(mk.unrotatedBounds).insetBy(dx: -5, dy: -5)
-            ctx.setStrokeColor(accent)
-            ctx.setLineWidth(1.5)
-            ctx.setLineDash(phase: 0, lengths: [4, 3])
-            ctx.addPath(CGPath(roundedRect: r, cornerWidth: 4, cornerHeight: 4, transform: &transform))
-            ctx.strokePath()
-            ctx.setLineDash(phase: 0, lengths: [])
-        } else if mk.isBoxy {
-            ctx.setStrokeColor(accent)
-            ctx.setLineWidth(1)
-            ctx.addPath(CGPath(rect: g.view(mk.rect), transform: &transform))
-            ctx.strokePath()
-        }
-        if let arm = rotationArm(mk, g) {
-            ctx.setStrokeColor(accent)
-            ctx.setLineWidth(1)
-            ctx.move(to: g.view(arm.start))
-            ctx.addLine(to: g.view(arm.end))
-            ctx.strokePath()
-        }
-        for (h, p) in handles(mk, g) { drawHandle(g.view(p), bend: h == .point(2), ctx) }
+        ctx.addPath(path)
+        ctx.setStrokeColor(CGColor(gray: 1, alpha: 0.55 * alpha))
+        ctx.setLineWidth(width + 2)
+        ctx.strokePath()
+        ctx.addPath(path)
+        ctx.setStrokeColor(accent.copy(alpha: alpha) ?? accent)
+        ctx.setLineWidth(width)
+        if dashed { ctx.setLineDash(phase: 0, lengths: [4, 3]) }
+        ctx.strokePath()
         ctx.restoreGState()
     }
 
-    private func drawHandle(_ p: CGPoint, bend: Bool, _ ctx: CGContext) {
-        let r: CGFloat = bend ? 4 : 4.5
+    /// The outline that shows which mark is selected or under the pointer.
+    private func outline(_ mk: Mark, _ g: Geometry) -> (path: CGPath, dashed: Bool)? {
+        var transform = g.rotationTransform(for: mk)
+        if mk.isBoxy { return (CGPath(rect: g.view(mk.rect), transform: &transform), false) }
+        if mk.isLiney {
+            let path = CGMutablePath()
+            if let c = mk.bend {
+                path.addLines(between: Mark.curve(mk.a, c, mk.b).map { g.view($0) })
+            } else {
+                path.move(to: g.view(mk.a))
+                path.addLine(to: g.view(mk.b))
+            }
+            return (path, false)
+        }
+        let r = g.view(mk.unrotatedBounds).insetBy(dx: -5, dy: -5)
+        guard r.hasFiniteBounds, !r.isEmpty else { return nil }
+        return (CGPath(roundedRect: r, cornerWidth: min(4, r.width / 2), cornerHeight: min(4, r.height / 2), transform: &transform), true)
+    }
+
+    private func drawHover(_ m: PolishModel, _ g: Geometry, _ ctx: CGContext) {
+        guard m.tool == .select, case .none = drag, let id = hoverMark, id != m.selection, id != editingID,
+              let mk = m.mark(id), let o = outline(mk, g) else { return }
+        // A line is hard to see under itself: a broad translucent band says "this one".
+        if mk.isLiney {
+            ctx.saveGState()
+            ctx.addPath(o.path)
+            ctx.setStrokeColor(accent.copy(alpha: 0.28) ?? accent)
+            ctx.setLineWidth(mk.width * g.layout.scale + 8)
+            ctx.setLineCap(.round)
+            ctx.strokePath()
+            ctx.restoreGState()
+        } else {
+            strokeWithHalo(o.path, width: 1.5, alpha: 0.7, dashed: o.dashed, ctx)
+        }
+    }
+
+    private func drawSelection(_ m: PolishModel, _ g: Geometry, _ ctx: CGContext) {
+        guard let id = m.selection, id != editingID, let mk = m.mark(id) else { return }
+        if !mk.isLiney, let o = outline(mk, g) { strokeWithHalo(o.path, width: mk.isBoxy ? 1 : 1.25, dashed: o.dashed, ctx) }
+        if let arm = rotationArm(mk, g) {
+            let path = CGMutablePath()
+            path.move(to: g.view(arm.start))
+            path.addLine(to: g.view(arm.end))
+            strokeWithHalo(path, width: 1, ctx)
+        }
+        let active: Handle? = { if case .handle(_, let h, _) = drag, armed { return h }; return nil }()
+        for (h, p) in handles(mk, g) {
+            drawHandle(g.view(p), kind: h, hot: h == hoverHandle || h == active, ctx)
+        }
+    }
+
+    private func drawHandle(_ p: CGPoint, kind: Handle, hot: Bool, _ ctx: CGContext) {
+        let bend = kind == .point(2), rotation = kind == .rotation
+        let r: CGFloat = (bend ? 4 : rotation ? 5 : 4.5) + (hot ? 1.5 : 0)
         let rect = CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2)
         ctx.saveGState()
-        ctx.setShadow(offset: CGSize(width: 0, height: 1), blur: 3, color: CGColor(gray: 0, alpha: 0.35))
-        ctx.setFillColor(bend ? accent : CGColor(gray: 1, alpha: 1))
+        ctx.setShadow(offset: CGSize(width: 0, height: -1), blur: 3, color: CGColor(gray: 0, alpha: 0.35))
+        ctx.setFillColor(bend || (hot && !rotation) ? accent : CGColor(gray: 1, alpha: 1))
         ctx.fillEllipse(in: rect)
         ctx.restoreGState()
-        ctx.setStrokeColor(bend ? CGColor(gray: 1, alpha: 1) : accent)
+        ctx.setStrokeColor(bend || (hot && !rotation) ? CGColor(gray: 1, alpha: 1) : accent)
         ctx.setLineWidth(1.5)
         ctx.strokeEllipse(in: rect)
+        if rotation {
+            // A dot in the knob tells it apart from the resize handles.
+            ctx.setFillColor(accent)
+            let d: CGFloat = hot ? 2.6 : 2
+            ctx.fillEllipse(in: CGRect(x: p.x - d, y: p.y - d, width: d * 2, height: d * 2))
+        }
+    }
+
+    /// A small dark capsule of text, kept inside the view.
+    private func drawPill(_ text: String, at anchor: CGPoint, _ ctx: CGContext, centered: Bool = true) {
+        let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold),
+                                                    .foregroundColor: NSColor.white]
+        let size = (text as NSString).size(withAttributes: attrs)
+        var pill = CGRect(x: centered ? anchor.x - size.width / 2 - 8 : anchor.x, y: anchor.y,
+                          width: size.width + 16, height: size.height + 6)
+        pill.origin.x = min(max(pill.minX, bounds.minX + 6), bounds.maxX - pill.width - 6)
+        pill.origin.y = min(max(pill.minY, bounds.minY + 6), bounds.maxY - pill.height - 6)
+        ctx.saveGState()
+        ctx.setShadow(offset: CGSize(width: 0, height: -1), blur: 5, color: CGColor(gray: 0, alpha: 0.3))
+        ctx.setFillColor(gray: 0.1, alpha: 0.84)
+        ctx.addPath(CGPath(roundedRect: pill, cornerWidth: pill.height / 2, cornerHeight: pill.height / 2, transform: nil))
+        ctx.fillPath()
+        ctx.restoreGState()
+        ctx.addPath(CGPath(roundedRect: pill.insetBy(dx: 0.5, dy: 0.5), cornerWidth: pill.height / 2 - 0.5,
+                           cornerHeight: pill.height / 2 - 0.5, transform: nil))
+        ctx.setStrokeColor(CGColor(gray: 1, alpha: 0.14))
+        ctx.setLineWidth(1)
+        ctx.strokePath()
+        MarkPainter.text(text, at: CGPoint(x: pill.minX + 8, y: pill.minY + 3), attrs: attrs, in: ctx)
+    }
+
+    private var cropDragging: Bool {
+        switch drag {
+        case .cropNew, .cropMove, .cropHandle: return armed
+        default: return false
+        }
     }
 
     private func drawCrop(_ m: PolishModel, _ g: Geometry, _ ctx: CGContext) {
@@ -436,44 +767,126 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
         drawMarks(m, g, ctx)
         let r = g.view(m.cropDraft)
         guard r.hasFiniteBounds else { return }
+        let active = cropDragging
         // Dim what's cut away.
         let dim = CGMutablePath()
         dim.addRect(img); dim.addRect(r)
         ctx.addPath(dim)
-        ctx.setFillColor(gray: 0, alpha: 0.55)
+        ctx.setFillColor(gray: 0, alpha: 0.52)
         ctx.fillPath(using: .evenOdd)
-        // Thirds, faint, to help line things up.
-        ctx.setStrokeColor(CGColor(gray: 1, alpha: 0.28))
-        ctx.setLineWidth(1)
+        // Thirds, faint at rest and clearer while you drag, to help line things up.
+        let thirds = CGMutablePath()
         for i in 1...2 {
             let x = r.minX + r.width * CGFloat(i) / 3, y = r.minY + r.height * CGFloat(i) / 3
-            ctx.move(to: CGPoint(x: x, y: r.minY)); ctx.addLine(to: CGPoint(x: x, y: r.maxY))
-            ctx.move(to: CGPoint(x: r.minX, y: y)); ctx.addLine(to: CGPoint(x: r.maxX, y: y))
+            thirds.move(to: CGPoint(x: x, y: r.minY)); thirds.addLine(to: CGPoint(x: x, y: r.maxY))
+            thirds.move(to: CGPoint(x: r.minX, y: y)); thirds.addLine(to: CGPoint(x: r.maxX, y: y))
         }
+        ctx.addPath(thirds)
+        ctx.setStrokeColor(CGColor(gray: 0, alpha: active ? 0.22 : 0.1))
+        ctx.setLineWidth(2)
         ctx.strokePath()
-        ctx.setStrokeColor(CGColor(gray: 1, alpha: 1))
-        ctx.setLineWidth(1.5)
+        ctx.addPath(thirds)
+        ctx.setStrokeColor(CGColor(gray: 1, alpha: active ? 0.6 : 0.26))
+        ctx.setLineWidth(1)
+        ctx.strokePath()
+        // The edge: a dark hairline outside a white one, crisp on light and dark screenshots.
+        let edge = CGMutablePath()
         if r.isEmpty {
-            ctx.move(to: r.origin)
-            ctx.addLine(to: CGPoint(x: r.maxX, y: r.maxY))
-            ctx.strokePath()
-        } else { ctx.stroke(r) }
-        // Corner brackets, thicker, so the grab points are obvious.
-        ctx.setLineWidth(4)
-        let k = min(18, r.width / 3, r.height / 3)
-        for (x, y, dx, dy) in [(r.minX, r.minY, 1.0, 1.0), (r.maxX, r.minY, -1.0, 1.0), (r.minX, r.maxY, 1.0, -1.0), (r.maxX, r.maxY, -1.0, -1.0)] {
-            ctx.move(to: CGPoint(x: x, y: y + k * dy)); ctx.addLine(to: CGPoint(x: x, y: y)); ctx.addLine(to: CGPoint(x: x + k * dx, y: y))
-        }
+            edge.move(to: r.origin)
+            edge.addLine(to: CGPoint(x: r.maxX, y: r.maxY))
+        } else { edge.addRect(r) }
+        ctx.addPath(edge)
+        ctx.setStrokeColor(CGColor(gray: 0, alpha: 0.35))
+        ctx.setLineWidth(2.5)
         ctx.strokePath()
-        let label = m.cropBadgeText as NSString
-        let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold), .foregroundColor: NSColor.white]
-        let sz = label.size(withAttributes: attrs)
-        var pill = CGRect(x: r.midX - sz.width / 2 - 8, y: r.minY - sz.height - 14, width: sz.width + 16, height: sz.height + 6)
-        if pill.minY < 4 { pill.origin.y = r.minY + 8 }
-        ctx.setFillColor(gray: 0, alpha: 0.7)
-        ctx.addPath(CGPath(roundedRect: pill, cornerWidth: pill.height / 2, cornerHeight: pill.height / 2, transform: nil))
-        ctx.fillPath()
-        MarkPainter.text(label as String, at: CGPoint(x: pill.minX + 8, y: pill.minY + 3), attrs: attrs, in: ctx)
+        ctx.addPath(edge)
+        ctx.setStrokeColor(CGColor(gray: 1, alpha: 1))
+        ctx.setLineWidth(1)
+        ctx.strokePath()
+        // L-shaped corner brackets hugging the outside, and short bars on the edges: obvious grab points.
+        let w: CGFloat = 3.5, o = r.insetBy(dx: -w / 2 + 0.5, dy: -w / 2 + 0.5)
+        let k = min(20, max(8, min(r.width, r.height) / 3))
+        let grips = CGMutablePath()
+        for (x, y, dx, dy) in [(o.minX, o.minY, 1.0, 1.0), (o.maxX, o.minY, -1.0, 1.0), (o.minX, o.maxY, 1.0, -1.0), (o.maxX, o.maxY, -1.0, -1.0)] {
+            grips.move(to: CGPoint(x: x, y: y + k * dy)); grips.addLine(to: CGPoint(x: x, y: y)); grips.addLine(to: CGPoint(x: x + k * dx, y: y))
+        }
+        let bar = min(22, max(r.width, r.height) / 5)
+        if r.width > 72 {
+            for y in [o.minY, o.maxY] { grips.move(to: CGPoint(x: r.midX - bar / 2, y: y)); grips.addLine(to: CGPoint(x: r.midX + bar / 2, y: y)) }
+        }
+        if r.height > 72 {
+            for x in [o.minX, o.maxX] { grips.move(to: CGPoint(x: x, y: r.midY - bar / 2)); grips.addLine(to: CGPoint(x: x, y: r.midY + bar / 2)) }
+        }
+        ctx.saveGState()
+        ctx.setShadow(offset: .zero, blur: 2.5, color: CGColor(gray: 0, alpha: 0.45))
+        ctx.addPath(grips)
+        ctx.setStrokeColor(CGColor(gray: 1, alpha: 1))
+        ctx.setLineWidth(w)
+        ctx.setLineJoin(.miter)
+        ctx.setLineCap(.butt)
+        ctx.strokePath()
+        ctx.restoreGState()
+        // The size it will export at, above the crop (or just inside it near the top of the view).
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+        let height = ("0" as NSString).size(withAttributes: [.font: font]).height + 6
+        var y = r.minY - height - 12
+        if y < 6 { y = r.minY + 10 }
+        drawPill(m.cropBadgeText, at: CGPoint(x: r.midX, y: y), ctx)
+    }
+
+    /// A magnifier beside the pointer while placing something precisely: crop edges and line ends.
+    private func drawLoupe(_ m: PolishModel, _ g: Geometry, _ ctx: CGContext) {
+        guard armed, let at = dragPointer, wantsLoupe else { return }
+        let v = at.view, p = at.source, D: CGFloat = 112, gap: CGFloat = 30
+        // View points per source pixel: four times closer than the canvas, up to big, countable pixels.
+        let zoomPx = min(16, max(g.layout.scale * 4, 3)), side = D / zoomPx
+        var c = CGPoint(x: v.x - D / 2 - gap, y: v.y - D / 2 - gap)
+        if c.x - D / 2 < bounds.minX + 6 { c.x = v.x + D / 2 + gap }
+        if c.y - D / 2 < bounds.minY + 6 { c.y = v.y + D / 2 + gap }
+        let circle = CGRect(x: c.x - D / 2, y: c.y - D / 2, width: D, height: D)
+        ctx.saveGState()
+        defer { ctx.restoreGState() }
+        ctx.setShadow(offset: CGSize(width: 0, height: -3), blur: 12, color: CGColor(gray: 0, alpha: 0.4))
+        ctx.setFillColor(gray: 0.12, alpha: 1)
+        ctx.fillEllipse(in: circle)
+        ctx.setShadow(offset: .zero, blur: 0, color: nil)
+        ctx.saveGState()
+        ctx.addEllipse(in: circle)
+        ctx.clip()
+        let sourceBounds = CGRect(x: 0, y: 0, width: m.source.width, height: m.source.height)
+        let r = CGRect(x: p.x - side / 2, y: p.y - side / 2, width: side, height: side).integral.intersection(sourceBounds)
+        if !r.isEmpty, let img = m.source.cropping(to: r) {
+            ctx.interpolationQuality = .none
+            PolishRenderer.drawImage(img, in: CGRect(x: c.x + (r.minX - p.x) * zoomPx, y: c.y + (r.minY - p.y) * zoomPx,
+                                                     width: r.width * zoomPx, height: r.height * zoomPx), ctx: ctx)
+        }
+        let cross = CGMutablePath()
+        cross.move(to: CGPoint(x: circle.minX, y: c.y)); cross.addLine(to: CGPoint(x: c.x - 5, y: c.y))
+        cross.move(to: CGPoint(x: c.x + 5, y: c.y)); cross.addLine(to: CGPoint(x: circle.maxX, y: c.y))
+        cross.move(to: CGPoint(x: c.x, y: circle.minY)); cross.addLine(to: CGPoint(x: c.x, y: c.y - 5))
+        cross.move(to: CGPoint(x: c.x, y: c.y + 5)); cross.addLine(to: CGPoint(x: c.x, y: circle.maxY))
+        strokeWithHalo(cross, width: 1, alpha: 0.85, ctx)
+        if zoomPx >= 8 {
+            // Outline the one source pixel the pointer is on.
+            let px = CGRect(x: c.x + (floor(p.x) - p.x) * zoomPx, y: c.y + (floor(p.y) - p.y) * zoomPx, width: zoomPx, height: zoomPx)
+            strokeWithHalo(CGPath(rect: px, transform: nil), width: 1, ctx)
+        }
+        ctx.restoreGState()
+        ctx.setStrokeColor(CGColor(gray: 1, alpha: 0.95))
+        ctx.setLineWidth(2.5)
+        ctx.strokeEllipse(in: circle.insetBy(dx: 1.25, dy: 1.25))
+        ctx.setStrokeColor(CGColor(gray: 0, alpha: 0.3))
+        ctx.setLineWidth(0.5)
+        ctx.strokeEllipse(in: circle)
+    }
+
+    private var wantsLoupe: Bool {
+        switch drag {
+        case .cropNew, .cropHandle: return true
+        case .handle(let mk, let h, _): return mk.isLiney && (h == .point(0) || h == .point(1))
+        case .create(let mk, _): return mk.isLiney
+        default: return false
+        }
     }
 
     // MARK: Handles
@@ -525,6 +938,23 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
         return CGRect(x: min(x0, x1), y: min(y0, y1), width: abs(x1 - x0), height: abs(y1 - y0))
     }
 
+    // MARK: Hit testing
+
+    /// Every mark under a source point, the one a click picks first: direct hits before near misses, and within
+    /// each, solid redactions, other redactions, annotations, then spotlights, topmost first.
+    private func hitStack(at p: CGPoint, _ m: PolishModel, _ g: Geometry) -> [Mark] {
+        let marks = Array(m.doc.marks.reversed())
+        func inPaintOrder(slop: CGFloat) -> [Mark] {
+            marks.filter { $0.kind == .redact && $0.redaction == .solid && $0.hit(p, slop: slop) }
+                + marks.filter { $0.kind == .redact && $0.redaction != .solid && $0.hit(p, slop: slop) }
+                + marks.filter { $0.kind != .redact && $0.kind != .highlight && $0.hit(p, slop: slop, in: (g.layout, g.crop)) }
+                + marks.filter { $0.kind == .highlight && $0.hit(p, slop: slop) }
+        }
+        let direct = inPaintOrder(slop: 0)
+        let near = inPaintOrder(slop: 6 / g.layout.scale).filter { mark in !direct.contains { $0.id == mark.id } }
+        return direct + near
+    }
+
     // MARK: Mouse
 
     private func point(_ e: NSEvent) -> CGPoint { convert(e.locationInWindow, from: nil) }
@@ -535,6 +965,16 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
         recorded = true
     }
 
+    /// Whether Space is held: then a drag pans, whatever the tool.
+    private static var spaceHeld: Bool { CGEventSource.keyState(.combinedSessionState, key: 49) }
+
+    private static func degrees(_ radians: CGFloat) -> String {
+        let d = Int((radians * 180 / .pi).rounded())
+        return "\(d == -180 ? 180 : d)°"
+    }
+
+    private static func pixels(_ v: CGFloat) -> String { v.isFinite ? "\(Int(v.rounded()))" : "–" }
+
     override func mouseDown(with e: NSEvent) {
         if editor != nil { endTextEdit(commit: true) }
         window?.makeFirstResponder(self)
@@ -543,8 +983,15 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
         recorded = false
         creationBefore = nil
         drag = .none
+        armed = false
+        hud = nil
+        dragPointer = nil
+        downView = v
         guard v.hasFiniteCoordinates, p.hasFiniteCoordinates else { return }
+        interacting = true
 
+        // Space-drag pans a zoomed-in picture with any tool, as on every other canvas on the Mac.
+        if m.zoom > 1, PolishCanvas.spaceHeld { drag = .pan(v); NSCursor.closedHand.set(); return }
         if m.tool == .crop { cropDown(m, g, v, p); return }
         if m.tool == .pick {
             // A double-click would cover and then uncover at once; the first click has done the work.
@@ -558,23 +1005,21 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
             drag = .handle(mk, h, p)
             return
         }
-        // Check direct hits before letting nearby marks use click tolerance.
-        let marks = m.doc.marks
-        func hitInPaintOrder(slop: CGFloat) -> Mark? {
-            marks.last { $0.kind == .redact && $0.redaction == .solid && $0.hit(p, slop: slop) }
-                ?? marks.last { $0.kind == .redact && $0.redaction != .solid && $0.hit(p, slop: slop) }
-                ?? marks.last { $0.kind != .redact && $0.kind != .highlight && $0.hit(p, slop: slop, in: (g.layout, g.crop)) }
-                ?? marks.last { $0.kind == .highlight && $0.hit(p, slop: slop) }
-        }
-        let hit = hitInPaintOrder(slop: 0) ?? hitInPaintOrder(slop: 6 / g.layout.scale)
+        let stack = hitStack(at: p, m, g)
+        let hit = stack.first
 
         switch m.tool {
         case .select:
-            if let hit {
-                m.selection = hit.id
-                if e.clickCount == 2, hit.kind == .text { beginTextEdit(hit.id, new: false); return }
-                if e.clickCount == 2, hit.kind == .step { return }
-                drag = .move(hit.id, p)
+            if var picked = hit {
+                // ⌥-click reaches under the selection to the next mark stacked at the same spot.
+                if e.modifierFlags.contains(.option), stack.count > 1, let current = m.selection,
+                   let i = stack.firstIndex(where: { $0.id == current }) {
+                    picked = stack[(i + 1) % stack.count]
+                }
+                m.selection = picked.id
+                if e.clickCount == 2, picked.kind == .text { beginTextEdit(picked.id, new: false); return }
+                if e.clickCount == 2, picked.kind == .step { return }
+                drag = .move(picked, p)
             } else {
                 m.selection = nil
                 if m.zoom > 1 { drag = .pan(v); NSCursor.closedHand.set() }
@@ -593,12 +1038,12 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
             beginTextEdit(mk.id, new: true)
 
         case .step:
-            if let hit, hit.kind == .step { m.selection = hit.id; drag = .move(hit.id, p); return }
+            if let hit, hit.kind == .step { m.selection = hit.id; drag = .move(hit, p); return }
             record()
             let mk = m.newMark(.step, at: p)
             m.doc.marks.append(mk)
             m.selection = mk.id
-            drag = .move(mk.id, p)
+            drag = .move(mk, p)
 
         default:
             guard let kind = m.tool.kind else { return }
@@ -610,12 +1055,25 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
         guard let m = model, let g = shown else { return }
         let v = point(e), p = g.source(v), shift = e.modifierFlags.contains(.shift)
         guard v.hasFiniteCoordinates, p.hasFiniteCoordinates else { return }
-        autoscroll(with: e)
+        if !armed {
+            // Hand wobble on a click isn't a drag: nothing moves, nothing tiny is drawn, and undo is untouched.
+            let slop: CGFloat
+            switch drag {
+            case .none: return
+            case .pan, .pick: slop = 0
+            case .handle: slop = 2
+            default: slop = 3
+            }
+            guard hypot(v.x - downView.x, v.y - downView.y) >= slop else { return }
+            armed = true
+        }
+        dragPointer = (v, p)
+        if case .pan = drag {} else { autoscroll(with: e) }
         switch drag {
         case .none: return
         case .create(let draft, let start):
+            guard creationBefore != nil || p != start else { return }
             if creationBefore == nil {
-                guard p != start else { return }
                 creationBefore = m.doc
                 m.doc.marks.append(draft)
                 m.selection = draft.id
@@ -627,10 +1085,16 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
                 default: mk.points = [start, shift ? Mark.snap45(start, p) : p]
                 }
             }
-        case .move(let id, let from):
+            if let mk = m.mark(draft.id) {
+                if mk.isBoxy { hud = "\(PolishCanvas.pixels(mk.rect.width)) × \(PolishCanvas.pixels(mk.rect.height))" }
+                else if mk.isLiney, mk.kind != .measure { hud = "\(PolishCanvas.pixels(hypot(mk.b.x - mk.a.x, mk.b.y - mk.a.y))) px" }
+            }
+        case .move(let original, let origin):
             record()
-            m.update(id) { $0 = $0.moved(by: CGSize(width: p.x - from.x, height: p.y - from.y)) }
-            drag = .move(id, p)
+            var d = CGSize(width: p.x - origin.x, height: p.y - origin.y)
+            // Shift keeps it on one axis.
+            if shift { if abs(d.width) >= abs(d.height) { d.height = 0 } else { d.width = 0 } }
+            m.update(original.id) { $0 = original.moved(by: d) }
             NSCursor.closedHand.set()
         case .handle(let original, let h, let start):
             guard let current = m.mark(original.id) else { return }
@@ -644,15 +1108,24 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
                 let center = CGPoint(x: r.midX, y: r.midY)
                 let moved = center.applying(transform)
                 let result = r.offsetBy(dx: moved.x - center.x, dy: moved.y - center.y)
+                guard result.hasFiniteBounds else { return }
                 mk.points = [result.origin, CGPoint(x: result.maxX, y: result.maxY)]
+                hud = "\(PolishCanvas.pixels(result.width)) × \(PolishCanvas.pixels(result.height))"
             case .rotation:
                 let center = original.rotationCenter
                 guard p != center else { return }
                 let delta = atan2(p.y - center.y, p.x - center.x) - atan2(start.y - center.y, start.x - center.x)
                 var angle = original.rotation + delta
-                let step = CGFloat.pi / 12
-                if shift { angle = (angle / step).rounded() * step }
+                if shift {
+                    let step = CGFloat.pi / 12
+                    angle = (angle / step).rounded() * step
+                } else {
+                    // A gentle pull to level and plumb, so square is easy to find without Shift.
+                    let quarter = CGFloat.pi / 2, nearest = (angle / quarter).rounded() * quarter
+                    if abs(angle - nearest) < 1.5 * .pi / 180 { angle = nearest }
+                }
                 mk.rotation = atan2(sin(angle), cos(angle))
+                hud = PolishCanvas.degrees(mk.rotation)
             case .point(2):
                 // Dragged back onto the straight line, the bend goes away.
                 let straight = Mark.distance(p, mk.a, mk.b) < 4 / g.layout.scale
@@ -661,12 +1134,14 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
             case .point(let i):
                 let other = mk.points[1 - i]
                 mk.points[i] = shift ? Mark.snap45(other, p) : p
+                if mk.kind != .measure { hud = "\(PolishCanvas.pixels(hypot(mk.b.x - mk.a.x, mk.b.y - mk.a.y))) px" }
             }
             guard mk != current else { return }
             record()
             m.update(original.id) { $0 = mk }
         case .pan(let from):
-            m.pan = CGPoint(x: m.pan.x + v.x - from.x, y: m.pan.y + v.y - from.y)
+            let pan = clampedPan(CGPoint(x: m.pan.x + v.x - from.x, y: m.pan.y + v.y - from.y))
+            if pan != m.pan { m.pan = pan }
             drag = .pan(v)
         case .cropNew(let start):
             m.cropDraft = clampCrop(m, CGRect(x: min(start.x, p.x), y: min(start.y, p.y), width: abs(p.x - start.x), height: abs(p.y - start.y)))
@@ -686,12 +1161,17 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
             bandPreview = m.pickBand(r, word: word)
             hoverTarget = nil
             startLink()
-            needsDisplay = true
         }
+        needsDisplay = true
     }
 
     override func mouseUp(with e: NSEvent) {
-        defer { drag = .none; recorded = false; creationBefore = nil; window?.invalidateCursorRects(for: self) }
+        defer {
+            drag = .none; recorded = false; creationBefore = nil; armed = false; hud = nil; dragPointer = nil
+            interacting = false
+            needsDisplay = true
+            window?.invalidateCursorRects(for: self)
+        }
         guard let m = model, let g = shown else { return }
         switch drag {
         case .create(let draft, _):
@@ -699,7 +1179,7 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
             guard let before = creationBefore else { m.selection = nil; return }
             guard var mk = m.mark(id) else { return }
             let size = mk.kind == .pen ? max(mk.bounds.width, mk.bounds.height) : (mk.isBoxy ? min(mk.rect.width, mk.rect.height) : hypot(mk.b.x - mk.a.x, mk.b.y - mk.a.y))
-            if size * g.layout.scale < 4 && !(mk.kind == .pen && mk.points.count > 1) {
+            if size * g.layout.scale < (mk.kind == .pen ? 2 : 4) {
                 m.doc.marks.removeAll { $0.id == id }
                 m.selection = nil
             } else {
@@ -712,9 +1192,30 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
             bandPreview = []
             let change = band.map { m.pick(band: $0, word: word) } ?? m.pick(at: start, word: word, slop: 3 / g.layout.scale)
             flash(change)
-            needsDisplay = true
         default: break
         }
+    }
+
+    // The middle button pans a zoomed-in picture too.
+    override func otherMouseDown(with e: NSEvent) {
+        guard let m = model, m.zoom > 1, editor == nil else { return super.otherMouseDown(with: e) }
+        drag = .pan(point(e))
+        armed = true
+        interacting = true
+        NSCursor.closedHand.set()
+    }
+
+    override func otherMouseDragged(with e: NSEvent) {
+        guard case .pan = drag else { return super.otherMouseDragged(with: e) }
+        mouseDragged(with: e)
+    }
+
+    override func otherMouseUp(with e: NSEvent) {
+        guard case .pan = drag else { return super.otherMouseUp(with: e) }
+        drag = .none
+        armed = false
+        interacting = false
+        window?.invalidateCursorRects(for: self)
     }
 
     private func cropDown(_ m: PolishModel, _ g: Geometry, _ v: CGPoint, _ p: CGPoint) {
@@ -726,6 +1227,16 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
             if distance <= 12, distance < (nearest?.distance ?? .infinity) { nearest = (dx, dy, distance) }
         } }
         if let nearest { drag = .cropHandle(nearest.dx, nearest.dy, r); return }
+        // Anywhere along an edge grabs that edge, not just its middle.
+        let rv = g.view(r)
+        if rv.hasFiniteBounds {
+            let alongY = v.y >= rv.minY && v.y <= rv.maxY, alongX = v.x >= rv.minX && v.x <= rv.maxX
+            let edge: (Int, Int)? = alongY && abs(v.x - rv.minX) <= 6 ? (-1, 0)
+                : alongY && abs(v.x - rv.maxX) <= 6 ? (1, 0)
+                : alongX && abs(v.y - rv.minY) <= 6 ? (0, -1)
+                : alongX && abs(v.y - rv.maxY) <= 6 ? (0, 1) : nil
+            if let edge { drag = .cropHandle(edge.0, edge.1, r); return }
+        }
         // Inside a crop that's already been drawn, a drag moves it. Over the whole image, it draws a new one.
         let whole = r.size == CGSize(width: m.source.width, height: m.source.height)
         if r.contains(p) && !whole { drag = .cropMove(p); return }
@@ -741,23 +1252,32 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
         return CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)
     }
 
-    override func magnify(with e: NSEvent) {
-        guard let m = model else { return }
-        m.zoom = min(8, max(0.25, m.zoom * (1 + e.magnification)))
-        if m.zoom <= 1 { m.pan = .zero }
+    // MARK: Context menu
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        guard let m = model, let g = shown, m.tool != .crop, m.tool != .pick, editor == nil else { return nil }
+        let p = g.source(point(event))
+        if p.hasFiniteCoordinates, let hit = hitStack(at: p, m, g).first { m.selection = hit.id }
+        guard m.selection != nil else { return nil }
+        let menu = NSMenu()
+        func add(_ title: String, _ action: Selector, _ key: String = "", _ symbol: String) {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+            item.keyEquivalentModifierMask = key.isEmpty ? [] : .command
+            item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+            item.target = self
+            menu.addItem(item)
+        }
+        add("Duplicate", #selector(duplicateSelection(_:)), "d", "plus.square.on.square")
+        add("Bring to Front", #selector(bringToFront(_:)), "]", "square.3.layers.3d.top.filled")
+        add("Send to Back", #selector(sendToBack(_:)), "[", "square.3.layers.3d.bottom.filled")
+        menu.addItem(.separator())
+        add("Delete", #selector(delete(_:)), "", "trash")
+        return menu
     }
 
-    override func scrollWheel(with e: NSEvent) {
-        guard let m = model else { return }
-        if e.modifierFlags.contains(.command) {
-            m.zoom = min(8, max(0.25, m.zoom * (1 + e.scrollingDeltaY * 0.01)))
-            if m.zoom <= 1 { m.pan = .zero }
-        } else if m.zoom > 1 {
-            m.pan = CGPoint(x: m.pan.x + e.scrollingDeltaX, y: m.pan.y + e.scrollingDeltaY)
-        } else {
-            super.scrollWheel(with: e)
-        }
-    }
+    @objc func duplicateSelection(_ sender: Any?) { model?.duplicateSelection() }
+    @objc func bringToFront(_ sender: Any?) { model?.arrangeSelection(toFront: true) }
+    @objc func sendToBack(_ sender: Any?) { model?.arrangeSelection(toFront: false) }
 
     // MARK: Cursor
 
@@ -773,7 +1293,7 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
         }
         let cursor: NSCursor
         switch m.tool {
-        case .select, .pick: cursor = .arrow
+        case .select, .pick: cursor = m.zoom > 1 && m.tool == .select ? .openHand : .arrow
         case .text: cursor = .iBeam
         default: cursor = .crosshair
         }
@@ -781,8 +1301,16 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
         guard let g = shown else { return }
         if m.tool == .crop {
             let rect = g.view(m.cropDraft)
+            guard rect.hasFiniteBounds else { return }
             // Insetting past the centre gives CGRect.null, which AppKit can't register.
             if rect.width > 20, rect.height > 20 { add(rect.insetBy(dx: 10, dy: 10), .openHand) }
+            if rect.height > 28 {
+                for x in [rect.minX, rect.maxX] { add(CGRect(x: x - 6, y: rect.minY + 12, width: 12, height: rect.height - 24), .resizeLeftRight) }
+            }
+            if rect.width > 28 {
+                for y in [rect.minY, rect.maxY] { add(CGRect(x: rect.minX + 12, y: y - 6, width: rect.width - 24, height: 12), .resizeUpDown) }
+            }
+            for x in [rect.minX, rect.maxX] { for y in [rect.minY, rect.maxY] { add(CGRect(x: x - 9, y: y - 9, width: 18, height: 18), .crosshair) } }
             return
         }
         if m.tool == .select {
@@ -794,9 +1322,14 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
             return
         }
         if let id = m.selection, let mk = m.mark(id) {
-            for (_, p) in handles(mk, g) {
+            for (h, p) in handles(mk, g) {
                 let v = g.view(p)
-                add(CGRect(x: v.x - 7, y: v.y - 7, width: 14, height: 14), .crosshair)
+                // Square-on boxes say which way an edge handle goes.
+                var c = NSCursor.crosshair
+                if case .box(let dx, let dy) = h, mk.rotation == 0 {
+                    c = dx == 0 ? .resizeUpDown : dy == 0 ? .resizeLeftRight : .crosshair
+                }
+                add(CGRect(x: v.x - 7, y: v.y - 7, width: 14, height: 14), c)
             }
         }
     }
@@ -826,8 +1359,13 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
             let step = (e.modifierFlags.contains(.shift) ? 10 : 1) / g.layout.scale
             let d: CGSize = [123: CGSize(width: -step, height: 0), 124: CGSize(width: step, height: 0),
                              125: CGSize(width: 0, height: step), 126: CGSize(width: 0, height: -step)][Int(e.keyCode)]!
-            m.history.record(m.doc)
+            // A run of nudges undoes as one step, not one per key repeat.
+            m.edit("nudge" + id.uuidString) { _ in }
             m.update(id) { $0 = $0.moved(by: d) }
+            return true
+        case 49: // Space: held, a drag pans. Swallowed while the canvas has focus, so it doesn't beep.
+            guard mods.isEmpty, window?.firstResponder === self else { return false }
+            if m.zoom > 1 { NSCursor.openHand.set() }
             return true
         default: break
         }
@@ -865,6 +1403,7 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
         editingID = id
         editingNew = new
         editingBefore = mk.text
+        hoverMark = nil
         addSubview(tv)
         layoutEditor()
         window?.makeFirstResponder(tv)
@@ -932,6 +1471,12 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
     }
 }
 
+private extension CGImage {
+    /// A small copy, for previews that only need the gist.
+    func thumbnailed(maxSide: CGFloat) -> CGImage { PolishRenderer.thumbnail(self, maxSide: maxSide) }
+}
+
+
 // MARK: - Click to redact
 
 extension PolishCanvas {
@@ -943,8 +1488,10 @@ extension PolishCanvas {
     }
 
     override func mouseMoved(with e: NSEvent) {
-        guard model?.tool == .pick, let g = geometry else { return super.mouseMoved(with: e) }
-        let p = g.source(convert(e.locationInWindow, from: nil))
+        guard let m = model, let g = geometry else { return super.mouseMoved(with: e) }
+        let v = convert(e.locationInWindow, from: nil)
+        guard m.tool == .pick else { updateMarkHover(m, g, v); return }
+        let p = g.source(v)
         pointer = p.hasFiniteCoordinates ? p : nil
         updateHover()
     }
@@ -952,6 +1499,21 @@ extension PolishCanvas {
     override func mouseExited(with e: NSEvent) {
         pointer = nil
         updateHover()
+        if hoverMark != nil || hoverHandle != nil { hoverMark = nil; hoverHandle = nil; needsDisplay = true }
+    }
+
+    /// The select tool outlines the mark under the pointer, and a handle swells when it's about to be grabbed.
+    private func updateMarkHover(_ m: PolishModel, _ g: Geometry, _ v: CGPoint) {
+        let p = g.source(v)
+        var mark: UUID?, grip: Handle?
+        if v.hasFiniteCoordinates, p.hasFiniteCoordinates, editor == nil {
+            if let id = m.selection, let mk = m.mark(id) { grip = handle(at: v, for: mk, g) }
+            if m.tool == .select, grip == nil { mark = hitStack(at: p, m, g).first?.id }
+        }
+        guard mark != hoverMark || grip != hoverHandle else { return }
+        hoverMark = mark
+        hoverHandle = grip
+        needsDisplay = true
     }
 
     override func flagsChanged(with e: NSEvent) {

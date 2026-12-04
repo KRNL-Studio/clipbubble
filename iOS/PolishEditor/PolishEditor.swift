@@ -273,9 +273,13 @@ private struct PolishWorkspace: View {
     @State private var sharing: PolishShareFile?
     @State private var lastExportedDoc: PolishDoc?
     @State private var copiedPulse = false
+    @State private var copiedPulseID = 0
+    /// Chosen in the Export sheet, run once that sheet has gone, so a share sheet never presents over one that's
+    /// still animating away (SwiftUI drops a sheet presented mid-dismissal).
+    @State private var pendingExport: PolishExportDestination?
 
     private var isDirty: Bool {
-        session.history.canUndo && session.doc != lastExportedDoc
+        session.hasUnsavedEdits(exported: lastExportedDoc)
     }
 
     private var hasStyleApplied: Bool {
@@ -294,10 +298,6 @@ private struct PolishWorkspace: View {
 
     private var quickMotion: Animation? {
         reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.82)
-    }
-
-    private var stylePreviewMotion: Animation? {
-        reduceMotion ? nil : .spring(response: 0.38, dampingFraction: 0.88)
     }
 
     var body: some View {
@@ -348,21 +348,33 @@ private struct PolishWorkspace: View {
                 .presentationContentInteraction(.scrolls)
                 .presentationCornerRadius(28)
         }
-        .sheet(isPresented: $showingExport) {
+        .sheet(isPresented: $showingExport, onDismiss: {
+            guard let destination = pendingExport else { return }
+            pendingExport = nil
+            export(destination, closeAfter: destination != .share)
+        }) {
             PolishExportSheet(
                 dimensions: outputDimensions,
                 canSaveToHistory: saveToHistory != nil,
                 onSelect: { destination in
+                    pendingExport = destination
                     showingExport = false
-                    export(destination, closeAfter: destination != .share)
                 }
             )
-            .presentationDetents([.height(saveToHistory != nil ? 375 : 305), .medium])
+            .presentationDetents(exportDetents)
             .presentationDragIndicator(.visible)
             .presentationCornerRadius(28)
         }
         .sheet(item: $sharing) { file in
-            PolishShareSheet(file: file)
+            PolishShareSheet(file: file) { completed in
+                // Only a finished share counts as exported; a cancelled one leaves the edits worth keeping.
+                if completed {
+                    lastExportedDoc = file.doc
+                    PolishHaptics.success()
+                }
+            }
+            .presentationDetents([.medium, .large])
+            .ignoresSafeArea()
         }
         .confirmationDialog("Discard your edits?", isPresented: $discard, titleVisibility: .visible) {
             Button("Discard Edits", role: .destructive) {
@@ -388,6 +400,12 @@ private struct PolishWorkspace: View {
         } message: {
             Text(error ?? "")
         }
+    }
+
+    /// The Export sheet fits its rows exactly at standard sizes and grows with Dynamic Type instead of clipping.
+    private var exportDetents: Set<PresentationDetent> {
+        if typeSize > .large { return [.medium, .large] }
+        return [.height(saveToHistory != nil ? 375 : 305), .medium]
     }
 
     // MARK: Top Toolbar
@@ -490,12 +508,16 @@ private struct PolishWorkspace: View {
                 } else {
                     HStack(spacing: 5) {
                         Text("Export")
+                            .lineLimit(1)
+                            .fixedSize()
                         Image(systemName: "square.and.arrow.up")
                             .font(.system(size: 12, weight: .bold))
                     }
                 }
             }
             .buttonStyle(PolishGlowButtonStyle(compact: true))
+            // The one action that must never truncate: the Spacers give way first on a compact width.
+            .layoutPriority(1)
             .accessibilityLabel("Export")
         }
         .padding(.horizontal, 12)
@@ -522,13 +544,12 @@ private struct PolishWorkspace: View {
                         && !showingInspector && !showingStyle && session.textRequest == nil
                         && sharing == nil && !showingExport && !discard && error == nil,
                     showsStylePreview: showingStyle,
+                    bottomInset: styleBottomInset,
                     copy: { export(.copy, closeAfter: false) },
                     save: { export(saveToHistory == nil ? .photos : .history, closeAfter: true) },
                     close: cancel,
                     privacyAction: handlePrivacy
                 )
-                .padding(.bottom, styleBottomInset)
-                .animation(stylePreviewMotion, value: showingStyle)
             }
             .clipped()
             .overlay {
@@ -640,11 +661,20 @@ private struct PolishWorkspace: View {
         }
     }
 
+    /// The full bar when it fits; on a compact width (iPhone SE, mini, or a selected cover's three labeled styles on
+    /// any iPhone) the labels fold into icons rather than pushing the capsule past the screen edge.
     private func selectedMarkBar(_ mark: Mark) -> some View {
+        ViewThatFits(in: .horizontal) {
+            selectedMarkBarContent(mark, compact: false)
+            selectedMarkBarContent(mark, compact: true)
+        }
+    }
+
+    private func selectedMarkBarContent(_ mark: Mark, compact: Bool) -> some View {
         let showsColors = mark.kind != .highlight && (mark.kind != .redact || mark.redaction == .solid)
         return HStack(spacing: 8) {
             if mark.kind == .redact {
-                redactionModeSegments(forSelection: true)
+                redactionModeSegments(forSelection: true, iconsOnly: compact)
             }
 
             if showsColors {
@@ -667,13 +697,16 @@ private struct PolishWorkspace: View {
                     session.requestText(mark, existing: true)
                 } label: {
                     Label("Edit", systemImage: "pencil")
+                        .labelStyle(EditLabelStyle(iconOnly: compact))
                         .font(.caption.weight(.bold))
                         .foregroundStyle(PolishTheme.ink)
-                        .padding(.horizontal, 11)
+                        .padding(.horizontal, compact ? 9 : 11)
                         .padding(.vertical, 7)
                         .background(PolishTheme.sky, in: Capsule())
+                        .frame(minHeight: 34)
                 }
                 .buttonStyle(PolishScaleButtonStyle())
+                .accessibilityLabel("Edit Text")
             }
 
             if mark.kind != .highlight {
@@ -790,7 +823,14 @@ private struct PolishWorkspace: View {
             .shadow(color: .black.opacity(0.12), radius: 14, y: 5)
     }
 
-    private func redactionModeSegments(forSelection: Bool) -> some View {
+    private struct EditLabelStyle: LabelStyle {
+        let iconOnly: Bool
+        func makeBody(configuration: Configuration) -> some View {
+            if iconOnly { configuration.icon } else { HStack(spacing: 4) { configuration.icon; configuration.title } }
+        }
+    }
+
+    private func redactionModeSegments(forSelection: Bool, iconsOnly: Bool = false) -> some View {
         let current = forSelection ? (session.selected?.redaction ?? session.ink.redaction) : session.ink.redaction
         return HStack(spacing: 4) {
             ForEach(Mark.Redaction.allCases, id: \.self) { mode in
@@ -803,12 +843,16 @@ private struct PolishWorkspace: View {
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: redactionSymbol(mode))
-                            .font(.caption2.weight(.bold))
-                        Text(mode.title)
-                            .font(.caption.weight(.bold))
+                            .font((iconsOnly ? Font.caption : .caption2).weight(.bold))
+                        if !iconsOnly {
+                            Text(mode.title)
+                                .font(.caption.weight(.bold))
+                                .lineLimit(1)
+                        }
                     }
                     .foregroundStyle(selected ? PolishTheme.ink : .primary)
-                    .padding(.horizontal, 10)
+                    .padding(.horizontal, iconsOnly ? 11 : 10)
+                    .frame(minHeight: 30)
                     .padding(.vertical, 7)
                     .background {
                         if selected {
@@ -820,6 +864,7 @@ private struct PolishWorkspace: View {
                     .contentShape(Capsule())
                 }
                 .buttonStyle(PolishScaleButtonStyle())
+                .accessibilityLabel(mode.title)
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
@@ -1163,9 +1208,13 @@ private struct PolishWorkspace: View {
                     try? await Task.sleep(for: .milliseconds(650))
                     close()
                 } else {
+                    copiedPulseID += 1
+                    let pulse = copiedPulseID
                     withAnimation(quickMotion) { copiedPulse = true }
                     Task {
                         try? await Task.sleep(for: .seconds(1.5))
+                        // A newer copy restarts the checkmark instead of having it cut short.
+                        guard pulse == copiedPulseID else { return }
                         withAnimation(quickMotion) { copiedPulse = false }
                     }
                 }
@@ -1194,9 +1243,8 @@ private struct PolishWorkspace: View {
                 }
             case .share:
                 do {
-                    lastExportedDoc = exportedSnapshot
                     PolishHaptics.light()
-                    sharing = try PolishShareFile(png: png, source: doc.source)
+                    sharing = try PolishShareFile(png: png, source: doc.source, doc: exportedSnapshot)
                 } catch {
                     PolishHaptics.error()
                     self.error = "The image couldn’t be prepared for sharing."
@@ -1330,6 +1378,10 @@ private struct PolishExportSheet: View {
 private struct PolishTextComposer: View {
     @ObservedObject var session: PolishSession
     @FocusState private var isFocused: Bool
+    /// The document before the first color or pill change to an existing note. Those changes preview live on the
+    /// canvas; Apply keeps them as one undo step, Cancel (or swiping the sheet away) puts the note back.
+    @State private var styleBefore: PolishDoc?
+    @State private var resolved = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var activeColor: RGBA {
@@ -1458,6 +1510,7 @@ private struct PolishTextComposer: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
+                        revertStyle()
                         session.textRequest = nil
                     }
                     .frame(minHeight: 44)
@@ -1465,6 +1518,9 @@ private struct PolishTextComposer: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button(isExisting && isEmptyDraft ? "Delete" : "Apply", role: isExisting && isEmptyDraft ? .destructive : nil) {
                         PolishHaptics.light()
+                        resolved = true
+                        if let styleBefore { session.commit(styleBefore) }
+                        styleBefore = nil
                         session.applyText()
                     }
                     .fontWeight(.bold)
@@ -1481,6 +1537,15 @@ private struct PolishTextComposer: View {
         }
         .fontDesign(.rounded)
         .tint(PolishTheme.tint)
+        .onDisappear(perform: revertStyle)
+    }
+
+    /// Puts an existing note's color and pill back as they were, without an undo step, unless Apply kept them.
+    private func revertStyle() {
+        guard !resolved else { return }
+        resolved = true
+        if let styleBefore, session.doc != styleBefore { session.doc = styleBefore }
+        styleBefore = nil
     }
 
     private func updateColor(_ color: RGBA) {
@@ -1490,10 +1555,9 @@ private struct PolishTextComposer: View {
         mark.color = color
         session.textRequest = PolishSession.TextRequest(mark: mark, existing: request.existing)
         if request.existing, var live = session.doc.marks.first(where: { $0.id == request.mark.id }) {
-            let before = session.doc
+            if styleBefore == nil { styleBefore = session.doc }
             live.color = color
             session.replace(live)
-            session.commit(before)
         }
     }
 
@@ -1504,10 +1568,9 @@ private struct PolishTextComposer: View {
         mark.pill = pill
         session.textRequest = PolishSession.TextRequest(mark: mark, existing: request.existing)
         if request.existing, var live = session.doc.marks.first(where: { $0.id == request.mark.id }) {
-            let before = session.doc
+            if styleBefore == nil { styleBefore = session.doc }
             live.pill = pill
             session.replace(live)
-            session.commit(before)
         }
     }
 }
@@ -1523,6 +1586,8 @@ private struct PolishInspector: View {
     @State private var colorStart: PolishDoc?
 
     private var kind: Mark.Kind? { session.tool == .select ? session.selected?.kind : session.tool.mark }
+    /// The selected cover's style, or the one the Redact tool will draw next.
+    private var activeRedaction: Mark.Redaction { session.selected?.redaction ?? session.ink.redaction }
 
     var body: some View {
         NavigationStack {
@@ -1533,7 +1598,7 @@ private struct PolishInspector: View {
                     } else if session.tool == .pick {
                         redactionCard
                     } else if let kind {
-                        if kind != .highlight && (kind != .redact || session.selected?.redaction == .solid) {
+                        if kind != .highlight && (kind != .redact || activeRedaction == .solid) {
                             paletteCard
                         }
                         parameters(kind)
@@ -1863,8 +1928,11 @@ struct PolishColorPicker: UIViewControllerRepresentable {
 
 private final class PolishShareFile: Identifiable {
     let url: URL
+    /// The document this file was rendered from, marked exported once the share completes.
+    let doc: PolishDoc
 
-    init(png: Data, source: URL) throws {
+    init(png: Data, source: URL, doc: PolishDoc) throws {
+        self.doc = doc
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let base = source.deletingPathExtension().lastPathComponent
         let name = PolishRenderer.polishedFilename(base: UUID(uuidString: base) == nil ? base : "Screenshot")
@@ -1883,9 +1951,14 @@ private final class PolishShareFile: Identifiable {
 
 private struct PolishShareSheet: UIViewControllerRepresentable {
     let file: PolishShareFile
+    var completion: (Bool) -> Void = { _ in }
 
     func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: [file.url], applicationActivities: nil)
+        let controller = UIActivityViewController(activityItems: [file.url], applicationActivities: nil)
+        controller.completionWithItemsHandler = { _, completed, _, _ in
+            DispatchQueue.main.async { completion(completed) }
+        }
+        return controller
     }
 
     func updateUIViewController(_ view: UIActivityViewController, context: Context) {}

@@ -200,7 +200,15 @@ struct Shortcut: Codable, Equatable {
 /// Decodes small thumbnails off the main thread and keeps them in memory, so rows never flash.
 /// Requests for the same image share one decode, and only a few decode at once, so a fast scroll can't pile up threads.
 enum Thumbs {
-    private static let cache = NSCache<NSString, NSImage>()
+    /// Bounded by decoded bytes, so a long scroll through big screenshots or a few full-size previews can't
+    /// keep hundreds of megabytes alive. Row thumbnails are tiny and stay; the large ones are evicted first.
+    private static let cache: NSCache<NSString, NSImage> = {
+        let c = NSCache<NSString, NSImage>()
+        c.name = "clipbubble.thumbs"
+        c.totalCostLimit = 160 * 1024 * 1024
+        c.countLimit = 1500
+        return c
+    }()
     private static var dims: [String: CGSize] = [:]   // main thread only
     private static var waiting: [NSString: [(NSImage?) -> Void]] = [:]   // main thread only
     private static let queue: OperationQueue = {
@@ -222,7 +230,11 @@ enum Thumbs {
         if waiting[k] != nil { waiting[k]!.append(done); return }
         waiting[k] = [done]
         decode(path, px, attempt: 0) { img, size in
-            if let size { dims[path] = size }
+            if let size {
+                // Pixel sizes are tiny, but a week of screenshots is unbounded: start over rather than grow forever.
+                if dims.count > 4000 { dims.removeAll(keepingCapacity: true) }
+                dims[path] = size
+            }
             waiting.removeValue(forKey: k)?.forEach { $0(img) }
         }
     }
@@ -234,13 +246,14 @@ enum Thumbs {
             // Decoded here, so drawing on the main thread never has to.
             let opts = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: px,
                         kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceShouldCacheImmediately: true] as CFDictionary
-            let img = src.flatMap { CGImageSourceCreateThumbnailAtIndex($0, 0, opts) }.map { NSImage(cgImage: $0, size: .zero) }
+            let cg = src.flatMap { CGImageSourceCreateThumbnailAtIndex($0, 0, opts) }
+            let img = cg.map { NSImage(cgImage: $0, size: .zero) }
             if img == nil, attempt == 0, FileManager.default.fileExists(atPath: path) {
                 // A brand-new screenshot may still be flushing bytes to disk; retry once shortly after.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { decode(path, px, attempt: 1, done: done) }
                 return
             }
-            if let img { cache.setObject(img, forKey: key(path, px)) }
+            if let img, let cg { cache.setObject(img, forKey: key(path, px), cost: cg.bytesPerRow * cg.height) }
             let w = props?[kCGImagePropertyPixelWidth] as? Int, h = props?[kCGImagePropertyPixelHeight] as? Int
             let size = w.flatMap { w in h.map { CGSize(width: w, height: $0) } }
             DispatchQueue.main.async { done(img, size) }
@@ -289,7 +302,51 @@ struct Thumb: View {
     }
 }
 
+/// Finder icons for file rows, cards and previews. Asking NSWorkspace touches the disk (and a slow volume can stall),
+/// so each path is looked up once and then drawn from memory on every scroll, hover and redraw.
+enum FileIcons {
+    private static let cache: NSCache<NSString, NSImage> = {
+        let c = NSCache<NSString, NSImage>()
+        c.name = "clipbubble.fileicons"
+        c.countLimit = 400
+        return c
+    }()
+
+    static func icon(_ path: String) -> NSImage {
+        if let hit = cache.object(forKey: path as NSString) { return hit }
+        let img = NSWorkspace.shared.icon(forFile: path)
+        cache.setObject(img, forKey: path as NSString)
+        return img
+    }
+}
+
 // MARK: - Helpers
+
+/// What an empty list says, so an empty filter never claims nothing was ever copied.
+struct EmptyHistory {
+    let symbol: String, title: String, hint: String?
+
+    init(filter: String, query: String) {
+        if !query.isEmpty {
+            symbol = "magnifyingglass"
+            title = "No matches for “\(query)”"
+            hint = filter == "all" ? "Try fewer words" : "Try fewer words, or search All"
+            return
+        }
+        switch filter {
+        case "text": (symbol, title, hint) = ("text.alignleft", "No text yet", "Copied words and links show up here")
+        case "image": (symbol, title, hint) = ("photo", "No images yet", "Copy a picture and it lands here")
+        case "file": (symbol, title, hint) = ("doc", "No files yet", "Copy a file in Finder and it lands here")
+        case "shots": (symbol, title, hint) = ("camera.viewfinder", "No screenshots yet", "Press ⇧⌘4 and it lands here")
+        case "downloads": (symbol, title, hint) = ("arrow.down.circle", "No downloads yet", "New files in Downloads show up here")
+        case "iphone": (symbol, title, hint) = ("iphone", "Nothing from your iPhone yet", "Copy on your iPhone and it lands here")
+        default: (symbol, title, hint) = ("doc.on.clipboard", "Copy anything — it lands here", nil)
+        }
+    }
+}
+
+/// One formatter for every transfer row, instead of a new one per redraw.
+let byteFormatter = ByteCountFormatter()
 
 func ago(_ d: Date) -> String {
     let s = Int(-d.timeIntervalSinceNow)
@@ -305,6 +362,18 @@ func hexColor(_ s: String) -> Color? {
     if t.hasPrefix("#") { t.removeFirst() }
     guard t.count == 6, let v = UInt32(t, radix: 16) else { return nil }
     return Color(red: Double(v >> 16 & 0xFF) / 255, green: Double(v >> 8 & 0xFF) / 255, blue: Double(v & 0xFF) / 255)
+}
+
+/// Relative luminance (0 black … 1 white) of a `#RRGGBB` color, for picking a label that stays readable on it.
+func hexLuminance(_ s: String) -> Double? {
+    var t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+    if t.hasPrefix("#") { t.removeFirst() }
+    guard t.count == 6, let v = UInt32(t, radix: 16) else { return nil }
+    func linear(_ c: UInt32) -> Double {
+        let x = Double(c & 0xFF) / 255
+        return x <= 0.04045 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4)
+    }
+    return 0.2126 * linear(v >> 16) + 0.7152 * linear(v >> 8) + 0.0722 * linear(v)
 }
 
 func isURL(_ s: String) -> Bool {
@@ -513,13 +582,16 @@ struct BubbleFace: View {
         .frame(width: 46, height: 46)
         .overlay(alignment: .topTrailing) {
             if model.unseen > 0 {
-                Text("\(min(model.unseen, 99))")
-                    .font(.system(size: 10, weight: .bold, design: .rounded)).foregroundStyle(.white)
+                Text(model.unseen > 99 ? "99+" : "\(model.unseen)")
+                    .font(.system(size: 10, weight: .bold, design: .rounded)).monospacedDigit().foregroundStyle(.white)
+                    .contentTransition(.numericText())
                     .padding(.horizontal, 5).frame(minWidth: 18, minHeight: 18)
                     .background(Capsule().fill(Color.accentColor))
                     .overlay(Capsule().strokeBorder(.white.opacity(0.35)))
+                    .shadow(color: .black.opacity(0.25), radius: 1.5, y: 0.5)
                     .offset(x: 5, y: -5)
                     .transition(.scale.combined(with: .opacity))
+                    .accessibilityLabel("\(model.unseen) new")
             }
         }
         .overlay(alignment: .bottomLeading) {
@@ -528,7 +600,7 @@ struct BubbleFace: View {
                     .offset(x: -4, y: 4).help("Sync is paused")
             }
         }
-        .animation(.spring(response: 0.25, dampingFraction: 0.7), value: model.unseen)
+        .animation(reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.25, dampingFraction: 0.7), value: model.unseen)
         .frame(width: 64, height: 64)
         .onChange(of: model.pulseTicks) {
             // Reduce Motion keeps the flash of the ring but not its spread.
@@ -687,7 +759,7 @@ struct Row: View, Equatable {
 
     private var subtitle: String {
         if let t = transfer {
-            let f = ByteCountFormatter()
+            let f = byteFormatter
             return "\(t.sending ? "Sending to" : "Getting from") \(t.peer) · \(f.string(fromByteCount: t.done)) of \(f.string(fromByteCount: t.total))"
         }
         var parts = [clip.source, ago(clip.created)]
@@ -720,7 +792,7 @@ struct Tile: View {
             if let p = clip.imagePath {
                 Thumb(path: p, px: 64)
             } else if let p = clip.paths.first {
-                Image(nsImage: NSWorkspace.shared.icon(forFile: p)).resizable().padding(2)
+                Image(nsImage: FileIcons.icon(p)).resizable().padding(2)
             } else if let c = hexColor(clip.text) {
                 c
             } else if isURL(clip.text) {
@@ -826,13 +898,20 @@ struct PanelView: View {
 
     @ViewBuilder private var list: some View {
         if model.clips.isEmpty {
+            let empty = EmptyHistory(filter: model.filter, query: model.query)
             VStack(spacing: 8) {
-                Image(systemName: model.query.isEmpty ? "doc.on.clipboard" : "magnifyingglass")
+                Image(systemName: empty.symbol)
                     .font(.system(size: 26, weight: .light)).foregroundStyle(.tertiary)
-                Text(model.query.isEmpty ? "Copy anything — it lands here" : "No matches for “\(model.query)”")
+                    .frame(height: 30)
+                Text(empty.title)
                     .font(.system(size: 12.5, weight: .medium)).foregroundStyle(.secondary)
                     .lineLimit(1).truncationMode(.middle).padding(.horizontal, 24)
+                if let hint = empty.hint {
+                    Text(hint).font(.system(size: 11)).foregroundStyle(.tertiary)
+                }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .accessibilityElement(children: .combine)
             .transition(.opacity)
         } else {
             ScrollViewReader { proxy in
@@ -981,7 +1060,7 @@ struct PreviewPane: View {
                     .shadow(color: .black.opacity(0.18), radius: 8, y: 2)
             } else if !clip.paths.isEmpty {
                 VStack(spacing: 10) {
-                    Image(nsImage: NSWorkspace.shared.icon(forFile: clip.paths[0])).resizable().frame(width: 64, height: 64)
+                    Image(nsImage: FileIcons.icon(clip.paths[0])).resizable().frame(width: 64, height: 64)
                     Text(clip.paths.joined(separator: "\n")).font(.system(size: 11.5)).foregroundStyle(.secondary)
                         .multilineTextAlignment(.center).textSelection(.enabled)
                 }
@@ -1011,7 +1090,7 @@ struct PeekView: View {
                 Text("Recent").font(.system(size: 10.5, weight: .semibold)).textCase(.uppercase).tracking(0.6)
                     .foregroundStyle(.secondary)
                 Spacer()
-                Text("⌃⌥V for all").font(.system(size: 10.5)).foregroundStyle(.tertiary)
+                Text("\(Shortcut.panel.label) for all").font(.system(size: 10.5)).foregroundStyle(.tertiary)
             }
             .padding(.horizontal, 8).padding(.top, 5).padding(.bottom, 4)
             if model.recent.isEmpty {
@@ -1020,6 +1099,7 @@ struct PeekView: View {
             ForEach(model.recent) { c in
                 Row(clip: c, index: -1, selected: false, tick: model.shown, transfer: model.transfers[c.hash],
                     polishStatus: model.polishStatus(for: c), model: model)
+                    .equatable()
             }
         }
         .padding(Glass.inset)
@@ -1090,6 +1170,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hideWork: DispatchWorkItem?
     private var hiding = false
     private var peekHiding = false
+    private var panelHiding = false
+    private var panelGeneration = 0
+    private var panelAnchor = CGPoint(x: 1, y: 0)
     private var dragging = false
     private var resumePanel = false
     private var askedForAccessibility = false
@@ -1244,7 +1327,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// The card by the bubble, for a screenshot just taken. Not for backfills, and not over the open panel.
     private func offerPolish(_ url: URL) {
-        guard UserDefaults.standard.bool(forKey: "polishCard"), isImagePath(url.path), !panel.isVisible else { return }
+        guard UserDefaults.standard.bool(forKey: "polishCard"), isImagePath(url.path), !panelOpen else { return }
         // A hidden bubble will reappear on the pointer's display if capture reveals it.
         if bubble.isVisible { bubble.animator().alphaValue = 1 }
         else { snap(animated: false, on: pointerDisplay) }
@@ -1563,6 +1646,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Settings records a new shortcut in the ClipBubble window.
         if model.recordingShortcut, e.window != nil, e.window === appWindow.window { recordShortcut(e); return nil }
         guard panel.isKeyWindow else { return appWindow.handleKey(e) }
+        // On its way out: keys neither edit the search nor act on a row the user has already dismissed.
+        if panelHiding { return nil }
         if model.recordingShortcut { recordShortcut(e); return nil }
         let cmd = e.modifierFlags.contains(.command), opt = e.modifierFlags.contains(.option)
         switch Int(e.keyCode) {
@@ -1577,7 +1662,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case kVK_Escape:
             if model.previewing { model.previewing = false }
             else if !model.query.isEmpty { model.query = "" }
-            else { hidePanel() }
+            else { hidePanel(animated: true) }
         case kVK_Delete where cmd: if let c = model.selected { model.delete(c) }
         case kVK_ANSI_Y where cmd: model.previewing.toggle()
         case kVK_ANSI_E where cmd && !opt && !e.modifierFlags.contains(.control):
@@ -1667,7 +1752,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// The mascot hops and the bubble flashes opaque whenever something is captured.
     private func captured() {
         refreshLists()
-        if !panel.isVisible { model.unseen += 1 }
+        if !panelOpen { model.unseen += 1 }
         pulse()
     }
 
@@ -1755,7 +1840,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: Panel
 
-    func toggle() { panel.isVisible ? hidePanel() : showPanel() }
+    /// Closing from the shortcut eases back into the bubble; a panel already on its way out comes back instead.
+    func toggle() { panelOpen ? hidePanel(animated: true) : showPanel() }
+
+    /// On screen and not already on its way out.
+    private var panelOpen: Bool { panel.isVisible && !panelHiding }
 
     /// Opening ClipBubble again, from Finder, Spotlight or the Dock, opens its window. The panel stays on its shortcut.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -1795,13 +1884,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         showBubble()
         hidePeek()
         shotCard.hide()
-        if !resumePanel {
+        // Caught on its way out: it turns around from wherever the fade got to, with its search and selection as they were.
+        let resuming = panelHiding && panel.isVisible
+        panelHiding = false
+        panelGeneration += 1
+        if !resumePanel && !resuming {
             model.query = ""
             model.filter = "all"
             model.selection = nil
         }
         resumePanel = false
-        model.previewing = false
+        if !resuming { model.previewing = false }
         model.reload()
         model.unseen = 0
         let b = bubble.frame
@@ -1812,30 +1905,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         x = min(max(x, area.minX + 8), area.maxX - size.width - 8)
         y = min(max(y, area.minY + 8), area.maxY - size.height - 8)
         panel.setFrameOrigin(NSPoint(x: x, y: y))
-        panel.alphaValue = 0
+        if !resuming { panel.alphaValue = 0 }
         toast.hide(animated: false)
         panel.makeKeyAndOrderFront(nil)
         model.shown += 1
         // It grows out of the bubble's corner, so it reads as coming from there.
-        Motion.appear(panel, anchor: Motion.anchor(facing: b, from: panel.frame), scale: 0.95, fade: 0.12)
+        panelAnchor = Motion.anchor(facing: b, from: panel.frame)
+        Motion.appear(panel, anchor: panelAnchor, scale: resuming ? nil : 0.95, fade: 0.12)
         bubble.alphaValue = 1
-        guard panel.canBecomeKey else { return }
+        guard panel.canBecomeKey, clickMonitor == nil else { return }
         clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            self?.hidePanel()
+            self?.hidePanel(animated: true)
         }
         // A click in ClipBubble's own window doesn't reach the global monitor.
         localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] e in
-            if let self, e.window != nil, e.window !== self.panel, e.window !== self.bubble { self.hidePanel() }
+            if let self, e.window != nil, e.window !== self.panel, e.window !== self.bubble { self.hidePanel(animated: true) }
             return e
         }
     }
 
-    /// Instant, so a paste lands without waiting on an animation.
-    private func hidePanel() {
+    /// Instant by default, so a paste lands without waiting on an animation. Dismissing it (esc, a click elsewhere,
+    /// the shortcut) eases it back into the bubble instead; it stops taking keys the moment it starts to go.
+    private func hidePanel(animated: Bool = false) {
         if let m = clickMonitor { NSEvent.removeMonitor(m); clickMonitor = nil }
         if let m = localClickMonitor { NSEvent.removeMonitor(m); localClickMonitor = nil }
         // orderOut doesn't count as disappearing to SwiftUI, and recording keeps both shortcuts off.
         if model.recordingShortcut { model.recordingShortcut = false }
+        guard panel.isVisible else { return }
+        guard animated, !Motion.reduced else { return finishPanelHide() }
+        guard !panelHiding else { return }
+        panelHiding = true
+        let generation = panelGeneration
+        Motion.disappear(panel, anchor: panelAnchor, scale: 0.97, duration: 0.13) { [weak self] in
+            guard let self, self.panelHiding, self.panelGeneration == generation else { return }
+            self.finishPanelHide()
+        }
+    }
+
+    private func finishPanelHide() {
+        panelHiding = false
+        panelGeneration += 1
         guard panel.isVisible else { return }
         panel.orderOut(nil)
         Motion.settle(panel)
@@ -1846,7 +1955,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func updatePeek() {
         peekWork?.cancel()
-        let want = (model.bubbleHover || model.peekHover) && !panel.isVisible && !shotCard.isVisible && !dragging
+        let want = (model.bubbleHover || model.peekHover) && !panelOpen && !shotCard.isVisible && !dragging
         if want && peek.isVisible && !peekHiding { return }
         let w = DispatchWorkItem { [weak self] in want ? self?.showPeek() : self?.hidePeek(animated: true) }
         peekWork = w
@@ -1867,7 +1976,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func showPeek() {
         // Re-check at show time: a click may have opened the panel while this was scheduled.
-        guard !peek.isVisible || peekHiding, !panel.isVisible, !dragging, model.bubbleHover || model.peekHover else { return }
+        guard !peek.isVisible || peekHiding, !panelOpen, !dragging, model.bubbleHover || model.peekHover else { return }
         // Coming back while it fades out picks up from where the fade got to.
         let resuming = peek.isVisible
         peekHiding = false

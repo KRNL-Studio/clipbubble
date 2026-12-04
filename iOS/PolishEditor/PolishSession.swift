@@ -214,6 +214,8 @@ final class PolishSession: ObservableObject {
     @Published var tapScanFailed = false
     @Published var tapTargets: [RedactElement]?
     var cancelInteraction: (() -> Void)?
+    /// The document as it opened. Getting back to it, by undo or by hand, leaves nothing to lose.
+    let baseline: PolishDoc
 
     init(input: PolishInput, preferences: PolishPreferences, memoryLimited: Bool = false) {
         self.input = input
@@ -221,13 +223,22 @@ final class PolishSession: ObservableObject {
         vision = PolishVision(input: input, memoryLimited: memoryLimited)
         sensitiveKinds = preferences.sensitiveKinds
         hideFaces = preferences.hideFaces
-        doc = PolishDoc(source: input.url, size: input.previewSize, style: preferences.lastStyle)
+        let initial = PolishDoc(source: input.url, size: input.previewSize, style: preferences.lastStyle)
+        doc = initial
+        baseline = initial
         ink = preferences.ink
         savedPresets = preferences.savedPresets
         retina = preferences.retina
     }
 
     var sourceBounds: CGRect { CGRect(origin: .zero, size: input.previewSize) }
+
+    /// Whether closing would lose work: the document differs from how it opened and from what was last exported.
+    /// Compares documents rather than history depth, so undoing to the start, or a history trimmed at its limit,
+    /// reads correctly.
+    func hasUnsavedEdits(exported: PolishDoc?) -> Bool {
+        doc != baseline && doc != exported
+    }
     var selected: Mark? { doc.marks.first { $0.id == selection } }
     /// One stroke-width unit in preview pixels, so defaults read similarly on different image sizes.
     var inkUnit: CGFloat { max(1, CGFloat(max(input.preview.width, input.preview.height)) / 900) }

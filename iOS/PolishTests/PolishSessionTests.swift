@@ -154,4 +154,45 @@ final class PolishSessionTests: XCTestCase {
         session.applyText()
         XCTAssertEqual(session.doc.marks.count, 1)
     }
+
+    /// Closing asks to discard only when something would be lost: not after undoing back to the start, not after
+    /// reverting by hand, and not right after an export, however deep the history is.
+    @MainActor
+    func testUnsavedEditsFollowTheDocumentNotTheHistory() throws {
+        let preview = PolishRenderFixtures.source()
+        let input = PolishInput(url: URL(fileURLWithPath: "/fixture.png"), preview: preview,
+                                originalSize: CGSize(width: preview.width, height: preview.height))
+        let session = PolishSession(input: input, preferences: try isolatedPolishPreferences())
+        XCTAssertEqual(session.baseline, session.doc)
+        XCTAssertFalse(session.hasUnsavedEdits(exported: nil), "a fresh editor has nothing to lose")
+
+        let step = session.mark(.step, at: CGPoint(x: 40, y: 40))
+        session.add(step)
+        XCTAssertTrue(session.hasUnsavedEdits(exported: nil))
+        let exported = session.doc
+        XCTAssertFalse(session.hasUnsavedEdits(exported: exported), "just exported")
+
+        // Deleting the only mark lands back on the original, with history still to undo.
+        session.selection = step.id
+        session.deleteSelection()
+        XCTAssertTrue(session.history.canUndo)
+        XCTAssertFalse(session.hasUnsavedEdits(exported: exported))
+        session.undo()
+        XCTAssertFalse(session.hasUnsavedEdits(exported: exported), "undo returned to what was exported")
+        XCTAssertTrue(session.hasUnsavedEdits(exported: nil))
+        session.undo()
+        XCTAssertFalse(session.hasUnsavedEdits(exported: nil), "undo returned to the start")
+
+        // A style changed and then set back by hand leaves nothing to discard.
+        let padding = session.doc.style.padding
+        session.applyStyle(\.padding, padding + 0.05)
+        XCTAssertTrue(session.hasUnsavedEdits(exported: nil))
+        session.applyStyle(\.padding, padding)
+        XCTAssertTrue(session.history.canUndo)
+        XCTAssertFalse(session.hasUnsavedEdits(exported: nil), "reverted by hand")
+
+        // A change after an export counts again.
+        session.add(session.mark(.step, at: CGPoint(x: 80, y: 40)))
+        XCTAssertTrue(session.hasUnsavedEdits(exported: exported))
+    }
 }

@@ -95,6 +95,13 @@ final class PolishModel: ObservableObject {
         var text: String
         var symbol: String
         var id = UUID()
+
+        /// Warnings read as warnings, and done as done, at a glance.
+        var tint: Color {
+            if symbol.hasPrefix("exclamationmark") { return .orange }
+            if symbol.hasPrefix("checkmark") || symbol == "square.and.arrow.down" { return .green }
+            return .accentColor
+        }
     }
 
     init(url: URL, image: CGImage) {
@@ -142,13 +149,26 @@ final class PolishModel: ObservableObject {
     var selected: Mark? { selection.flatMap(mark) }
 
     private var lastCoalesce: (key: String, at: Date)?
+    /// A slider being dragged, and whether its undo step is taken yet.
+    private var held: (key: String, recorded: Bool)?
 
-    /// A change from the inspector. Changes to the same control in quick succession (a slider drag) undo as one.
+    /// A change from the inspector. Changes to the same control in quick succession undo as one,
+    /// and so does a whole slider drag, however long it lingers.
     func edit(_ key: String, _ f: (inout PolishDoc) -> Void) {
         let now = Date()
-        if lastCoalesce?.key != key || now.timeIntervalSince(lastCoalesce!.at) > 0.8 { history.record(doc) }
+        if let h = held, h.key == key {
+            if !h.recorded { history.record(doc); held?.recorded = true }
+        } else if lastCoalesce?.key != key || now.timeIntervalSince(lastCoalesce!.at) > 0.8 {
+            history.record(doc)
+        }
         lastCoalesce = (key, now)
         f(&doc)
+    }
+
+    /// A slider drag begins (with the key its changes use) or ends (nil).
+    func hold(_ key: String?) {
+        held = key.map { ($0, false) }
+        if key == nil { lastCoalesce = nil }
     }
 
     /// Change the selected mark (if any) and the ink for the next one.
@@ -167,6 +187,29 @@ final class PolishModel: ObservableObject {
                 doc.marks[i].number = max(1, doc.marks[i].number - 1)
             }
         }
+    }
+
+    /// A copy of the selected mark, a little down and to the right, on top.
+    func duplicateSelection() {
+        guard let id = selection, let mark = mark(id) else { NSSound.beep(); return }
+        history.record(doc)
+        lastCoalesce = nil
+        var copy = mark.moved(by: CGSize(width: unit * 14, height: unit * 14))
+        copy.id = UUID()
+        copy.auto = false
+        if copy.kind == .step { copy.number = doc.nextStep }
+        doc.marks.append(copy)
+        selection = copy.id
+    }
+
+    /// Moves the selected mark above or below all the others.
+    func arrangeSelection(toFront: Bool) {
+        guard let id = selection, let i = doc.marks.firstIndex(where: { $0.id == id }) else { return }
+        guard i != (toFront ? doc.marks.count - 1 : 0) else { return }
+        history.record(doc)
+        lastCoalesce = nil
+        let mark = doc.marks.remove(at: i)
+        if toFront { doc.marks.append(mark) } else { doc.marks.insert(mark, at: 0) }
     }
 
     func undo() {
@@ -222,8 +265,11 @@ final class PolishModel: ObservableObject {
         var draft = doc
         draft.crop = crop
         let size = PolishLayout(doc: draft, scale: exportScale).canvas
-        return "\(Int(size.width)) × \(Int(size.height))"
+        return "\(PolishModel.pixels(size.width)) × \(PolishModel.pixels(size.height))"
     }
+
+    /// A whole-pixel readout that can't trap on an odd value.
+    static func pixels(_ v: CGFloat) -> Int { v.isFinite ? Int(v.rounded()) : 0 }
 
     func applyCrop() {
         guard let r = validCropDraft, r != doc.crop else { return }
@@ -295,11 +341,27 @@ final class PolishModel: ObservableObject {
 
     var exportScale: CGFloat { PolishRenderer.exportScale(for: doc.style) }
 
+    /// The last finished PNG, so Copy then Save (or Drag) of the same picture encodes it once.
+    private var lastExport: (doc: PolishDoc, scale: CGFloat, data: Data)?
+
     private func png() -> Data? {
         guard !findingRedactions else { return nil }
         if tool == .crop { tool = .select }
         PolishPreset.last = doc.style
-        return PolishRenderer.render(doc, source: source, scale: exportScale).flatMap(PolishRenderer.png)
+        let scale = exportScale
+        if let last = lastExport, last.doc == doc, last.scale == scale { return last.data }
+        // A one-off render: don't pin a full-size redacted copy of the screenshot in the shared cache afterwards.
+        let data = PolishRenderer.render(doc, source: source, scale: scale, reuseRedactions: false).flatMap(PolishRenderer.png)
+        lastExport = data.map { (doc, scale, $0) }
+        return data
+    }
+
+    /// Lets go of everything big that can be made again, when the window closes.
+    func releaseCaches() {
+        thumbnailWork?.cancel()
+        thumbnailWork = nil
+        lastExport = nil
+        queuedExports.removeAll()
     }
 
     private func exportWhenReady(_ action: @escaping (PolishModel, Data) -> Void) {
@@ -550,7 +612,7 @@ final class PolishModel: ObservableObject {
         activity = .reading
         let src = source, doc = self.doc
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let image = PolishRenderer.render(doc, source: src)
+            let image = PolishRenderer.render(doc, source: src, reuseRedactions: false)
             let text = image.map { Redactor.text(in: $0) } ?? ""
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -769,6 +831,7 @@ final class PolishWindow: NSObject, NSWindowDelegate {
         (window.contentView as? NSHostingView<PolishView?>)?.rootView = nil
         window.contentView = nil
         ColorPanelLink.shared.detach()
+        model.releaseCaches()
         PolishPreset.last = model.doc.style
         if PolishWindow.open.contains(where: { $0 === self }) {
             Presence.closed(window)
@@ -812,8 +875,13 @@ final class EditorWindow: NSWindow {
         case (.command, "z"): m.undo(); return true
         case ([.command, .shift], "z"): m.redo(); return true
         case (.command, "0"): m.zoom = 1; m.pan = .zero; return true
-        case (.command, "-"): m.zoom = max(0.25, m.zoom / 1.25); if m.zoom <= 1 { m.pan = .zero }; return true
+        case (.command, "-"):
+            if let c = canvas { c.zoomStep(in: false) } else { m.zoom = max(0.25, m.zoom / 1.25); if m.zoom <= 1 { m.pan = .zero } }
+            return true
         case ([.command, .shift], "r"): m.autoRedact(); return true
+        case (.command, "d") where m.selection != nil: m.duplicateSelection(); return true
+        case (.command, "]") where m.selection != nil: m.arrangeSelection(toFront: true); return true
+        case (.command, "[") where m.selection != nil: m.arrangeSelection(toFront: false); return true
         default: return super.performKeyEquivalent(with: e)
         }
     }
@@ -824,7 +892,7 @@ final class EditorWindow: NSWindow {
         guard mods == .command || mods == [.command, .shift] else { return false }
         let key = e.charactersIgnoringModifiers
         guard e.keyCode == kVK_ANSI_Equal || e.keyCode == kVK_ANSI_KeypadPlus || key == "=" || key == "+" else { return false }
-        model.zoom = min(8, model.zoom * 1.25)
+        if let c = canvas, c.geometry != nil { c.zoomStep(in: true) } else { model.zoom = min(8, model.zoom * 1.25) }
         return true
     }
 }
@@ -852,13 +920,15 @@ private struct WindowDragArea: NSViewRepresentable {
 }
 
 struct PolishView: View {
-    @ObservedObject var model: PolishModel
+    /// Not observed here: the toolbar, canvas, inspector and bottom bar each observe it, so a drag on the canvas
+    /// doesn't rebuild the whole window's view tree on every event.
+    let model: PolishModel
     let canvas: PolishCanvas
     @State private var appeared = false
 
     var body: some View {
         VStack(spacing: 0) {
-            PolishToolbar(model: model)
+            PolishToolbar(model: model, canvas: canvas)
             Divider()
             HStack(spacing: 0) {
                 ZStack(alignment: .bottom) {
@@ -885,6 +955,7 @@ struct PolishView: View {
 
 private struct PolishToolbar: View {
     @ObservedObject var model: PolishModel
+    let canvas: PolishCanvas
 
     var body: some View {
         HStack(spacing: 10) {
@@ -901,17 +972,20 @@ private struct PolishToolbar: View {
             }
             WindowDragArea().frame(maxWidth: .infinity, maxHeight: .infinity)
             if model.tool == .crop {
-                Button("Reset") { model.resetCrop() }.controlSize(.small)
-                Button("Cancel") { model.cancelCrop() }.controlSize(.small)
-                Button("Done") { model.finishCrop() }.controlSize(.small).buttonStyle(.borderedProminent)
-                Divider().frame(height: 18)
+                HStack(spacing: 10) {
+                    Button("Reset") { model.resetCrop() }.controlSize(.small).help("Back to the whole screenshot")
+                    Button("Cancel") { model.cancelCrop() }.controlSize(.small).help("Discard this crop  Esc")
+                    Button("Done") { model.finishCrop() }.controlSize(.small).buttonStyle(.borderedProminent).help("Apply the crop  Return")
+                    Divider().frame(height: 18)
+                }
+                .transition(.move(edge: .trailing).combined(with: .opacity))
             }
             IconButton(symbol: "arrow.uturn.backward", help: "Undo  ⌘Z", disabled: !model.history.canUndo) { model.undo() }
             IconButton(symbol: "arrow.uturn.forward", help: "Redo  ⇧⌘Z", disabled: !model.history.canRedo) { model.redo() }
             Menu {
                 Button("Zoom to Fit  ⌘0") { model.zoom = 1; model.pan = .zero }
-                Button("Zoom In  ⌘+") { model.zoom = min(8, model.zoom * 1.25) }
-                Button("Zoom Out  ⌘−") { model.zoom = max(0.25, model.zoom / 1.25); if model.zoom <= 1 { model.pan = .zero } }
+                Button("Zoom In  ⌘+") { canvas.zoomStep(in: true) }
+                Button("Zoom Out  ⌘−") { canvas.zoomStep(in: false) }
             } label: {
                 Text(model.zoom == 1 ? "Fit" : "\(Int((model.zoom * 100).rounded()))%")
                     .font(.system(size: 11, weight: .medium).monospacedDigit())
@@ -919,10 +993,12 @@ private struct PolishToolbar: View {
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
+            .help("Zoom  ⌘+ ⌘− ⌘0 · pinch or ⌘-scroll to zoom at the pointer")
         }
         .padding(.horizontal, 12)
         .frame(height: 52)
         .background(.bar)
+        .animation(.snappy(duration: 0.22), value: model.tool == .crop)
     }
 }
 
@@ -987,18 +1063,32 @@ private struct ToastView: View {
                 .pill()
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             } else if let t = model.toast {
-                HStack(spacing: 7) {
-                    Image(systemName: t.symbol).foregroundStyle(.secondary)
-                    Text(t.text)
-                }
-                .pill()
-                .id(t.id)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+                ToastPill(toast: t)
+                    .id(t.id)
+                    .transition(.move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.92, anchor: .bottom)))
             }
         }
         .animation(.spring(response: 0.32, dampingFraction: 0.82), value: model.busy)
         .animation(.spring(response: 0.32, dampingFraction: 0.82), value: model.findingElements)
         .allowsHitTesting(false)
+    }
+}
+
+/// One message, its symbol tinted by what happened and given a little bounce as it lands.
+private struct ToastPill: View {
+    let toast: PolishModel.Toast
+    @State private var landed = false
+
+    var body: some View {
+        HStack(spacing: 7) {
+            Image(systemName: toast.symbol)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(toast.tint)
+                .symbolEffect(.bounce, value: landed)
+            Text(toast.text)
+        }
+        .pill()
+        .onAppear { landed = true }
     }
 }
 
@@ -1054,17 +1144,30 @@ private struct SliderRow: View {
     let title: String
     @Binding var value: CGFloat
     let range: ClosedRange<CGFloat>
-    var format: (CGFloat) -> String = { "\(Int(($0 * 100).rounded()))" }
+    var format: (CGFloat) -> String = { "\(SliderRow.whole($0 * 100))" }
+    /// Told when a drag starts and ends, so the whole drag is one undo step.
+    var editing: (Bool) -> Void = { _ in }
+    @State private var active = false
+
+    /// A whole number for a readout, safe for any value a slider can hold.
+    static func whole(_ v: CGFloat) -> Int { v.isFinite ? Int(v.rounded()) : 0 }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack {
                 Text(title).font(.system(size: 12))
                 Spacer()
-                Text(format(value)).font(.system(size: 11).monospacedDigit()).foregroundStyle(.secondary)
+                Text(format(value))
+                    .font(.system(size: 11, weight: active ? .semibold : .regular).monospacedDigit())
+                    .foregroundStyle(active ? Color.primary : Color.secondary)
             }
-            Slider(value: $value, in: range).controlSize(.small)
+            Slider(value: $value, in: range) { dragging in
+                active = dragging
+                editing(dragging)
+            }
+            .controlSize(.small)
         }
+        .animation(.easeOut(duration: 0.12), value: active)
     }
 }
 
@@ -1106,9 +1209,12 @@ private struct StylePane: View {
             }
         }
         Section(title: "Shape") {
-            SliderRow(title: "Padding", value: bind(\.padding, "padding"), range: 0...0.25)
-            SliderRow(title: "Corners", value: bind(\.radius, "radius"), range: 0...0.08, format: { "\(Int(($0 / 0.08 * 100).rounded()))" })
-            SliderRow(title: "Shadow", value: bind(\.shadow, "shadow"), range: 0...1)
+            SliderRow(title: "Padding", value: bind(\.padding, "padding"), range: 0...0.25,
+                      editing: { model.hold($0 ? "padding" : nil) })
+            SliderRow(title: "Corners", value: bind(\.radius, "radius"), range: 0...0.08,
+                      format: { "\(SliderRow.whole($0 / 0.08 * 100))" }, editing: { model.hold($0 ? "radius" : nil) })
+            SliderRow(title: "Shadow", value: bind(\.shadow, "shadow"), range: 0...1,
+                      editing: { model.hold($0 ? "shadow" : nil) })
         }
         Section(title: "Window") {
             Picker("", selection: bind(\.frame, "frame")) {
@@ -1163,7 +1269,7 @@ private struct StylePane: View {
 
     private var sizeLine: String {
         let c = PolishLayout(doc: model.doc, scale: model.exportScale).canvas
-        return "Exports at \(Int(c.width)) × \(Int(c.height)) px"
+        return "Exports at \(PolishModel.pixels(c.width)) × \(PolishModel.pixels(c.height)) px"
     }
 }
 
@@ -1235,7 +1341,7 @@ enum InspectorHint: CaseIterable, View {
         case .pick: return PolishModel.pickHint + " Drag across to hide several. Click a cover again to take it off."
         case .spotlight: return "Everything outside the box is dimmed. Draw several to spotlight more than one thing."
         case .measure: return "Shows the distance in the screenshot's own pixels. Hold Shift for straight lines."
-        case .tools: return "Pick a tool above, or press its key: A for an arrow, R for a box, T for text, B to redact, X to redact with a click."
+        case .tools: return "Pick a tool above, or press its key: A for an arrow, R for a box, T for text, B to redact, X to redact with a click. ⌥-click reaches marks stacked underneath."
         case .privacy: return "Text is read on this Mac. Check the result: anything missed can be covered with the Redact tool."
         }
     }
@@ -1275,7 +1381,8 @@ private struct MarkupPane: View {
                 SliderRow(title: "Width", value: Binding(
                     get: { model.selected.map { $0.width / model.unit } ?? model.ink.width },
                     set: { v in model.style("width", ink: { $0.width = v }, mark: { $0.width = v * model.unit }) }),
-                          range: 1...14, format: { "\(Int($0.rounded()))" })
+                          range: 1...14, format: { "\(SliderRow.whole($0))" },
+                          editing: { model.hold($0 ? model.selection.map { "width" + $0.uuidString } : nil) })
             }
             if kind == .rect || kind == .ellipse {
                 Picker("", selection: Binding(
@@ -1298,7 +1405,8 @@ private struct MarkupPane: View {
                 SliderRow(title: "Size", value: Binding(
                     get: { model.selected.map { $0.size / ((kind == .text ? 22 : 30) * model.unit) } ?? model.ink.size },
                     set: { v in model.style("size", ink: { $0.size = v }, mark: { $0.size = ((kind == .text ? 22 : 30) * model.unit * v).rounded() }) }),
-                          range: 0.5...3, format: { String(format: "%.1f×", $0) })
+                          range: 0.5...3, format: { String(format: "%.1f×", $0) },
+                          editing: { model.hold($0 ? model.selection.map { "size" + $0.uuidString } : nil) })
             }
             if kind == .text {
                 Toggle("Background pill", isOn: Binding(
@@ -1324,8 +1432,18 @@ private struct MarkupPane: View {
                 InspectorHint.measure
             }
             if model.selected != nil {
-                Button(role: .destructive) { model.deleteSelection() } label: { Label("Delete", systemImage: "trash") }
-                    .controlSize(.small)
+                HStack(spacing: 6) {
+                    Button { model.duplicateSelection() } label: { Label("Duplicate", systemImage: "plus.square.on.square") }
+                        .help("Duplicate  ⌘D")
+                    Button { model.arrangeSelection(toFront: true) } label: { Image(systemName: "square.3.layers.3d.top.filled") }
+                        .help("Bring to Front  ⌘]")
+                    Button { model.arrangeSelection(toFront: false) } label: { Image(systemName: "square.3.layers.3d.bottom.filled") }
+                        .help("Send to Back  ⌘[")
+                    Spacer(minLength: 0)
+                    Button(role: .destructive) { model.deleteSelection() } label: { Label("Delete", systemImage: "trash") }
+                        .help("Delete  ⌫")
+                }
+                .controlSize(.small)
             }
             Divider()
         } else {

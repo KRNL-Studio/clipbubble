@@ -975,6 +975,9 @@ struct HostCard: View {
             Group {
                 if row.stuck {
                     Button("Retry") { SyncEngine.shared.redial(row.alias) }.font(.caption.weight(.semibold))
+                        // A finger-sized target without growing the card.
+                        .padding(.vertical, 12).padding(.trailing, 20).contentShape(Rectangle())
+                        .padding(.vertical, -12).padding(.trailing, -20)
                 } else if case .offline? = row.state {
                     TimelineView(.periodic(from: .now, by: 1)) { _ in Text(row.subtitle) }
                 } else {
@@ -1013,7 +1016,10 @@ struct HostRow: View {
                 .font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
-            if stuck { Button("Retry") { SyncEngine.shared.redial(alias) }.buttonStyle(.borderless).font(.caption) }
+            if stuck {
+                Button("Retry") { SyncEngine.shared.redial(alias) }.buttonStyle(.borderless).font(.caption.weight(.semibold))
+                    .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+            }
             Circle().fill(state?.ok == true ? Color.green : Color.orange).frame(width: 8, height: 8).accessibilityHidden(true)
         }
         .padding(.vertical, 2)
@@ -1341,10 +1347,14 @@ struct LinkSheet: View {
             if linked {
                 Label("Linked", systemImage: "checkmark.circle.fill").font(.caption.weight(.semibold)).foregroundStyle(.green)
             } else {
-                Button("Link") { model.pairNearby(computer) }
-                    .font(.subheadline.weight(.bold)).fontDesign(.rounded).foregroundStyle(Brand.ink)
-                    .padding(.horizontal, 16).padding(.vertical, 8)
-                    .background(Brand.sky, in: Capsule())
+                Button { model.pairNearby(computer) } label: {
+                    Text("Link")
+                        .font(.subheadline.weight(.bold)).fontDesign(.rounded).foregroundStyle(Brand.ink)
+                        .padding(.horizontal, 16).padding(.vertical, 8)
+                        .background(Brand.sky, in: Capsule())
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
                     .buttonStyle(Pressable())
                     .accessibilityLabel("Link \(computer.name)")
             }
@@ -1400,9 +1410,15 @@ struct Searching: View {
         VStack(spacing: 14) {
             ZStack {
                 ForEach(0..<3) { i in
-                    Circle().stroke(Brand.sky, lineWidth: 1.5)
-                        .scaleEffect(on ? 2.2 : 0.7).opacity(on ? 0 : 0.9)
-                        .animation(still ? nil : .easeOut(duration: 2.4).repeatForever(autoreverses: false).delay(Double(i) * 0.8), value: on)
+                    if still {
+                        // Reduce Motion: the same rings, resting, instead of ripples (which would otherwise vanish).
+                        Circle().stroke(Brand.sky, lineWidth: 1.5)
+                            .scaleEffect(1.25 + Double(i) * 0.4).opacity(0.7 - Double(i) * 0.22)
+                    } else {
+                        Circle().stroke(Brand.sky, lineWidth: 1.5)
+                            .scaleEffect(on ? 2.2 : 0.7).opacity(on ? 0 : 0.9)
+                            .animation(.easeOut(duration: 2.4).repeatForever(autoreverses: false).delay(Double(i) * 0.8), value: on)
+                    }
                 }
                 Mascot(size: 52, ring: false)
             }

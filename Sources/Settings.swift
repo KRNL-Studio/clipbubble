@@ -342,9 +342,16 @@ struct PhonePairing: View {
     }
 }
 
-/// Click, then press the new shortcut. Esc cancels.
-
 // MARK: - Building blocks
+
+/// Fills shared by the window's cards. Light mode keeps the crisp white of System Settings; dark mode lifts the
+/// card a step above the window, rather than sinking it into a darker well as controlBackgroundColor does.
+enum Surface {
+    static let card = Color(nsColor: NSColor(name: "ClipBubbleCard") { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(white: 1, alpha: 0.055) : .controlBackgroundColor
+    })
+}
 
 /// A page in the ClipBubble window: a big title and a line on what it's for, then its cards.
 struct SettingsPage<Content: View>: View {
@@ -386,7 +393,7 @@ struct SettingsCard<Content: View>: View {
             VStack(alignment: .leading, spacing: 2) { content() }
                 .padding(.horizontal, 14).padding(.vertical, 8)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color(nsColor: .controlBackgroundColor)))
+                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Surface.card))
                 .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color(nsColor: .separatorColor).opacity(0.6)))
             if let footer {
                 Text(footer).font(.system(size: 11)).foregroundStyle(.secondary)
@@ -1104,20 +1111,11 @@ struct MascotPage: View {
             SettingsCard(title: "Pick one", footer: "Agents connected through MCP can design new ones for you too.") {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 72), spacing: 12)], alignment: .leading, spacing: 12) {
                     ForEach(model.mascots) { m in
-                        let on = m.id == model.mascot.id
-                        VStack(spacing: 6) {
-                            ZStack {
-                                Circle().fill(Color(white: 0.09))
-                                MascotView(mascot: m, hover: false, pressed: false, happy: false, hoverTicks: 0, happyTicks: 0)
-                                    .scaleEffect(1.05)
-                            }
-                            .frame(width: 60, height: 60)
-                            .overlay(Circle().strokeBorder(on ? Color.accentColor : Color.primary.opacity(0.12), lineWidth: on ? 2.5 : 1))
-                            Text(m.name).font(.system(size: 11)).foregroundStyle(on ? .primary : .secondary).lineLimit(1)
+                        MascotTile(mascot: m, on: m.id == model.mascot.id) {
+                            guard m.id != model.mascot.id else { return }
+                            Mascots.setActive(m.id)
+                            model.loadMascots()
                         }
-                        .frame(width: 72)
-                        .contentShape(Rectangle())
-                        .onTapGesture { Mascots.setActive(m.id); model.loadMascots() }
                     }
                     Button(action: addMascot) {
                         VStack(spacing: 6) {
@@ -1152,8 +1150,50 @@ struct MascotPage: View {
     }
 }
 
+/// One mascot to pick: it perks up under the pointer, and hops when chosen.
+private struct MascotTile: View {
+    let mascot: Mascot
+    let on: Bool
+    let pick: () -> Void
+    @State private var hover = false
+    @State private var picks = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Button {
+            picks += 1
+            pick()
+        } label: {
+            VStack(spacing: 6) {
+                ZStack {
+                    Circle().fill(Color(white: 0.09))
+                    MascotView(mascot: mascot, hover: hover, pressed: false, happy: false,
+                               hoverTicks: 0, happyTicks: picks)
+                        .scaleEffect(1.05)
+                }
+                .frame(width: 60, height: 60)
+                .overlay(Circle().strokeBorder(on ? Color.accentColor : Color.primary.opacity(hover ? 0.3 : 0.12),
+                                               lineWidth: on ? 2.5 : 1))
+                .scaleEffect(hover && !on && !reduceMotion ? 1.04 : 1)
+                Text(mascot.name).font(.system(size: 11, weight: on ? .semibold : .regular))
+                    .foregroundStyle(on ? .primary : .secondary).lineLimit(1)
+            }
+            .frame(width: 72)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .animation(Motion.touch, value: hover)
+        .animation(Motion.touch, value: on)
+        .onHover { hover = $0 }
+        .help(mascot.name)
+        .accessibilityLabel(mascot.name)
+        .accessibilityAddTraits(on ? .isSelected : [])
+    }
+}
+
 struct AgentsPage: View {
     @State private var copied = false
+    @State private var copies = 0
     private let command = Bundle.main.executablePath ?? "ClipBubble"
     private let args = ["--mcp"]
 
@@ -1170,7 +1210,9 @@ struct AgentsPage: View {
                     Button {
                         Board.writeText(MCP.setupPrompt(binary: command), transient: true)
                         copied = true
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { copied = false }
+                        copies += 1
+                        let copy = copies
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { if copies == copy { copied = false } }
                     } label: {
                         Label(copied ? "Copied" : "Copy setup prompt", systemImage: copied ? "checkmark" : "doc.on.doc")
                     }

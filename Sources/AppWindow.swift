@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import Combine
 import SQLite3
 import SwiftUI
@@ -241,11 +242,38 @@ final class AppWindow: NSObject, NSWindowDelegate {
             model.editInPolish(clip)
             return nil
         }
+        let responder = window?.firstResponder
+        let typing = responder is NSText || responder is NSTextField
+        if modifiers.isEmpty || modifiers == .command, let handled = navigate(e, command: modifiers == .command, typing: typing) {
+            return handled ? nil : e
+        }
         guard modifiers == .command,
               e.charactersIgnoringModifiers?.lowercased() == "c" else { return e }
-        let responder = window?.firstResponder
-        if responder is NSText || responder is NSTextField { return e }
+        if typing { return e }
         return history.copySelected() ? nil : e
+    }
+
+    /// Arrows walk the grid (↑↓ even from the search field, like the panel), ↩ copies, esc steps back out, ⌘⌫ deletes.
+    /// Nil means the key isn't one of these and goes on as usual.
+    private func navigate(_ e: NSEvent, command: Bool, typing: Bool) -> Bool? {
+        switch Int(e.keyCode) {
+        case kVK_DownArrow where !command: history.move(history.columns); return true
+        case kVK_UpArrow where !command: history.move(-history.columns); return true
+        case kVK_RightArrow where !command && !typing: history.move(1); return true
+        case kVK_LeftArrow where !command && !typing: history.move(-1); return true
+        case kVK_Return where !command, kVK_ANSI_KeypadEnter where !command:
+            guard history.selection != nil else { return false }
+            return history.copySelected()
+        case kVK_Escape where !command:
+            if history.selection != nil { history.selection = nil; return true }
+            if !history.query.isEmpty { history.query = ""; return true }
+            return false
+        case kVK_Delete where command && !typing:
+            guard let clip = history.selected else { return false }
+            history.delete(clip)
+            return true
+        default: return nil
+        }
     }
 
     private func make() -> NSWindow {
@@ -471,8 +499,21 @@ final class HistoryBrowser: ObservableObject {
     @Published var selection: Int64? { didSet { if selection != oldValue { clearCopyFeedback() } } }
     @Published private(set) var copyFeedback: Bool?
     private var copyFeedbackReset: DispatchWorkItem?
+    /// How many cards fit across the grid right now, so ↑ and ↓ move by a whole row. Set by the page as it lays out.
+    var columns = 1
 
     init(model: Model) { self.model = model }
+
+    /// Moves the selection by `delta` cards, starting from the first when nothing is selected.
+    func move(_ delta: Int) {
+        guard !clips.isEmpty else { return }
+        let current = selection.flatMap { id in clips.firstIndex { $0.id == id } }
+        let next = current.map { min(max($0 + delta, 0), clips.count - 1) } ?? 0
+        guard clips[next].id != selection else { return }
+        selection = clips[next].id
+        // Close to the end of what's loaded: bring in the next page before the arrow keys run out of cards.
+        if next >= clips.count - columns * 2, let last = clips.last { loadMore(after: last.id) }
+    }
 
     var selected: Clip? {
         guard let selection else { return nil }
@@ -561,11 +602,15 @@ final class HistoryBrowser: ObservableObject {
         if copyFeedback != nil { copyFeedback = nil }
     }
 
+    /// Deleting the selected card selects its neighbour, so ⌘⌫ can clear several in a row.
     func delete(_ c: Clip) {
+        let wasSelected = selection == c.id
+        let index = clips.firstIndex { $0.id == c.id }
         model.db.delete(id: c.id)
-        if selection == c.id { selection = nil }
+        if wasSelected { selection = nil }
         model.reloadRecent()
         reload()
+        if wasSelected, let index, !clips.isEmpty { selection = clips[min(index, clips.count - 1)].id }
     }
 }
 
@@ -573,6 +618,7 @@ struct HistoryPage: View {
     @ObservedObject var model: Model
     @ObservedObject var browser: HistoryBrowser
     @FocusState private var searching: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(spacing: 0) {
@@ -587,10 +633,12 @@ struct HistoryPage: View {
                                  copyFeedback: browser.copyFeedback, polishStatus: model.polishStatus(for: c),
                                  model: model, browser: browser)
                     .frame(width: 280)
-                    .transition(.move(edge: .trailing).combined(with: .opacity))
+                    .transition(reduceMotion ? .opacity : .move(edge: .trailing).combined(with: .opacity))
             }
         }
-        .animation(.spring(response: 0.28, dampingFraction: 0.9), value: browser.selection)
+        // Only opening and closing the inspector slides; walking from card to card just swaps its contents.
+        .animation(reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.28, dampingFraction: 0.9),
+                   value: browser.selection == nil)
         .onAppear { searching = true }
     }
 
@@ -600,12 +648,20 @@ struct HistoryPage: View {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                 TextField("Search your history", text: $browser.query).textFieldStyle(.plain).font(.system(size: 14)).focused($searching)
                 if !browser.query.isEmpty {
-                    Button { browser.query = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.tertiary) }
-                        .buttonStyle(.plain)
+                    Button { browser.query = "" } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(.tertiary)
+                            .frame(width: 22, height: 22).contentShape(Circle())
+                    }
+                    .buttonStyle(.plain).help("Clear search  esc").accessibilityLabel("Clear search")
+                    .transition(.scale(scale: 0.6).combined(with: .opacity))
                 }
             }
-            .padding(.horizontal, 12).frame(height: 34)
-            .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.primary.opacity(0.06)))
+            .animation(Motion.touch, value: browser.query.isEmpty)
+            .padding(.leading, 12).padding(.trailing, 6).frame(height: 34)
+            .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.primary.opacity(searching ? 0.04 : 0.06)))
+            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(searching ? Color.accentColor.opacity(0.55) : Color.primary.opacity(0.06), lineWidth: searching ? 1.5 : 1))
+            .animation(.easeOut(duration: 0.15), value: searching)
             HStack(spacing: 8) {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 4) { chips }
@@ -618,45 +674,66 @@ struct HistoryPage: View {
     }
 
     private var chips: some View {
-                ForEach(Model.filters, id: \.tag) { f in
-                    let on = browser.filter == f.tag
-                    Button { browser.filter = f.tag } label: {
-                        Text(f.title).font(.system(size: 12, weight: .medium)).fixedSize()
-                            .padding(.horizontal, 10).padding(.vertical, 5)
-                            .background(Capsule().fill(on ? Color.accentColor : Color.primary.opacity(0.06)))
-                            .foregroundStyle(on ? Color.white : Color.primary)
-                            .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                }
+        ForEach(Model.filters, id: \.tag) { f in
+            FilterChip(title: f.title, on: browser.filter == f.tag) { browser.filter = f.tag }
+        }
     }
 
     @ViewBuilder private var content: some View {
         if browser.clips.isEmpty {
+            let empty = EmptyHistory(filter: browser.filter, query: browser.query)
             VStack(spacing: 10) {
-                Image(systemName: browser.query.isEmpty ? "doc.on.clipboard" : "magnifyingglass")
+                Image(systemName: empty.symbol)
                     .font(.system(size: 34, weight: .light)).foregroundStyle(.tertiary)
-                Text(browser.query.isEmpty ? "Copy anything, and it lands here" : "No matches").font(.system(size: 13)).foregroundStyle(.secondary)
+                    .frame(height: 40)
+                Text(empty.title).font(.system(size: 13, weight: .medium)).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle).padding(.horizontal, 32)
+                if let hint = empty.hint { Text(hint).font(.system(size: 12)).foregroundStyle(.tertiary) }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .accessibilityElement(children: .combine)
         } else {
-            ScrollView {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 170, maximum: 260), spacing: 14)], spacing: 14) {
-                    ForEach(browser.clips) { c in
-                        HistoryCard(clip: c, selected: c.id == browser.selection, device: model.devices[c.origin])
-                            .onTapGesture(count: 2) { model.pick(c, false) }
-                            .simultaneousGesture(TapGesture().onEnded { browser.selection = c.id })
-                            .onDrag { dragItem(c) }
-                            .contextMenu {
-                                HistoryActions(clip: c, device: model.devices[c.origin], linked: model.linked,
-                                               model: model, browser: browser)
-                            }
-                            .onAppear { browser.loadMore(after: c.id) }
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: Self.cardMin, maximum: 260), spacing: Self.gap)], spacing: Self.gap) {
+                        ForEach(browser.clips) { c in
+                            HistoryCard(clip: c, selected: c.id == browser.selection, device: model.devices[c.origin])
+                                .id(c.id)
+                                // Through the browser, so the inspector's Copy button says whether it worked.
+                                .onTapGesture(count: 2) {
+                                    if c.remote { model.pick(c, false) } else { browser.selection = c.id; browser.copySelected() }
+                                }
+                                .simultaneousGesture(TapGesture().onEnded { browser.selection = c.id })
+                                .onDrag { dragItem(c) }
+                                .contextMenu {
+                                    HistoryActions(clip: c, device: model.devices[c.origin], linked: model.linked,
+                                                   model: model, browser: browser)
+                                }
+                                .onAppear { browser.loadMore(after: c.id) }
+                        }
                     }
+                    .padding(Self.inset)
                 }
-                .padding(20)
+                // The arrow keys move by whole rows, so they need to know how many cards fit across.
+                .background(GeometryReader { g in
+                    Color.clear
+                        .onAppear { browser.columns = Self.columns(for: g.size.width) }
+                        .onChange(of: g.size.width) { _, w in browser.columns = Self.columns(for: w) }
+                })
+                // Keep a card picked with the keyboard in view, without jumping when it's already on screen.
+                .onChange(of: browser.selection) { _, id in
+                    guard let id else { return }
+                    withAnimation(Motion.reduced ? nil : .easeOut(duration: 0.18)) { proxy.scrollTo(id) }
+                }
             }
         }
+    }
+
+    private static let cardMin: CGFloat = 170, gap: CGFloat = 14, inset: CGFloat = 20
+
+    /// The same sum LazyVGrid does for adaptive columns: as many minimum-width cards as fit, gaps included.
+    static func columns(for width: CGFloat) -> Int {
+        max(1, Int((width - inset * 2 + gap) / (cardMin + gap)))
     }
 
     private func dragItem(_ c: Clip) -> NSItemProvider {
@@ -665,11 +742,35 @@ struct HistoryPage: View {
     }
 }
 
+/// A History filter: solid accent when on, a quiet fill that brightens under the pointer when off.
+struct FilterChip: View {
+    let title: String
+    let on: Bool
+    let action: () -> Void
+    @State private var hover = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(title).font(.system(size: 12, weight: .medium)).fixedSize()
+                .padding(.horizontal, 10).padding(.vertical, 5)
+                .background(Capsule().fill(on ? Color.accentColor : Color.primary.opacity(hover ? 0.1 : 0.06)))
+                .foregroundStyle(on ? Color.white : Color.primary)
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .animation(.easeOut(duration: 0.12), value: hover)
+        .animation(.easeOut(duration: 0.15), value: on)
+        .onHover { hover = $0 }
+        .accessibilityAddTraits(on ? .isSelected : [])
+    }
+}
+
 struct HistoryCard: View {
     let clip: Clip
     let selected: Bool
     let device: String?
     @State private var hover = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -684,15 +785,19 @@ struct HistoryCard: View {
             }
             .padding(.horizontal, 10).frame(height: 30)
         }
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color(nsColor: .controlBackgroundColor)))
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Surface.card))
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
             .strokeBorder(selected ? Color.accentColor : Color(nsColor: .separatorColor).opacity(hover ? 1 : 0.6), lineWidth: selected ? 2 : 1))
         .shadow(color: .black.opacity(hover ? 0.12 : 0.04), radius: hover ? 8 : 3, y: hover ? 3 : 1)
-        .scaleEffect(hover ? 1.012 : 1)
+        .scaleEffect(hover && !reduceMotion ? 1.012 : 1)
         .animation(.easeOut(duration: 0.12), value: hover)
+        .animation(.easeOut(duration: 0.15), value: selected)
         .onHover { hover = $0 }
         .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+        .accessibilityHint("Double-click to copy")
     }
 
     @ViewBuilder private var preview: some View {
@@ -703,15 +808,20 @@ struct HistoryCard: View {
             }
         } else if let p = clip.paths.first {
             VStack(spacing: 6) {
-                Image(nsImage: NSWorkspace.shared.icon(forFile: p)).resizable().frame(width: 48, height: 48)
+                Image(nsImage: FileIcons.icon(p)).resizable().frame(width: 48, height: 48)
                 Text(clip.paths.map { ($0 as NSString).lastPathComponent }.joined(separator: ", "))
                     .font(.system(size: 11.5, weight: .medium)).lineLimit(2).multilineTextAlignment(.center).padding(.horizontal, 10)
             }
         } else if let c = hexColor(clip.text) {
+            // A pale swatch gets dark text, so #FFFFFF or a pastel never hides its own label.
+            let light = (hexLuminance(clip.text) ?? 0) > 0.3
             ZStack(alignment: .bottomLeading) {
                 c
-                Text(clip.text).font(.system(size: 12, weight: .semibold, design: .monospaced)).foregroundStyle(.white)
-                    .shadow(radius: 2).padding(10)
+                Text(clip.text.trimmingCharacters(in: .whitespacesAndNewlines))
+                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(light ? Color.black.opacity(0.75) : Color.white)
+                    .shadow(color: light ? .clear : .black.opacity(0.35), radius: 2)
+                    .padding(10)
             }
         } else {
             Text(clip.text.prefix(600))
@@ -780,8 +890,12 @@ struct HistoryInspector: View {
             HStack {
                 Text(title).font(.system(size: 14, weight: .semibold)).lineLimit(1)
                 Spacer()
-                Button { browser.selection = nil } label: { Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)) }
-                    .buttonStyle(.plain).foregroundStyle(.secondary).help("Close")
+                Button { browser.selection = nil } label: {
+                    Image(systemName: "xmark").font(.system(size: 11, weight: .semibold))
+                        .frame(width: 24, height: 24).contentShape(Circle())
+                }
+                .buttonStyle(HoverButtonStyle(shape: Circle())).foregroundStyle(.secondary)
+                .help("Close  esc").accessibilityLabel("Close")
             }
             preview
                 .frame(maxWidth: .infinity, maxHeight: 260)
@@ -833,7 +947,7 @@ struct HistoryInspector: View {
             Thumb(path: p, px: 900, fit: true).id(p).padding(8)
         } else if let p = clip.paths.first {
             VStack(spacing: 8) {
-                Image(nsImage: NSWorkspace.shared.icon(forFile: p)).resizable().frame(width: 64, height: 64)
+                Image(nsImage: FileIcons.icon(p)).resizable().frame(width: 64, height: 64)
                 Text(clip.paths.map { ($0 as NSString).lastPathComponent }.joined(separator: "\n"))
                     .font(.system(size: 12)).multilineTextAlignment(.center).textSelection(.enabled)
             }

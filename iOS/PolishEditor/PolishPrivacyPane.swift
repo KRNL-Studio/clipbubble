@@ -61,6 +61,8 @@ struct PolishPrivacyPane: View {
                 Text(redactionSubtitle)
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
             }
 
             HStack(spacing: 4) {

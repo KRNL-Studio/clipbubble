@@ -1,5 +1,6 @@
 import ImageIO
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct PolishImage: Identifiable {
     let url: URL
@@ -14,6 +15,21 @@ private extension Clip {
 }
 
 extension Model {
+    func polishAndCopy(_ image: PolishImage) {
+        guard !quickPolishing else { return }
+        quickPolishing = true
+        say("Polishing…", .busy)
+        Task {
+            defer { quickPolishing = false }
+            guard let png = await PolishQuickRender.png(image.url, using: PolishPreferences(defaults: Platform.defaults)) else {
+                say("Couldn’t polish this image", .failed)
+                return
+            }
+            UIPasteboard.general.setData(png, forPasteboardType: UTType.png.identifier)
+            say("Polished image copied")
+        }
+    }
+
     func savePolishedImage(_ png: Data) async -> Bool {
         guard await Task.detached(priority: .userInitiated, operation: {
             Inbox.savePNG(png, source: "Polish")
@@ -44,6 +60,8 @@ struct ClipMenu: View {
         } else {
             if let image = clip.polishImage {
                 Button { model.polishing = image } label: { Label("Edit", systemImage: "pencil") }
+                Button { model.polishAndCopy(image) } label: { Label("Polish and Copy", systemImage: "sparkles") }
+                    .disabled(model.quickPolishing)
             }
             ClipShare(clip: clip)
         }
@@ -104,6 +122,7 @@ struct ClipPreview: View {
 
 /// Everything about one item: all of its text, the full picture, or its files, and where and when it came from.
 struct ClipDetail: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @EnvironmentObject var model: Model
     @Environment(\.dismiss) private var dismiss
     /// Text this long already takes a while to scroll, and a megabyte of it freezes the app.
@@ -137,6 +156,9 @@ struct ClipDetail: View {
         let device = clip.origin.isEmpty ? "This iPhone" : model.devices[clip.origin] ?? "computer"
         return ScrollView {
             VStack(alignment: .leading, spacing: 16) {
+                if dynamicTypeSize.isAccessibilitySize {
+                    VStack { detailActions(clip, device: device, fitsRow: false) }
+                }
                 if let t = model.transfers[clip.hash] { TransferRow(hash: clip.hash, transfer: t).card() }
                 content(clip, device: device)
                 details(clip, device: device)
@@ -161,29 +183,39 @@ struct ClipDetail: View {
             Button("Delete", role: .destructive) { model.delete(clip); dismiss() }
         }
         .safeAreaInset(edge: .bottom) {
-            ViewThatFits(in: .horizontal) {
-                HStack { detailActions(clip, device: device) }
-                VStack { detailActions(clip, device: device) }
+            if !dynamicTypeSize.isAccessibilitySize {
+                ViewThatFits(in: .horizontal) {
+                    HStack { detailActions(clip, device: device, fitsRow: true) }
+                    VStack { detailActions(clip, device: device, fitsRow: false) }
+                }
+                .padding(.horizontal).padding(.bottom, 8)
+                .background(Brand.background)
             }
-            .padding(.horizontal).padding(.bottom, 8)
         }
     }
 
-    @ViewBuilder private func detailActions(_ clip: Clip, device: String) -> some View {
+    @ViewBuilder private func detailActions(_ clip: Clip, device: String, fitsRow: Bool) -> some View {
         let image = clip.polishImage
         Button { model.copy(clip) } label: {
             Label(clip.remote ? "Get from \(device)" : "Copy", systemImage: clip.remote ? "icloud.and.arrow.down" : "doc.on.doc")
-                .fixedSize(horizontal: image != nil, vertical: false)
+                .fixedSize(horizontal: fitsRow && image != nil, vertical: false)
                 .frame(maxWidth: .infinity, minHeight: 44)
         }
         .buttonStyle(GlowButton())
         if let image {
             Button { model.polishing = image } label: {
                 Label("Edit", systemImage: "pencil")
-                    .fixedSize(horizontal: true, vertical: false)
+                    .fixedSize(horizontal: fitsRow, vertical: !fitsRow)
                     .frame(maxWidth: .infinity, minHeight: 44)
             }
             .buttonStyle(.bordered)
+            Button { model.polishAndCopy(image) } label: {
+                Label("Polish and Copy", systemImage: "sparkles")
+                    .fixedSize(horizontal: fitsRow, vertical: !fitsRow)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+            }
+            .buttonStyle(.bordered)
+            .disabled(model.quickPolishing)
         }
     }
 

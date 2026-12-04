@@ -172,10 +172,10 @@ final class PolishSession: ObservableObject {
     @Published var tapTargets: [RedactElement]?
     var cancelInteraction: (() -> Void)?
 
-    init(input: PolishInput, preferences: PolishPreferences = .shared) {
+    init(input: PolishInput, preferences: PolishPreferences, memoryLimited: Bool = false) {
         self.input = input
         self.preferences = preferences
-        vision = PolishVision(input: input)
+        vision = PolishVision(input: input, memoryLimited: memoryLimited)
         sensitiveKinds = preferences.sensitiveKinds
         hideFaces = preferences.hideFaces
         doc = PolishDoc(source: input.url, size: input.previewSize, style: preferences.lastStyle)

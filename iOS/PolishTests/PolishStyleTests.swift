@@ -1,6 +1,15 @@
 import XCTest
 @testable import ClipBubble
 
+extension XCTestCase {
+    func isolatedPolishPreferences() throws -> PolishPreferences {
+        let suite = "PolishTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        return PolishPreferences(defaults: defaults)
+    }
+}
+
 final class PolishStyleTests: XCTestCase {
     @MainActor
     func testPresetsAndStyleSurviveANewEditor() throws {

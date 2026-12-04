@@ -18,7 +18,8 @@ enum PolishActionMemory {
             let fit = max(layout.canvas.width / max(1, doc.crop.width), layout.canvas.height / max(1, doc.crop.height))
             blurred = crop * fit * fit
         }
-        return allows(source + 2 * canvas + redactions + blurred)
+        // Normalizing orientation can temporarily hold both the decoded and oriented images.
+        return allows(max(2 * source, source + 2 * canvas + redactions + blurred))
     }
 
     static func allowsScan(size: CGSize) -> Bool { allows(3 * rgbaBytes(size)) }

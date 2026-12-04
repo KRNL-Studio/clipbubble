@@ -4,10 +4,7 @@ import XCTest
 
 final class PolishQuickTests: XCTestCase {
     func testQuickPolishUsesTheSavedStyleAndResolution() async throws {
-        let key = "PolishQuickTests." + UUID().uuidString
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: key))
-        defer { defaults.removePersistentDomain(forName: key) }
-        let settings = PolishPreferences(defaults: defaults)
+        let settings = try isolatedPolishPreferences()
         settings.lastStyle = PolishStyle(background: .solid(.white), padding: 0.1, radius: 0, shadow: 0, size: .square)
         settings.retina = false
         let original = PolishRenderFixtures.source()

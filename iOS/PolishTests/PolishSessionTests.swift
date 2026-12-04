@@ -6,7 +6,7 @@ final class PolishSessionTests: XCTestCase {
     func testCropAndMarkUndoRedo() throws {
         let input = PolishInput(url: URL(fileURLWithPath: "/fixture.png"),
                                 preview: PolishRenderFixtures.source(), originalSize: CGSize(width: 840, height: 560))
-        let session = PolishSession(input: input, preferences: PolishPreferences(defaults: .standard))
+        let session = PolishSession(input: input, preferences: try isolatedPolishPreferences())
         let original = session.doc
         session.use(.crop)
         session.setAspect(.square)
@@ -35,11 +35,11 @@ final class PolishSessionTests: XCTestCase {
     }
 
     @MainActor
-    func testDeletingAStepRenumbersAndUndoRestoresIt() {
+    func testDeletingAStepRenumbersAndUndoRestoresIt() throws {
         let preview = PolishRenderFixtures.source()
         let input = PolishInput(url: URL(fileURLWithPath: "/fixture.png"), preview: preview,
                                 originalSize: CGSize(width: preview.width, height: preview.height))
-        let session = PolishSession(input: input, preferences: PolishPreferences(defaults: .standard))
+        let session = PolishSession(input: input, preferences: try isolatedPolishPreferences())
         for x in [40, 80, 120] {
             session.add(session.mark(.step, at: CGPoint(x: x, y: 40)))
         }

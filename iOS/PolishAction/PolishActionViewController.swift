@@ -29,14 +29,13 @@ final class PolishActionViewController: UIViewController {
 
         guard let action = extensionContext,
               let providers = (action.inputItems as? [NSExtensionItem])?.flatMap({ $0.attachments ?? [] }),
-              let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.image.identifier) }),
-              let imageType = provider.registeredTypeIdentifiers.first(where: { UTType($0)?.conforms(to: .image) == true }) else {
+              let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.image.identifier) }) else {
             showFailure()
             return
         }
 
         loadTask = Task { [weak self] in
-            let staged = try? await Self.stage(provider, as: imageType)
+            let staged = await Self.stage(provider)
             guard let self, !Task.isCancelled, !finished else { return }
             if let staged {
                 input = staged
@@ -50,7 +49,34 @@ final class PolishActionViewController: UIViewController {
         }
     }
 
-    private static func stage(_ provider: NSItemProvider, as type: String) async throws -> PolishStagedImage {
+    private static func stage(_ provider: NSItemProvider) async -> PolishStagedImage? {
+        let concreteTypes = provider.registeredTypeIdentifiers.filter {
+            guard let type = UTType($0) else { return false }
+            return type != .image && type.conforms(to: .image)
+        }
+        for type in concreteTypes + [UTType.image.identifier] {
+            if Task.isCancelled { return nil }
+            if let image = try? await stageFile(provider, as: type) { return image }
+        }
+        // Some hosts publish only a data representation. Stage it before starting the editor.
+        guard !Task.isCancelled else { return nil }
+        let type = concreteTypes.first ?? UTType.image.identifier
+        return try? await withCheckedThrowingContinuation { result in
+            provider.loadDataRepresentation(forTypeIdentifier: type) { data, error in
+                do {
+                    guard let data else { throw error ?? CocoaError(.fileReadCorruptFile) }
+                    let suffix = UTType(type)?.preferredFilenameExtension ?? "image"
+                    let staged = try PolishStagedImage(filename: "Screenshot." + suffix)
+                    try data.write(to: staged.url)
+                    result.resume(returning: staged)
+                } catch {
+                    result.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    private static func stageFile(_ provider: NSItemProvider, as type: String) async throws -> PolishStagedImage {
         try await withCheckedThrowingContinuation { result in
             provider.loadFileRepresentation(forTypeIdentifier: type) { url, error in
                 do {

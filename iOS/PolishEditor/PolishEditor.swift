@@ -416,7 +416,7 @@ private struct PolishWorkspace: View {
             guard let png = await Task.detached(priority: .userInitiated, operation: {
                 autoreleasepool { PolishRenderer.png(doc, retina: retina, reuseRedactions: reuseRedactions) }
             }).value else {
-                error = "The source image may have been removed from ClipBubble."
+                error = memoryLimited ? "The shared image couldn’t be rendered." : "The source image may have been removed from ClipBubble."
                 return
             }
             switch destination {

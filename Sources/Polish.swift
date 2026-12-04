@@ -291,7 +291,8 @@ enum PolishRenderer {
     }
 
     /// The whole picture. `marks: false` leaves them out, for the editor, which draws them live on top.
-    static func render(_ doc: PolishDoc, source: CGImage, scale: CGFloat = 1, marks drawMarks: Bool = true) -> CGImage? {
+    static func render(_ doc: PolishDoc, source: CGImage, scale: CGFloat = 1, marks drawMarks: Bool = true,
+                       measurementUnits: CGSize = CGSize(width: 1, height: 1)) -> CGImage? {
         guard doc.crop.hasFiniteBounds, scale.isFinite, scale > 0 else { return nil }
         let sourceBounds = CGRect(x: 0, y: 0, width: source.width, height: source.height)
         let bounds = doc.crop.integral.intersection(sourceBounds)
@@ -326,7 +327,10 @@ enum PolishRenderer {
         ctx.clip()
         if L.titleBar > 0 { drawTitleBar(doc.style.frame, in: ctx, L: L) }
         drawImage(drawMarks ? redacted : cropped, in: L.image, ctx: ctx)
-        if drawMarks { MarkPainter.drawAnnotations(doc.marks, crop: doc.crop, layout: L, excluding: masks, in: ctx) }
+        if drawMarks {
+            MarkPainter.drawAnnotations(doc.marks, crop: doc.crop, layout: L, excluding: masks, in: ctx,
+                                        measurementUnits: measurementUnits)
+        }
         ctx.restoreGState()
         if L.titleBar > 0 || L.radius > 0, !doc.style.isPlain {
             // A hairline, so a white screenshot doesn't melt into a white background.

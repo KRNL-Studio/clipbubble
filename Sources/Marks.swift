@@ -208,6 +208,14 @@ struct Mark: Codable, Equatable, Identifiable {
         CGPoint(x: 2 * c.x - (a.x + b.x) / 2, y: 2 * c.y - (a.y + b.y) / 2)
     }
 
+    /// The measure label uses original screenshot pixels even when drawn from a smaller preview.
+    func measurementLabel(units: CGSize) -> String {
+        let x = (b.x - a.x) * units.width, y = (b.y - a.y) * units.height
+        let dx = Int(abs(x).rounded()), dy = Int(abs(y).rounded())
+        let length = Int(hypot(x, y).rounded())
+        return dx == 0 || dy == 0 ? "\(length) px" : "\(length) px  (\(dx)×\(dy))"
+    }
+
     /// Snap the end of a line to 45° steps, for Shift.
     static func snap45(_ from: CGPoint, _ to: CGPoint) -> CGPoint {
         let dx = to.x - from.x, dy = to.y - from.y, len = hypot(dx, dy)
@@ -286,8 +294,9 @@ private struct ArrowGeometry {
 
 enum MarkPainter {
     /// Draws live marks into a top-down context, with redactions above all the other marks.
-    static func draw(_ marks: [Mark], doc: PolishDoc, source: CGImage, layout L: PolishLayout, in ctx: CGContext) {
-        drawAnnotations(marks, crop: doc.crop, layout: L, excluding: [], in: ctx)
+    static func draw(_ marks: [Mark], doc: PolishDoc, source: CGImage, layout L: PolishLayout, in ctx: CGContext,
+                     measurementUnits: CGSize = CGSize(width: 1, height: 1)) {
+        drawAnnotations(marks, crop: doc.crop, layout: L, excluding: [], in: ctx, measurementUnits: measurementUnits)
         let masks = redactions(marks, in: doc.crop, source: source)
         guard !masks.isEmpty else { return }
         let map = { (p: CGPoint) in L.toCanvas(p, crop: doc.crop) }
@@ -298,7 +307,8 @@ enum MarkPainter {
     }
 
     /// On export the masks are baked into the source. Leave those pixels untouched by annotations.
-    static func drawAnnotations(_ marks: [Mark], crop: CGRect, layout L: PolishLayout, excluding masks: [Redaction], in ctx: CGContext) {
+    static func drawAnnotations(_ marks: [Mark], crop: CGRect, layout L: PolishLayout, excluding masks: [Redaction],
+                                in ctx: CGContext, measurementUnits: CGSize = CGSize(width: 1, height: 1)) {
         guard marks.contains(where: { $0.kind != .redact }) else { return }
         let map = { (p: CGPoint) in L.toCanvas(p, crop: crop) }
         ctx.saveGState()
@@ -324,7 +334,7 @@ enum MarkPainter {
         }
         let aspect = L.pixelAspect(crop: crop)
         for m in marks where m.kind != .redact && m.kind != .highlight {
-            draw(m, map: map, scale: L.scale, aspect: aspect, in: ctx)
+            draw(m, map: map, scale: L.scale, aspect: aspect, measurementUnits: measurementUnits, in: ctx)
         }
     }
 
@@ -340,7 +350,8 @@ enum MarkPainter {
         return CGRect(x: p.x, y: p.y, width: q.x - p.x, height: q.y - p.y)
     }
 
-    private static func draw(_ m: Mark, map: (CGPoint) -> CGPoint, scale s: CGFloat, aspect: CGFloat, in ctx: CGContext) {
+    private static func draw(_ m: Mark, map: (CGPoint) -> CGPoint, scale s: CGFloat, aspect: CGFloat,
+                             measurementUnits: CGSize, in ctx: CGContext) {
         let w = m.width * s
         ctx.saveGState()
         defer { ctx.restoreGState() }
@@ -420,7 +431,7 @@ enum MarkPainter {
             text("\(m.number)", at: CGPoint(x: c.x - sz.width / 2, y: c.y - sz.height / 2), attrs: attrs, in: ctx)
 
         case .measure:
-            measure(m, map: map, s: s, in: ctx)
+            measure(m, map: map, s: s, units: measurementUnits, in: ctx)
 
         case .redact, .highlight: break
         }
@@ -439,7 +450,7 @@ enum MarkPainter {
         }
     }
 
-    private static func measure(_ m: Mark, map: (CGPoint) -> CGPoint, s: CGFloat, in ctx: CGContext) {
+    private static func measure(_ m: Mark, map: (CGPoint) -> CGPoint, s: CGFloat, units: CGSize, in ctx: CGContext) {
         let a = map(m.a), b = map(m.b)
         let angle = atan2(b.y - a.y, b.x - a.x), tick = max(m.width * s * 2.2, 6)
         let nx = -sin(angle) * tick, ny = cos(angle) * tick
@@ -448,9 +459,7 @@ enum MarkPainter {
         ctx.move(to: a); ctx.addLine(to: b)
         for p in [a, b] { ctx.move(to: CGPoint(x: p.x - nx, y: p.y - ny)); ctx.addLine(to: CGPoint(x: p.x + nx, y: p.y + ny)) }
         ctx.strokePath()
-        let px = hypot(m.b.x - m.a.x, m.b.y - m.a.y)
-        let dx = Int(abs(m.b.x - m.a.x).rounded()), dy = Int(abs(m.b.y - m.a.y).rounded())
-        let label = dx == 0 || dy == 0 ? "\(Int(px.rounded())) px" : "\(Int(px.rounded())) px  (\(dx)×\(dy))"
+        let label = m.measurementLabel(units: units)
         let font = MarkFont.monospacedDigitSystemFont(ofSize: max(m.size * 0.5, 11) * s, weight: .semibold)
         let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: m.color.contrast.textColor]
         let sz = (label as NSString).size(withAttributes: attrs)

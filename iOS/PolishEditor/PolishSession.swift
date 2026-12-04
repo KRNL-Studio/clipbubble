@@ -45,10 +45,16 @@ struct PolishInput {
 }
 
 enum PolishTool: String, CaseIterable, Identifiable {
-    case select, crop, arrow, line, box, ellipse, pen, text, step
+    case select, crop, arrow, line, box, ellipse, pen, text, step, redact, pick, highlight, measure
 
     var id: Self { self }
-    var title: String { rawValue.capitalized }
+    var title: String {
+        switch self {
+        case .pick: "Tap to Redact"
+        case .highlight: "Spotlight"
+        default: rawValue.capitalized
+        }
+    }
 
     var symbol: String {
         switch self {
@@ -61,6 +67,10 @@ enum PolishTool: String, CaseIterable, Identifiable {
         case .pen: "scribble"
         case .text: "textformat"
         case .step: "1.circle"
+        case .redact: "eye.slash"
+        case .pick: "hand.point.up.left.and.text"
+        case .highlight: "light.max"
+        case .measure: "ruler"
         }
     }
 
@@ -75,12 +85,16 @@ enum PolishTool: String, CaseIterable, Identifiable {
         case .pen: "p"
         case .text: "t"
         case .step: "n"
+        case .redact: "b"
+        case .pick: "x"
+        case .highlight: "h"
+        case .measure: "m"
         }
     }
 
     var mark: Mark.Kind? {
         switch self {
-        case .select, .crop: nil
+        case .select, .crop, .pick: nil
         case .arrow: .arrow
         case .line: .line
         case .box: .rect
@@ -88,6 +102,9 @@ enum PolishTool: String, CaseIterable, Identifiable {
         case .pen: .pen
         case .text: .text
         case .step: .step
+        case .redact: .redact
+        case .highlight: .highlight
+        case .measure: .measure
         }
     }
 }
@@ -120,6 +137,12 @@ struct PolishInk: Codable, Equatable {
     var fill: Mark.Fill = .stroke
     var pill = false
     var doubleHead = false
+    private var redactionMode: Mark.Redaction?
+
+    var redaction: Mark.Redaction {
+        get { redactionMode ?? .pixelate }
+        set { redactionMode = newValue }
+    }
 }
 
 @MainActor
@@ -131,6 +154,7 @@ final class PolishSession: ObservableObject {
 
     let input: PolishInput
     let preferences: PolishPreferences
+    let vision: PolishVision
     @Published var doc: PolishDoc
     @Published var tool: PolishTool = .select
     @Published var selection: UUID?
@@ -141,11 +165,19 @@ final class PolishSession: ObservableObject {
     @Published private(set) var savedPresets: [PolishPreset]
     @Published var retina: Bool { didSet { preferences.retina = retina } }
     @Published private(set) var history = DocHistory()
+    @Published private(set) var sensitiveKinds: Set<Redactor.Kind>
+    @Published var hideFaces: Bool { didSet { preferences.hideFaces = hideFaces } }
+    @Published var findingTapTargets = false
+    @Published var tapScanFailed = false
+    @Published var tapTargets: [RedactElement]?
     var cancelInteraction: (() -> Void)?
 
     init(input: PolishInput, preferences: PolishPreferences = .shared) {
         self.input = input
         self.preferences = preferences
+        vision = PolishVision(url: input.url)
+        sensitiveKinds = preferences.sensitiveKinds
+        hideFaces = preferences.hideFaces
         doc = PolishDoc(source: input.url, size: input.previewSize, style: preferences.lastStyle)
         ink = preferences.ink
         savedPresets = preferences.savedPresets
@@ -161,6 +193,7 @@ final class PolishSession: ObservableObject {
         cancelInteraction?()
         self.tool = tool
         selection = nil
+        if tool == .pick { loadTapTargets() }
     }
 
     func mark(_ kind: Mark.Kind, at point: CGPoint) -> Mark {
@@ -171,7 +204,16 @@ final class PolishSession: ObservableObject {
         mark.fill = ink.fill
         mark.pill = ink.pill
         mark.doubleHead = ink.doubleHead
-        if kind == .step { mark.number = doc.nextStep }
+        switch kind {
+        case .step: mark.number = doc.nextStep
+        case .redact:
+            mark.redaction = ink.redaction
+            mark.color = RGBA(hex: 0x1C1C1E)
+        case .measure:
+            mark.width = 2 * inkUnit
+            mark.size = 22 * inkUnit
+        default: break
+        }
         return mark
     }
 
@@ -228,14 +270,20 @@ final class PolishSession: ObservableObject {
     }
 
     func setInk<Value>(_ value: Value, _ key: WritableKeyPath<PolishInk, Value>,
-                       on markKey: WritableKeyPath<Mark, Value>, markValue: Value? = nil, commitChange: Bool = true) {
+                       on markKey: WritableKeyPath<Mark, Value>, markValue: Value? = nil,
+                       commitChange: Bool = true, applyToSelection: Bool = true) {
         ink[keyPath: key] = value
         preferences.ink = ink
-        guard tool == .select, var mark = selected else { return }
+        guard applyToSelection, tool == .select, var mark = selected else { return }
         let before = doc
         mark[keyPath: markKey] = markValue ?? value
         replace(mark)
         if commitChange { commit(before) }
+    }
+
+    func setSensitiveKind(_ kind: Redactor.Kind, enabled: Bool) {
+        if enabled { sensitiveKinds.insert(kind) } else { sensitiveKinds.remove(kind) }
+        preferences.sensitiveKinds = sensitiveKinds
     }
 
     func applyStyle<Value>(_ key: WritableKeyPath<PolishStyle, Value>, _ value: Value, commit change: Bool = true) {

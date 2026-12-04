@@ -51,6 +51,9 @@ private struct PolishWorkspace: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var showingInspector = false
     @State private var showingStyle = false
+    @State private var showingPrivacy = false
+    @State private var privacyWork: PolishPrivacyAction?
+    @State private var privacyStatus: String?
     @State private var textAfterInspector: Mark?
     @State private var showingExport = false
     @State private var discard = false
@@ -65,30 +68,50 @@ private struct PolishWorkspace: View {
             Divider()
             GeometryReader { geometry in
                 PolishCanvas(session: session,
-                             acceptsInput: !working && !showingInspector && !showingStyle && session.textRequest == nil
+                             acceptsInput: !working && privacyWork == nil && !showingPrivacy
+                                && !showingInspector && !showingStyle && session.textRequest == nil
                                 && sharing == nil && !showingExport && !discard && error == nil,
                              showsStylePreview: showingStyle,
                              copy: { export(.copy) },
-                             save: { export(saveToHistory == nil ? .photos : .history) }, close: cancel)
+                             save: { export(saveToHistory == nil ? .photos : .history) }, close: cancel,
+                             privacyAction: handlePrivacy)
                     .padding(.bottom, showingStyle ? geometry.size.height * 0.52 : 0)
             }
             .animation(.easeInOut(duration: 0.24), value: showingStyle)
-                .background(Color(uiColor: .secondarySystemBackground))
-                .clipped()
-                .overlay {
-                    if working {
-                        ProgressView("Preparing image…")
-                            .padding(18)
-                            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
-                    }
+            .background(Color(uiColor: .secondarySystemBackground))
+            .clipped()
+            .overlay {
+                if working || privacyWork != nil {
+                    ProgressView(privacyWork?.progress ?? "Preparing image…")
+                        .padding(18)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
                 }
+            }
+            .overlay(alignment: .bottom) {
+                if let message = privacyStatus ?? tapHelp {
+                    Text(message)
+                        .font(.footnote)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, 8)
+                        .allowsHitTesting(false)
+                }
+            }
             Divider()
             tools
                 .disabled(showingStyle)
         }
         .background(Color(uiColor: .systemBackground))
-        .disabled(working)
+        .disabled(working || privacyWork != nil)
         .interactiveDismissDisabled()
+        .task(id: privacyStatus) {
+            guard privacyStatus != nil else { return }
+            do { try await Task.sleep(for: .seconds(4)) } catch { return }
+            privacyStatus = nil
+        }
         .sheet(isPresented: $showingInspector, onDismiss: {
             if let mark = textAfterInspector {
                 textAfterInspector = nil
@@ -105,6 +128,12 @@ private struct PolishWorkspace: View {
                 .presentationDragIndicator(.visible)
                 .presentationContentInteraction(.scrolls)
                 .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+        }
+        .sheet(isPresented: $showingPrivacy) {
+            PolishPrivacyPane(session: session, start: handlePrivacy)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+                .presentationContentInteraction(.scrolls)
         }
         .sheet(item: $sharing) { file in
             PolishShareSheet(file: file)
@@ -246,6 +275,19 @@ private struct PolishWorkspace: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Style")
+            Button {
+                session.cancelInteraction?()
+                showingPrivacy = true
+            } label: {
+                VStack(spacing: 4) {
+                    Image(systemName: "shield.lefthalf.filled").font(.system(size: 20))
+                    if !typeSize.isAccessibilitySize { Text("Privacy").font(.caption2) }
+                }
+                .frame(width: 53, height: 52)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Privacy")
         }
         .padding(.vertical, 6)
     }
@@ -296,8 +338,57 @@ private struct PolishWorkspace: View {
         showingInspector = false
     }
 
+    private var tapHelp: String? {
+        guard session.tool == .pick else { return nil }
+        if session.findingTapTargets { return "Looking for text, faces, and pictures…" }
+        if session.tapScanFailed { return "Couldn’t scan this image. Use Redact to draw a cover." }
+        if session.tapTargets?.isEmpty == true { return "No targets found. Use Redact to draw a cover." }
+        return "Tap to cover or uncover. Hold to choose a word, or drag across several items."
+    }
+
+    private func handlePrivacy(_ action: PolishPrivacyAction) {
+        guard !working, privacyWork == nil else { return }
+        if action == .hide, session.sensitiveKinds.isEmpty && !session.hideFaces { return }
+        session.cancelInteraction?()
+        if session.tool == .crop { session.use(.select) }
+        let doc = session.input.original(session.doc)
+        let kinds = session.sensitiveKinds, faces = session.hideFaces
+        privacyStatus = nil
+        privacyWork = action
+        Task {
+            defer { privacyWork = nil }
+            let message: String
+            do {
+                switch action {
+                case .hide:
+                    let rectangles = try await session.vision.sensitive(kinds: kinds, faces: faces)
+                    let hidden = session.replaceAutoRedactions(rectangles)
+                    if rectangles.isEmpty {
+                        message = "No sensitive information found."
+                    } else if hidden == 0 {
+                        message = "No sensitive information in this crop."
+                    } else {
+                        message = hidden == 1 ? "Covered 1 item." : "Covered \(hidden) items."
+                    }
+                case .read:
+                    let text = try await session.vision.text(in: doc)
+                    if text.isEmpty {
+                        message = "No visible text found."
+                    } else {
+                        UIPasteboard.general.string = text
+                        message = "Text copied."
+                    }
+                }
+            } catch {
+                message = action == .hide ? "Couldn’t check the image." : "Couldn’t read text in this image."
+            }
+            privacyStatus = message
+            AccessibilityNotification.Announcement(message).post()
+        }
+    }
+
     private func export(_ destination: Destination) {
-        guard !working else { return }
+        guard !working, privacyWork == nil else { return }
         session.cancelInteraction?()
         working = true
         let doc = session.input.original(session.doc)
@@ -365,25 +456,11 @@ private struct PolishInspector: View {
                         }
                         Button("Reset Crop", action: session.resetCrop).frame(minHeight: 44)
                     }
+                } else if session.tool == .pick {
+                    Section("Redaction") { redactionMode }
                 } else if let kind {
-                    Section("Color") {
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 44))], spacing: 8) {
-                            ForEach(Array(zip(RGBA.palette, paletteNames)), id: \.0) { color, name in
-                                swatch(color, label: name)
-                            }
-                            Button {
-                                colorStart = session.doc
-                                showingColors = true
-                            } label: {
-                                Image(systemName: "eyedropper.halffull")
-                                    .font(.system(size: 18))
-                                    .frame(width: 44, height: 44)
-                                    .background(.quaternary, in: Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Custom Color")
-                        }
-                        .padding(.vertical, 5)
+                    if kind != .highlight && (kind != .redact || session.selected?.redaction == .solid) {
+                        palette
                     }
                     parameters(kind)
                     if session.tool == .select {
@@ -422,7 +499,47 @@ private struct PolishInspector: View {
         }
     }
 
+    private var palette: some View {
+        Section("Color") {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 44))], spacing: 8) {
+                ForEach(Array(zip(RGBA.palette, paletteNames)), id: \.0) { color, name in
+                    swatch(color, label: name)
+                }
+                Button {
+                    colorStart = session.doc
+                    showingColors = true
+                } label: {
+                    Image(systemName: "eyedropper.halffull")
+                        .font(.system(size: 18))
+                        .frame(width: 44, height: 44)
+                        .background(.quaternary, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Custom Color")
+            }
+            .padding(.vertical, 5)
+        }
+    }
+
+    private var redactionMode: some View {
+        Picker("Mode", selection: ink(\.redaction, mark: \.redaction)) {
+            ForEach(Mark.Redaction.allCases, id: \.self) { mode in Text(mode.title).tag(mode) }
+        }
+    }
+
     @ViewBuilder private func parameters(_ kind: Mark.Kind) -> some View {
+        if kind == .redact {
+            Section("Redaction") { redactionMode }
+        } else if kind == .highlight {
+            if session.tool == .highlight {
+                Section { Text("Drag around an area to spotlight it.") }
+            }
+        } else {
+            markAppearance(kind)
+        }
+    }
+
+    private func markAppearance(_ kind: Mark.Kind) -> some View {
         Section("Appearance") {
             if kind == .text || kind == .step {
                 slider("Size", dimension(\.size, mark: \.size), range: 4...240)

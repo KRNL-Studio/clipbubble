@@ -8,12 +8,14 @@ struct PolishCanvas: UIViewRepresentable {
     let copy: () -> Void
     let save: () -> Void
     let close: () -> Void
+    var privacyAction: ((PolishPrivacyAction) -> Void)?
 
     func makeUIView(context: Context) -> PolishCanvasView { PolishCanvasView(session: session) }
     func updateUIView(_ view: PolishCanvasView, context: Context) {
         view.onCopy = copy
         view.onSave = save
         view.onClose = close
+        view.onPrivacyAction = privacyAction
         view.acceptsInput = acceptsInput
         view.showsStylePreview = showsStylePreview
         view.update()
@@ -47,13 +49,14 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
 
     private enum Drag {
         case new(Mark), move(Mark), handle(Mark, Handle)
-        case crop(CGRect, Handle?), newCrop
+        case crop(CGRect, Handle?), newCrop, pick
     }
 
     private let session: PolishSession
     var onCopy: (() -> Void)?
     var onSave: (() -> Void)?
     var onClose: (() -> Void)?
+    var onPrivacyAction: ((PolishPrivacyAction) -> Void)?
     var acceptsInput = true {
         didSet {
             guard acceptsInput != oldValue else { return }
@@ -76,6 +79,11 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
     private var draft: Mark?
     private var magnifyAt: CGPoint?
     private var pinchCenter: CGPoint?
+    private var pickTimer: Task<Void, Never>?
+    private var pickWord = false
+    private var pickHit: RedactPick.Hit?
+    private var pickBand: CGRect?
+    private var pickedRects: [CGRect] = []
     private var baseDoc: PolishDoc?
     private var baseImage: CGImage?
     private var stylePreview: (doc: PolishDoc, image: CGImage?)?
@@ -174,6 +182,7 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
         } else if let mark = session.selected, session.tool == .select {
             drawSelection(mark, geometry, in: context)
         }
+        if session.tool == .pick { drawTapTargets(geometry, in: context) }
         if let point = magnifyAt { drawLoupe(at: point, geometry, in: context) }
     }
 
@@ -181,11 +190,12 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
     private func requestStylePreview() {
         guard showsStylePreview, styleRender == nil, stylePreview?.doc != session.doc else { return }
         let doc = session.doc, source = session.input.preview
+        let units = session.input.originalUnits
         let size = PolishLayout(doc: doc).canvas
         let scale = min(1, 960 / max(size.width, size.height))
         styleRender = Task { [weak self] in
             let image = await Task.detached(priority: .userInitiated) {
-                autoreleasepool { PolishRenderer.render(doc, source: source, scale: scale) }
+                autoreleasepool { PolishRenderer.render(doc, source: source, scale: scale, measurementUnits: units) }
             }.value
             guard let self, !Task.isCancelled else { return }
             stylePreview = (doc, image)
@@ -209,6 +219,8 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
         let canvas = CGRect(origin: .zero, size: g.layout.canvas)
         if session.tool == .crop {
             PolishRenderer.drawImage(session.input.preview, in: canvas, ctx: context)
+            MarkPainter.draw(session.doc.marks, doc: g.doc, source: session.input.preview, layout: g.layout,
+                             in: context, measurementUnits: session.input.originalUnits)
             return
         }
 
@@ -224,7 +236,8 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
         context.clip()
         var marks = session.doc.marks
         if let draft { marks.append(draft) }
-        MarkPainter.draw(marks, doc: g.doc, source: session.input.preview, layout: g.layout, in: context)
+        MarkPainter.draw(marks, doc: g.doc, source: session.input.preview, layout: g.layout, in: context,
+                         measurementUnits: session.input.originalUnits)
     }
 
     private func drawCrop(_ g: Geometry, in context: CGContext) {
@@ -284,6 +297,59 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
         context.fillEllipse(in: r)
         context.strokeEllipse(in: r)
         context.restoreGState()
+    }
+
+    private func drawTapTargets(_ g: Geometry, in context: CGContext) {
+        context.saveGState()
+        defer { context.restoreGState() }
+        context.clip(to: g.view(session.doc.crop))
+        let accent = UIColor.systemBlue
+        let outlines = CGMutablePath()
+        let covers = session.doc.marks.filter { $0.kind == .redact }.map(\.rect)
+        for target in session.tapTargets ?? [] {
+            if !covers.contains(where: { $0.contains(target.rect) }) {
+                outlines.addRect(g.view(target.rect).insetBy(dx: -1, dy: -1))
+            }
+        }
+        context.setStrokeColor(UIColor.white.withAlphaComponent(0.55).cgColor)
+        context.setLineWidth(2.5)
+        context.addPath(outlines)
+        context.strokePath()
+        context.setStrokeColor(accent.withAlphaComponent(0.68).cgColor)
+        context.setLineWidth(1)
+        context.addPath(outlines)
+        context.strokePath()
+        if let pickBand {
+            context.setStrokeColor(accent.cgColor)
+            context.setLineDash(phase: 0, lengths: [5, 3])
+            context.stroke(g.view(pickBand))
+            context.setLineDash(phase: 0, lengths: [])
+        }
+        for picked in pickedRects { drawPickHighlight(picked, covering: true, g, in: context) }
+        if let pickHit { drawPickHighlight(pickHit.rect, covering: pickHit.covering, g, in: context) }
+    }
+
+    private func drawPickHighlight(_ rect: CGRect, covering: Bool, _ g: Geometry, in context: CGContext) {
+        let highlight = covering ? UIColor.systemBlue : UIColor.systemOrange
+        let r = g.view(rect)
+        context.setFillColor(highlight.withAlphaComponent(0.26).cgColor)
+        context.setStrokeColor(highlight.cgColor)
+        context.setLineWidth(2)
+        context.fill(r)
+        context.stroke(r)
+    }
+
+    private func beginPick(at point: CGPoint, slop: CGFloat) {
+        drag = .pick
+        pickHit = session.tapTarget(at: point, word: false, slop: slop)
+        pickTimer = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
+            guard let self, case .pick = drag, !hasMoved else { return }
+            pickWord = true
+            pickHit = session.tapTarget(at: point, word: true, slop: slop)
+            if pickHit != nil { UISelectionFeedbackGenerator().selectionChanged() }
+            setNeedsDisplay()
+        }
     }
 
     private func drawLoupe(at p: CGPoint, _ geometry: Geometry, in context: CGContext) {
@@ -373,6 +439,8 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
             } else {
                 session.selection = nil
             }
+        case .pick:
+            if inImage, session.tapTargets != nil { beginPick(at: p, slop: 4 * g.pixelsPerPoint) }
         case .crop:
             let rect = session.doc.crop
             let handles = corners(of: rect).map { (Handle.corner($0), g.view($0)) }
@@ -439,6 +507,14 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
         case .newCrop:
             updateCrop(from: start, to: p)
             magnifyAt = location
+        case .pick:
+            pickTimer?.cancel()
+            pickHit = nil
+            let inset = -4 * g.pixelsPerPoint
+            let band = Mark(.rect, [start, clamped(p, to: session.doc.crop)]).rect
+                .insetBy(dx: inset, dy: inset).intersection(session.doc.crop)
+            pickBand = band
+            pickedRects = session.tapTargets(in: band, words: pickWord)
         }
         setNeedsDisplay()
     }
@@ -459,6 +535,12 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
             before = nil
             draft = nil
             magnifyAt = nil
+            pickTimer?.cancel()
+            pickTimer = nil
+            pickWord = false
+            pickHit = nil
+            pickBand = nil
+            pickedRects = []
             setNeedsDisplay()
         }
         guard let before else { return }
@@ -466,7 +548,16 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
             if session.doc != before { session.doc = before }
             return
         }
+        if case .pick = drag {
+            if hasMoved {
+                session.applyTapTargets(pickedRects)
+            } else if let pickHit {
+                session.applyTapTarget(pickHit)
+            }
+            return
+        }
         if var draft, draft.points.count > 1 {
+            if draft.isBoxy && draft.rect.isEmpty { return }
             if draft.kind == .pen { draft.points = Mark.smooth(draft.points, minGap: geometry.pixelsPerPoint * 0.6) }
             session.doc.marks.append(draft)
         } else if !hasMoved, case .new(let mark) = drag {
@@ -505,7 +596,7 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
         let candidate: CGPoint
         switch kind {
         case .rect, .ellipse: candidate = Mark.square(anchor, point)
-        case .arrow, .line: candidate = Mark.snap45(anchor, point)
+        case .arrow, .line, .measure: candidate = Mark.snap45(anchor, point)
         default: return point
         }
         guard candidate.distance(to: point) <= 6 * g.pixelsPerPoint,
@@ -636,7 +727,7 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
         guard gestureRecognizer is UITapGestureRecognizer else { return true }
-        return session.tool != .step && session.tool != .pen && session.tool != .text
+        return session.tool != .step && session.tool != .pen && session.tool != .text && session.tool != .pick
     }
 
     override var keyCommands: [UIKeyCommand]? {
@@ -647,6 +738,10 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
         return tools + [
             UIKeyCommand(title: "Undo", action: #selector(undoKey), input: "z", modifierFlags: .command),
             UIKeyCommand(title: "Redo", action: #selector(redoKey), input: "z", modifierFlags: [.command, .shift]),
+            UIKeyCommand(title: "Hide Sensitive Info", action: #selector(hideSensitiveKey), input: "r",
+                         modifierFlags: [.command, .shift]),
+            UIKeyCommand(title: "Copy Text", action: #selector(copyTextKey), input: "c",
+                         modifierFlags: [.command, .shift]),
             UIKeyCommand(title: "Copy", action: #selector(copyKey), input: "c", modifierFlags: .command),
             UIKeyCommand(title: "Save", action: #selector(saveKey), input: "s", modifierFlags: .command),
             UIKeyCommand(title: "Apply", action: #selector(applyKey), input: "\r", modifierFlags: []),
@@ -667,6 +762,8 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
     @objc private func undoKey() { session.undo() }
     @objc private func redoKey() { session.redo() }
     @objc private func deleteKey() { session.deleteSelection() }
+    @objc private func hideSensitiveKey() { onPrivacyAction?(.hide) }
+    @objc private func copyTextKey() { onPrivacyAction?(.read) }
     @objc private func copyKey() { onCopy?() }
     @objc private func saveKey() { onSave?() }
     @objc private func applyKey() {

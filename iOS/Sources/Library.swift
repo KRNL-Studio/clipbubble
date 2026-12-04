@@ -8,26 +8,34 @@ struct LibraryView: View {
     /// The device an item came from; "" is this iPhone, nil is everywhere.
     @State private var from: String?
     @State private var all: [Clip] = []
+    @State private var loaded = false
+    /// Worked out when the items or the filters change, not on every redraw: the model publishes often (every toast
+    /// and link change) and grouping thousands of items each time made the grid hitch.
+    @State private var days: [Day] = []
+    @State private var counts: [Look: Int] = [:]
+    @State private var origins: Set<String> = []
     @Namespace private var chips
     @State private var viewing: Clip?
     @Environment(\.dynamicTypeSize) private var size
 
-    private var shown: [Clip] { all.filter { (look == nil || $0.look == look) && (from == nil || $0.origin == from) } }
-
-    private var days: [(day: Date, clips: [Clip])] {
-        Dictionary(grouping: shown) { Calendar.current.startOfDay(for: $0.created) }
-            .sorted { $0.key > $1.key }.map { ($0.key, $0.value) }
+    struct Day: Identifiable {
+        let day: Date
+        let clips: [Clip]
+        var id: Date { day }
     }
+
+    private var isEmpty: Bool { days.isEmpty }
 
     var body: some View {
         ScrollView {
             filters
-            if shown.isEmpty {
+            if loaded && isEmpty {
                 ContentUnavailableView(!query.isEmpty ? "No matches" : all.isEmpty ? "Nothing copied yet" : "Nothing here",
                                        systemImage: look?.symbol ?? "square.grid.2x2",
                                        description: Text(!query.isEmpty ? "Try other words or another filter."
                                                          : all.isEmpty ? "Copy something on a linked computer, or tap Add." : "Try another filter."))
                     .padding(.top, 60)
+                    .transition(.opacity)
             }
             grid
             if model.locked > 0 {
@@ -39,19 +47,51 @@ struct LibraryView: View {
         .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search everything")
         .navigationTitle("Library")
         .navigationBarTitleDisplayMode(.inline)
-        .task(id: query) { all = model.library(query: query) }
+        // One task for both: typing and a burst of arrivals each settle before the history is read again.
+        .task(id: "\(model.revision)|\(query)") {
+            if loaded {
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                guard !Task.isCancelled else { return }
+            }
+            await fetch()
+        }
         .refreshable {
             model.redialAll()
-            all = model.library(query: query)
+            await fetch()
         }
-        .onChange(of: model.revision) { withAnimation(.snappy) { all = model.library(query: query) } }
+        .onChange(of: look) { withAnimation(.snappy) { regroup() } }
+        .onChange(of: from) { withAnimation(.snappy) { regroup() } }
         .navigationDestination(item: $viewing) { ClipDetail(clip: $0) }
         .toast(model.line)
     }
 
+    /// Reads the history off the main thread, then shows it.
+    private func fetch() async {
+        let q = query, since = Tier.sinceHours
+        let (clips, kinds, from) = await Task.detached(priority: .userInitiated) {
+            let clips = DB().clips(limit: 5000, query: q.isEmpty ? nil : q, sinceHours: since, preview: true)
+            return (clips, Dictionary(grouping: clips, by: \.look).mapValues(\.count), Set(clips.map(\.origin)))
+        }.value
+        guard !Task.isCancelled, q == query else { return }
+        withAnimation(loaded ? .snappy : nil) {
+            all = clips
+            counts = kinds
+            origins = from
+            regroup()
+            loaded = true
+        }
+    }
+
+    private func regroup() {
+        let shown = all.filter { (look == nil || $0.look == look) && (from == nil || $0.origin == from) }
+        let calendar = Calendar.current
+        days = Dictionary(grouping: shown) { calendar.startOfDay(for: $0.created) }
+            .sorted { $0.key > $1.key }.map { Day(day: $0.key, clips: $0.value) }
+    }
+
     private var grid: some View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: size.isAccessibilitySize ? 300 : 160), spacing: 10)], spacing: 10, pinnedViews: [.sectionHeaders]) {
-            ForEach(days, id: \.day) { d in
+            ForEach(days) { d in
                 Section {
                     ForEach(d.clips, id: \.hash) { c in
                         Button { model.copy(c) } label: {
@@ -76,8 +116,7 @@ struct LibraryView: View {
 
     /// Devices with something in the library. Names arrive for every device a computer knows, used or not.
     private var sources: [(key: String, value: String)] {
-        let used = Set(all.map(\.origin))
-        return model.devices.filter { used.contains($0.key) }.sorted { $0.value < $1.value }
+        model.devices.filter { origins.contains($0.key) }.sorted { $0.value < $1.value }
     }
 
     private var filters: some View {
@@ -85,7 +124,7 @@ struct LibraryView: View {
             HStack(spacing: 8) {
                 chip("All", symbol: nil, count: all.count, on: look == nil) { withAnimation(.snappy) { look = nil } }
                 ForEach(Look.allCases) { l in
-                    chip(l.rawValue, symbol: l.symbol, tint: l.tint, count: all.filter { $0.look == l }.count, on: look == l) { withAnimation(.snappy) { look = look == l ? nil : l } }
+                    chip(l.rawValue, symbol: l.symbol, tint: l.tint, count: counts[l] ?? 0, on: look == l) { withAnimation(.snappy) { look = look == l ? nil : l } }
                 }
                 Menu {
                     Picker("From", selection: $from) {
@@ -165,7 +204,7 @@ struct LibraryTile: View {
 
     @ViewBuilder private var content: some View {
         if let p = clip.imagePath, !clip.remote {
-            Thumb(p, pixels: 480).scaledToFill().frame(maxWidth: .infinity, maxHeight: .infinity)
+            FillThumb(p).frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if clip.look == .file || clip.remote {
             VStack(spacing: 8) {
                 Image(systemName: clip.remote ? "icloud.and.arrow.down" : "doc.fill").font(.largeTitle).foregroundStyle(clip.remote ? .teal : .orange)

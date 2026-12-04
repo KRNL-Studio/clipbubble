@@ -24,31 +24,62 @@ actor PolishVision {
     }
 
     func elements() throws -> [RedactElement] {
-        try autoreleasepool { try Redactor.elements(in: preview, reuseScan: false) }
+        try Task.checkCancellation()
+        return try autoreleasepool { try Redactor.elements(in: preview, reuseScan: false) }
     }
 
     func sensitive(kinds: Set<Redactor.Kind>, faces: Bool) throws -> [CGRect] {
-        try autoreleasepool {
+        guard !kinds.isEmpty || faces else { return [] }
+        try Task.checkCancellation()
+        return try autoreleasepool {
             try Redactor.find(in: image(), kinds: kinds, faces: faces, reuseScan: false).map { $0.1 }
         }
     }
 
     func text(in doc: PolishDoc) throws -> String {
-        if memoryLimited && !PolishActionMemory.allowsExport(doc, size: originalSize, retina: true) {
+        let readable = PolishVision.readable(doc)
+        if memoryLimited && !PolishActionMemory.allowsExport(readable, size: originalSize, retina: true) {
             throw Failure.tooLarge
         }
-        // Read the finished image. Use fully opaque covers for OCR so it cannot copy hidden text.
-        var covered = doc
-        for index in covered.marks.indices where covered.marks[index].kind == .redact {
-            covered.marks[index].redaction = .solid
-            covered.marks[index].color = .black
-        }
+        try Task.checkCancellation()
         return try autoreleasepool {
-            guard let rendered = PolishRenderer.render(covered, source: try image(), reuseRedactions: false) else {
+            guard let rendered = PolishRenderer.render(readable, source: try image(), reuseRedactions: false) else {
                 throw Failure.unreadableImage
             }
             return Redactor.text(in: rendered)
         }
+    }
+
+    /// What Copy Text reads: the cropped image and its marks at full size, with every cover made fully opaque so
+    /// OCR can't read text back through a blur, and none of the style around it. A background or frame is only
+    /// more pixels to hold and scan, and a fixed output size (an X post) would shrink the text before it's read.
+    static func readable(_ doc: PolishDoc) -> PolishDoc {
+        var covered = doc
+        covered.style = .plain
+        for index in covered.marks.indices where covered.marks[index].kind == .redact {
+            covered.marks[index].redaction = .solid
+            covered.marks[index].color = .black
+        }
+        return covered
+    }
+}
+
+extension PolishVision {
+    /// The boxes worth covering: none already inside `existing`, none inside another box,
+    /// and exact repeats kept once. Order is preserved.
+    static func distinctCovers(_ rects: [CGRect], existing: [CGRect] = []) -> [CGRect] {
+        // Covers are drawn on whole pixels, so compare them that way.
+        func contains(_ outer: CGRect, _ inner: CGRect) -> Bool { outer.integral.contains(inner.integral) }
+        var out: [CGRect] = []
+        for (i, r) in rects.enumerated() {
+            if existing.contains(where: { contains($0, r) }) { continue }
+            // Inside a larger box, or a repeat of one listed earlier.
+            let covered = rects.enumerated().contains { j, other in
+                j != i && contains(other, r) && (!contains(r, other) || j < i)
+            }
+            if !covered { out.append(r) }
+        }
+        return out
     }
 }
 
@@ -116,12 +147,16 @@ extension PolishSession {
     }
 
     /// A successful re-scan replaces its previous automatic masks and preserves manual masks.
+    /// Returns how many of the found items are in the crop.
     @discardableResult
     func replaceAutoRedactions(_ rects: [CGRect]) -> Int {
         let before = doc
         let bounds = sourceBounds
-        let fitted = rects.map { input.previewRect($0).intersection(bounds) }.filter { !$0.isEmpty }
-        let automatic = fitted.map { cover($0, auto: true) }
+        let fitted = rects.map { input.previewRect($0).intersection(bounds) }.filter { !$0.isNull && !$0.isEmpty }
+        // One cover per place: skip a box inside another found box, or inside a cover you drew yourself.
+        let manual = doc.marks.filter { $0.kind == .redact && !$0.auto }.map(\.rect)
+        let needed = PolishVision.distinctCovers(fitted, existing: manual)
+        let automatic = needed.map { cover($0, auto: true) }
         doc.marks = automatic + doc.marks.filter { !$0.auto }
         selection = nil
         commit(before)

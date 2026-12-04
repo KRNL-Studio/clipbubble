@@ -135,6 +135,8 @@ struct IconTile: View {
 
 /// The main action on a screen: a light blue capsule.
 struct GlowButton: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.body.weight(.bold)).fontDesign(.rounded)
@@ -143,7 +145,9 @@ struct GlowButton: ButtonStyle {
             .background(Brand.sky, in: Capsule())
             .shadow(color: Brand.sky.opacity(configuration.isPressed ? 0.2 : 0.45), radius: 12, y: 5)
             .scaleEffect(configuration.isPressed ? 0.97 : 1)
-            .animation(.snappy(duration: 0.18), value: configuration.isPressed)
+            .opacity(isEnabled ? 1 : 0.55)
+            .animation(configuration.isPressed ? .snappy(duration: 0.12) : .spring(duration: 0.35, bounce: 0.35),
+                       value: configuration.isPressed)
     }
 }
 

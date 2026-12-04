@@ -251,6 +251,41 @@ struct DetailMap {
         return CGFloat(max(0, squares / n - mean * mean).squareRoot())
     }
 
+    /// Grows every set cell into the square `reach` cells around it. A square grows one axis at a time, so a
+    /// busy screenshot costs two short passes per cell instead of a 5×5 stamp for every busy cell.
+    static func dilate(_ mask: [Bool], width: Int, height: Int, reach: Int) -> [Bool] {
+        guard reach > 0, width > 0, height > 0, mask.count == width * height else { return mask }
+        var rows = [Bool](repeating: false, count: mask.count)
+        for y in 0..<height {
+            let row = y * width
+            // Distance to the last set cell on the left; a cell is set when one lies within reach on either side.
+            var last = Int.min / 2
+            for x in 0..<width {
+                if mask[row + x] { last = x }
+                if x - last <= reach { rows[row + x] = true }
+            }
+            last = Int.max / 2
+            for x in stride(from: width - 1, through: 0, by: -1) {
+                if mask[row + x] { last = x }
+                if last - x <= reach { rows[row + x] = true }
+            }
+        }
+        var out = [Bool](repeating: false, count: mask.count)
+        for x in 0..<width {
+            var last = Int.min / 2
+            for y in 0..<height {
+                if rows[y * width + x] { last = y }
+                if y - last <= reach { out[y * width + x] = true }
+            }
+            last = Int.max / 2
+            for y in stride(from: height - 1, through: 0, by: -1) {
+                if rows[y * width + x] { last = y }
+                if last - y <= reach { out[y * width + x] = true }
+            }
+        }
+        return out
+    }
+
     /// Islands of detail away from the text, in source pixels: icons, avatars, emoji and photos.
     func islands(excluding text: [CGRect], minSide: CGFloat = 12) -> [CGRect] {
         var mask = busy
@@ -260,16 +295,8 @@ struct DetailMap {
             for y in c.y0..<c.y1 { for x in c.x0..<c.x1 { mask[y * width + x] = false } }
         }
         // Join the strokes of one icon, a cell or two apart, into one island.
-        var grown = mask
         let reach = 2
-        for y in 0..<height {
-            for x in 0..<width where mask[y * width + x] {
-                for dy in -reach...reach { for dx in -reach...reach {
-                    let nx = x + dx, ny = y + dy
-                    if nx >= 0, ny >= 0, nx < width, ny < height { grown[ny * width + nx] = true }
-                } }
-            }
-        }
+        let grown = DetailMap.dilate(mask, width: width, height: height, reach: reach)
         var seen = [Bool](repeating: false, count: width * height)
         var out: [CGRect] = []
         var stack: [Int] = []

@@ -53,10 +53,13 @@ extension Clip {
         }
     }
 
-    /// One web address and nothing else.
+    /// One web address and nothing else. Every list asks this of every item, so the cheap checks come first.
     private var isLink: Bool {
+        guard text.utf8.count <= 8192 else { return false }
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.contains(where: \.isWhitespace), let scheme = URL(string: t)?.scheme?.lowercased() else { return false }
+        let head = t.prefix(8).lowercased()
+        guard head.hasPrefix("http://") || head.hasPrefix("https://"), !t.contains(where: \.isWhitespace),
+              let scheme = URL(string: t)?.scheme?.lowercased() else { return false }
         return scheme == "http" || scheme == "https"
     }
 }

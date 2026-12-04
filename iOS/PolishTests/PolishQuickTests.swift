@@ -18,4 +18,35 @@ final class PolishQuickTests: XCTestCase {
         XCTAssertEqual(image.width, 252)
         XCTAssertEqual(image.height, 252)
     }
+
+    func testStagedImagesUseSafeNamesAndCleanUp() throws {
+        XCTAssertEqual(PolishStagedImage.leaf("../../etc/passwd"), "passwd")
+        XCTAssertEqual(PolishStagedImage.leaf(""), "Screenshot")
+        XCTAssertEqual(PolishStagedImage.leaf(".."), "Screenshot")
+        XCTAssertEqual(PolishStagedImage.leaf("..."), "Screenshot")
+        XCTAssertEqual(PolishStagedImage.leaf("IMG_0001.HEIC"), "IMG_0001.HEIC")
+        let long = PolishStagedImage.leaf(String(repeating: "é", count: 300) + ".png")
+        XCTAssertLessThanOrEqual(long.utf8.count, Int(NAME_MAX))
+        XCTAssertTrue(long.hasSuffix("é.png"))
+
+        var staged: PolishStagedImage? = try PolishStagedImage(filename: "Shot.png")
+        let folder = try XCTUnwrap(staged?.url.deletingLastPathComponent())
+        XCTAssertEqual(folder.deletingLastPathComponent().standardizedFileURL, PolishStagedImage.root.standardizedFileURL)
+        try Data([1, 2, 3]).write(to: try XCTUnwrap(staged?.url))
+        staged = nil
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
+    }
+
+    func testAbandonedStagingFoldersAreSwept() throws {
+        let fm = FileManager.default
+        let old = PolishStagedImage.root.appendingPathComponent("Abandoned-" + UUID().uuidString, isDirectory: true)
+        let fresh = PolishStagedImage.root.appendingPathComponent("Open-" + UUID().uuidString, isDirectory: true)
+        for folder in [old, fresh] { try fm.createDirectory(at: folder, withIntermediateDirectories: true) }
+        defer { for folder in [old, fresh] { try? fm.removeItem(at: folder) } }
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -2 * PolishStagedImage.abandonedAfter)],
+                             ofItemAtPath: old.path)
+        PolishStagedImage.sweep()
+        XCTAssertFalse(fm.fileExists(atPath: old.path))
+        XCTAssertTrue(fm.fileExists(atPath: fresh.path))
+    }
 }

@@ -10,21 +10,51 @@ struct PolishInput {
     var previewSize: CGSize { CGSize(width: preview.width, height: preview.height) }
 
     static func load(_ url: URL, maxSide: Int = 1600) -> PolishInput? {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+        guard maxSide > 0,
+              let source = CGImageSourceCreateWithURL(url as CFURL, nil),
               let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-              let width = info[kCGImagePropertyPixelWidth] as? Int,
-              let height = info[kCGImagePropertyPixelHeight] as? Int,
+              let width = (info[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+              let height = (info[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
               width > 0, height > 0 else { return nil }
-        let orientation = info[kCGImagePropertyOrientation] as? Int ?? 1
+        let orientation = (info[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
         let rotated = (5...8).contains(orientation)
-        let size = CGSize(width: rotated ? height : width, height: rotated ? width : height)
+        var size = CGSize(width: rotated ? height : width, height: rotated ? width : height)
+        // Decode straight to the preview size: the full image is never held in memory just to show it.
         guard let preview = CGImageSourceCreateThumbnailAtIndex(source, 0, [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceShouldCacheImmediately: true,
             kCGImageSourceThumbnailMaxPixelSize: maxSide
-        ] as CFDictionary) else { return nil }
+        ] as CFDictionary), preview.width > 0, preview.height > 0 else { return nil }
+        // The thumbnail is already upright. If its shape disagrees with the metadata, trust the pixels,
+        // so marks drawn on the preview don't land on swapped axes at full size.
+        let landscape = preview.width > preview.height, portrait = preview.height > preview.width
+        if (landscape && size.height > size.width) || (portrait && size.width > size.height) {
+            size = CGSize(width: size.height, height: size.width)
+        }
         return PolishInput(url: url, preview: preview, originalSize: size)
+    }
+
+    /// The crop in original pixels: edges rounded to the nearest whole pixel, so the shape and aspect ratio carry
+    /// over without growing a pixel on each side, then kept inside the image and at least one pixel wide and tall.
+    func originalCrop(_ crop: CGRect) -> CGRect {
+        let units = originalUnits, bounds = CGRect(origin: .zero, size: originalSize)
+        guard crop.hasFiniteBounds, units.width.isFinite, units.height.isFinite,
+              bounds.width >= 1, bounds.height >= 1 else { return bounds }
+        let r = crop.standardized
+        func edges(_ low: CGFloat, _ high: CGFloat, unit: CGFloat, limit: CGFloat) -> (CGFloat, CGFloat) {
+            var a = min(max((low * unit).rounded(), 0), limit - 1)
+            var b = min(max((high * unit).rounded(), 0), limit)
+            if b - a < 1 {
+                // A crop thinner than one original pixel, or outside the image: keep one pixel where it was.
+                a = min(max((low * unit).rounded(.down), 0), limit - 1)
+                b = a + 1
+            }
+            return (a, b)
+        }
+        let (x0, x1) = edges(r.minX, r.maxX, unit: units.width, limit: bounds.width)
+        let (y0, y1) = edges(r.minY, r.maxY, unit: units.height, limit: bounds.height)
+        return CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)
     }
 
     func original(_ doc: PolishDoc) -> PolishDoc {
@@ -32,7 +62,7 @@ struct PolishInput {
         let transform = CGAffineTransform(scaleX: x, y: y)
         let scale = sqrt(x * y)
         var full = doc
-        full.crop = doc.crop.applying(transform).integral.intersection(CGRect(origin: .zero, size: originalSize))
+        full.crop = originalCrop(doc.crop)
         full.marks = doc.marks.map { mark in
             var result = mark
             result.points = mark.points.map { $0.applying(transform) }
@@ -142,6 +172,19 @@ struct PolishInk: Codable, Equatable {
     var redaction: Mark.Redaction {
         get { redactionMode ?? .pixelate }
         set { redactionMode = newValue }
+    }
+
+    /// Finite sizes in a generous range around what the editor offers, and color channels in 0...1.
+    var sanitized: PolishInk {
+        func clamp(_ value: CGFloat, _ range: ClosedRange<CGFloat>, _ fallback: CGFloat) -> CGFloat {
+            value.isFinite ? min(max(value, range.lowerBound), range.upperBound) : fallback
+        }
+        let defaults = PolishInk()
+        var ink = self
+        ink.width = clamp(width, 0.5...64, defaults.width)
+        ink.size = clamp(size, 2...480, defaults.size)
+        ink.color = RGBA(clamp(color.r, 0...1, 0), clamp(color.g, 0...1, 0), clamp(color.b, 0...1, 0), clamp(color.a, 0...1, 1))
+        return ink
     }
 }
 
@@ -299,15 +342,15 @@ final class PolishSession: ObservableObject {
     }
 
     func savePreset(named rawName: String) {
-        let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty, !PolishPreset.builtIn.contains(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) else { return }
+        guard let name = PolishPreferences.presetName(rawName) else { return }
         savedPresets.removeAll { $0.name.caseInsensitiveCompare(name) == .orderedSame }
-        savedPresets.append(PolishPreset(name: name, style: doc.style))
+        savedPresets.append(PolishPreset(name: name, style: doc.style.sanitized))
         preferences.savedPresets = savedPresets
+        savedPresets = preferences.savedPresets
     }
 
     func removePreset(_ preset: PolishPreset) {
-        savedPresets.removeAll { $0.id == preset.id }
+        savedPresets.removeAll { $0.name.caseInsensitiveCompare(preset.name) == .orderedSame }
         preferences.savedPresets = savedPresets
     }
 
@@ -338,15 +381,24 @@ final class PolishSession: ObservableObject {
     func applyText() {
         defer { textRequest = nil }
         guard let request = textRequest else { return }
-        var mark = request.mark
-        guard !textDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        mark.text = textDraft
-        if request.existing {
-            let before = doc
-            replace(mark)
-            commit(before)
-        } else {
+        let empty = textDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard request.existing else {
+            guard !empty else { return }
+            var mark = request.mark
+            mark.text = textDraft
             add(mark)
+            return
         }
+        // Edit the mark as it is now, so a move or recolor since the request isn't undone.
+        guard let index = doc.marks.firstIndex(where: { $0.id == request.mark.id }) else { return }
+        let before = doc
+        if empty {
+            // Clearing a note removes it, as on the Mac.
+            doc.marks.remove(at: index)
+            if selection == request.mark.id { selection = nil }
+        } else {
+            doc.marks[index].text = textDraft
+        }
+        commit(before)
     }
 }

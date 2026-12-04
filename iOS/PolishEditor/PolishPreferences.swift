@@ -25,6 +25,19 @@ struct PolishPreferences {
         nonmutating set { defaults.set(!newValue, forKey: "polish.export1x") }
     }
 
+    var sensitiveKinds: Set<Redactor.Kind> {
+        get {
+            guard let saved = defaults.stringArray(forKey: "polish.sensitiveKinds") else { return Set(Redactor.Kind.allCases) }
+            return Set(saved.compactMap(Redactor.Kind.init(rawValue:)))
+        }
+        nonmutating set { defaults.set(newValue.map(\.rawValue).sorted(), forKey: "polish.sensitiveKinds") }
+    }
+
+    var hideFaces: Bool {
+        get { defaults.bool(forKey: "polish.hideFaces") }
+        nonmutating set { defaults.set(newValue, forKey: "polish.hideFaces") }
+    }
+
     private func read<Value: Decodable>(_ key: String) -> Value? {
         defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(Value.self, from: $0) }
     }

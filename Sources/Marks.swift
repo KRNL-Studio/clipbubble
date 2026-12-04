@@ -208,6 +208,14 @@ struct Mark: Codable, Equatable, Identifiable {
         CGPoint(x: 2 * c.x - (a.x + b.x) / 2, y: 2 * c.y - (a.y + b.y) / 2)
     }
 
+    /// The measure label uses original screenshot pixels even when drawn from a smaller preview.
+    func measurementLabel(units: CGSize) -> String {
+        let x = (b.x - a.x) * units.width, y = (b.y - a.y) * units.height
+        let dx = Int(abs(x).rounded()), dy = Int(abs(y).rounded())
+        let length = Int(hypot(x, y).rounded())
+        return dx == 0 || dy == 0 ? "\(length) px" : "\(length) px  (\(dx)×\(dy))"
+    }
+
     /// Snap the end of a line to 45° steps, for Shift.
     static func snap45(_ from: CGPoint, _ to: CGPoint) -> CGPoint {
         let dx = to.x - from.x, dy = to.y - from.y, len = hypot(dx, dy)
@@ -286,9 +294,10 @@ private struct ArrowGeometry {
 
 enum MarkPainter {
     /// Draws live marks into a top-down context, with redactions above all the other marks.
-    static func draw(_ marks: [Mark], doc: PolishDoc, source: CGImage, layout L: PolishLayout, in ctx: CGContext) {
-        drawAnnotations(marks, crop: doc.crop, layout: L, excluding: [], in: ctx)
-        let masks = redactions(marks, in: doc.crop, source: source)
+    static func draw(_ marks: [Mark], doc: PolishDoc, source: CGImage, layout L: PolishLayout, in ctx: CGContext,
+                     originalUnits: CGSize = CGSize(width: 1, height: 1)) {
+        drawAnnotations(marks, crop: doc.crop, layout: L, excluding: [], in: ctx, measurementUnits: originalUnits)
+        let masks = redactions(marks, in: doc.crop, source: source, originalUnits: originalUnits)
         guard !masks.isEmpty else { return }
         let map = { (p: CGPoint) in L.toCanvas(p, crop: doc.crop) }
         ctx.saveGState()
@@ -298,7 +307,8 @@ enum MarkPainter {
     }
 
     /// On export the masks are baked into the source. Leave those pixels untouched by annotations.
-    static func drawAnnotations(_ marks: [Mark], crop: CGRect, layout L: PolishLayout, excluding masks: [Redaction], in ctx: CGContext) {
+    static func drawAnnotations(_ marks: [Mark], crop: CGRect, layout L: PolishLayout, excluding masks: [Redaction],
+                                in ctx: CGContext, measurementUnits: CGSize = CGSize(width: 1, height: 1)) {
         guard marks.contains(where: { $0.kind != .redact }) else { return }
         let map = { (p: CGPoint) in L.toCanvas(p, crop: crop) }
         ctx.saveGState()
@@ -324,7 +334,7 @@ enum MarkPainter {
         }
         let aspect = L.pixelAspect(crop: crop)
         for m in marks where m.kind != .redact && m.kind != .highlight {
-            draw(m, map: map, scale: L.scale, aspect: aspect, in: ctx)
+            draw(m, map: map, scale: L.scale, aspect: aspect, measurementUnits: measurementUnits, in: ctx)
         }
     }
 
@@ -340,7 +350,8 @@ enum MarkPainter {
         return CGRect(x: p.x, y: p.y, width: q.x - p.x, height: q.y - p.y)
     }
 
-    private static func draw(_ m: Mark, map: (CGPoint) -> CGPoint, scale s: CGFloat, aspect: CGFloat, in ctx: CGContext) {
+    private static func draw(_ m: Mark, map: (CGPoint) -> CGPoint, scale s: CGFloat, aspect: CGFloat,
+                             measurementUnits: CGSize, in ctx: CGContext) {
         let w = m.width * s
         ctx.saveGState()
         defer { ctx.restoreGState() }
@@ -420,7 +431,7 @@ enum MarkPainter {
             text("\(m.number)", at: CGPoint(x: c.x - sz.width / 2, y: c.y - sz.height / 2), attrs: attrs, in: ctx)
 
         case .measure:
-            measure(m, map: map, s: s, in: ctx)
+            measure(m, map: map, s: s, units: measurementUnits, in: ctx)
 
         case .redact, .highlight: break
         }
@@ -439,7 +450,7 @@ enum MarkPainter {
         }
     }
 
-    private static func measure(_ m: Mark, map: (CGPoint) -> CGPoint, s: CGFloat, in ctx: CGContext) {
+    private static func measure(_ m: Mark, map: (CGPoint) -> CGPoint, s: CGFloat, units: CGSize, in ctx: CGContext) {
         let a = map(m.a), b = map(m.b)
         let angle = atan2(b.y - a.y, b.x - a.x), tick = max(m.width * s * 2.2, 6)
         let nx = -sin(angle) * tick, ny = cos(angle) * tick
@@ -448,9 +459,7 @@ enum MarkPainter {
         ctx.move(to: a); ctx.addLine(to: b)
         for p in [a, b] { ctx.move(to: CGPoint(x: p.x - nx, y: p.y - ny)); ctx.addLine(to: CGPoint(x: p.x + nx, y: p.y + ny)) }
         ctx.strokePath()
-        let px = hypot(m.b.x - m.a.x, m.b.y - m.a.y)
-        let dx = Int(abs(m.b.x - m.a.x).rounded()), dy = Int(abs(m.b.y - m.a.y).rounded())
-        let label = dx == 0 || dy == 0 ? "\(Int(px.rounded())) px" : "\(Int(px.rounded())) px  (\(dx)×\(dy))"
+        let label = m.measurementLabel(units: units)
         let font = MarkFont.monospacedDigitSystemFont(ofSize: max(m.size * 0.5, 11) * s, weight: .semibold)
         let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: m.color.contrast.textColor]
         let sz = (label as NSString).size(withAttributes: attrs)
@@ -482,10 +491,11 @@ enum MarkPainter {
         let rect: CGRect
         let mode: Mark.Redaction
         let color: RGBA?
+        let previewScale: CGFloat
     }
 
     private enum RedactionWork: Hashable {
-        case patch(CGRect, Mark.Redaction, [Redaction])
+        case patch(CGRect, Mark.Redaction, CGFloat, [Redaction])
         case crop(CGRect, [Redaction])
     }
 
@@ -519,7 +529,8 @@ enum MarkPainter {
         return cache
     }()
 
-    private static func cachedImage(_ source: CGImage, _ work: RedactionWork, make: () -> CGImage?) -> CGImage? {
+    private static func cachedImage(_ source: CGImage, _ work: RedactionWork, reuse: Bool, make: () -> CGImage?) -> CGImage? {
+        guard reuse else { return make() }
         let key = ImageKey(source, work)
         if let image = cache.object(forKey: key) { return image }
         guard let image = make() else { return nil }
@@ -527,19 +538,24 @@ enum MarkPainter {
         return image
     }
 
-    static func redactions(_ marks: [Mark], in crop: CGRect, source: CGImage) -> [Redaction] {
+    static func redactions(_ marks: [Mark], in crop: CGRect, source: CGImage,
+                           originalUnits: CGSize = CGSize(width: 1, height: 1)) -> [Redaction] {
         let bounds = crop.intersection(CGRect(x: 0, y: 0, width: source.width, height: source.height))
+        // Keep minimum blur and pixelation strength in original-pixel units.
+        let previewScale = 1 / max(1, sqrt(originalUnits.width * originalUnits.height))
         return marks.compactMap { mark in
             guard mark.kind == .redact, !mark.rect.isEmpty else { return nil }
             let rect = mark.rect.integral.intersection(bounds)
             guard !rect.isEmpty else { return nil }
-            return Redaction(rect: rect, mode: mark.redaction, color: mark.redaction == .solid ? mark.color.alpha(1) : nil)
+            return Redaction(rect: rect, mode: mark.redaction, color: mark.redaction == .solid ? mark.color.alpha(1) : nil,
+                             previewScale: previewScale)
         }
     }
 
-    static func redactedCrop(_ cropped: CGImage, source: CGImage, bounds: CGRect, redactions: [Redaction]) -> CGImage? {
+    static func redactedCrop(_ cropped: CGImage, source: CGImage, bounds: CGRect, redactions: [Redaction],
+                             reuse: Bool = true) -> CGImage? {
         guard !redactions.isEmpty else { return cropped }
-        return cachedImage(source, .crop(bounds, redactions)) {
+        return cachedImage(source, .crop(bounds, redactions), reuse: reuse) {
             guard let ctx = CGContext(data: nil, width: cropped.width, height: cropped.height, bitsPerComponent: 8, bytesPerRow: 0,
                                       space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
             else { return nil }
@@ -547,15 +563,16 @@ enum MarkPainter {
             ctx.scaleBy(x: 1, y: -1)
             ctx.interpolationQuality = .none
             PolishRenderer.drawImage(cropped, in: bounds, ctx: ctx)
-            paintRedactions(redactions, source: source, in: ctx) { $0 }
+            paintRedactions(redactions, source: source, in: ctx, reuse: reuse) { $0 }
             return ctx.makeImage()
         }
     }
 
-    private static func paintRedactions(_ masks: [Redaction], source: CGImage, in ctx: CGContext, place: (CGRect) -> CGRect) {
+    private static func paintRedactions(_ masks: [Redaction], source: CGImage, in ctx: CGContext, reuse: Bool = true,
+                                       place: (CGRect) -> CGRect) {
         let solids = masks.filter { $0.mode == .solid }
         for mask in masks where mask.mode != .solid {
-            paintPatch(mask, sampling: source, solids: solids, in: place(mask.rect), ctx: ctx)
+            paintPatch(mask, sampling: source, solids: solids, in: place(mask.rect), ctx: ctx, reuse: reuse)
         }
         // Solid coverage still wins in the final image.
         for mask in solids { fillSolid(mask, in: place(mask.rect), ctx: ctx) }
@@ -567,14 +584,15 @@ enum MarkPainter {
         ctx.fill(dest)
     }
 
-    private static func paintPatch(_ mask: Redaction, sampling source: CGImage, solids: [Redaction], in dest: CGRect, ctx: CGContext) {
+    private static func paintPatch(_ mask: Redaction, sampling source: CGImage, solids: [Redaction], in dest: CGRect,
+                                   ctx: CGContext, reuse: Bool) {
         // Sample only whole source pixels inside the crop, even on a fractional edge.
         let x = ceil(mask.rect.minX), y = ceil(mask.rect.minY)
         let r = CGRect(x: x, y: y, width: max(0, floor(mask.rect.maxX) - x), height: max(0, floor(mask.rect.maxY) - y))
         let overlaps = solids.filter { !$0.rect.intersection(r).isEmpty }
-        guard !r.isEmpty, let img = cachedImage(source, .patch(r, mask.mode, overlaps), make: {
+        guard !r.isEmpty, let img = cachedImage(source, .patch(r, mask.mode, mask.previewScale, overlaps), reuse: reuse, make: {
             guard let crop = patchSource(source, in: r, solids: overlaps) else { return nil }
-            return redacted(crop, mask.mode)
+            return redacted(crop, mask.mode, previewScale: mask.previewScale)
         }) else {
             ctx.setFillColor(gray: 0.2, alpha: 1)
             ctx.fill(dest)
@@ -602,13 +620,13 @@ enum MarkPainter {
     }
 
     /// The covered pixels. Pixelate keeps a handful of big blocks; blur is heavy enough that text can't be read back.
-    private static func redacted(_ crop: CGImage, _ mode: Mark.Redaction) -> CGImage? {
+    private static func redacted(_ crop: CGImage, _ mode: Mark.Redaction, previewScale: CGFloat) -> CGImage? {
         let width = CGFloat(crop.width), height = CGFloat(crop.height)
         switch mode {
         case .solid: return nil
         case .pixelate:
             // Blocks at least as tall as half the region: one or two rows over a line of text.
-            let block = max(10, min(width, height) / 2)
+            let block = max(10 * previewScale, min(width, height) / 2)
             let w = max(1, Int((width / block).rounded(.up))), h = max(1, Int((height / block).rounded(.up)))
             guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
                                       space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
@@ -622,7 +640,7 @@ enum MarkPainter {
             return ctx.makeImage()
         case .blur:
             let img = CIImage(cgImage: crop)
-            let sigma = max(8, min(width, height) * 0.45)
+            let sigma = max(8 * previewScale, min(width, height) * 0.45)
             let matte = CIImage(color: CIColor(red: 0.2, green: 0.2, blue: 0.2))
             let out = img.clampedToExtent().applyingGaussianBlur(sigma: sigma).composited(over: matte).cropped(to: img.extent)
             return PolishRenderer.ci.createCGImage(out, from: img.extent)

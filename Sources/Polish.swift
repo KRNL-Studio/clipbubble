@@ -291,7 +291,8 @@ enum PolishRenderer {
     }
 
     /// The whole picture. `marks: false` leaves them out, for the editor, which draws them live on top.
-    static func render(_ doc: PolishDoc, source: CGImage, scale: CGFloat = 1, marks drawMarks: Bool = true) -> CGImage? {
+    static func render(_ doc: PolishDoc, source: CGImage, scale: CGFloat = 1, marks drawMarks: Bool = true,
+                       originalUnits: CGSize = CGSize(width: 1, height: 1), reuseRedactions: Bool = true) -> CGImage? {
         guard doc.crop.hasFiniteBounds, scale.isFinite, scale > 0 else { return nil }
         let sourceBounds = CGRect(x: 0, y: 0, width: source.width, height: source.height)
         let bounds = doc.crop.integral.intersection(sourceBounds)
@@ -306,8 +307,10 @@ enum PolishRenderer {
         ctx.scaleBy(x: 1, y: -1)
         ctx.interpolationQuality = .high
         // The editor draws the masks live over the foreground, but padding also reads source pixels.
-        let masks = drawMarks || doc.style.background == .blurred ? MarkPainter.redactions(doc.marks, in: doc.crop, source: source) : []
-        guard let redacted = MarkPainter.redactedCrop(cropped, source: source, bounds: bounds, redactions: masks) else { return nil }
+        let masks = drawMarks || doc.style.background == .blurred
+            ? MarkPainter.redactions(doc.marks, in: doc.crop, source: source, originalUnits: originalUnits) : []
+        guard let redacted = MarkPainter.redactedCrop(cropped, source: source, bounds: bounds, redactions: masks,
+                                                       reuse: reuseRedactions) else { return nil }
         drawBackground(doc.style, cropped: redacted, in: ctx, L: L)
 
         let cardPath = CGPath(roundedRect: L.card, cornerWidth: L.radius, cornerHeight: L.radius, transform: nil)
@@ -326,7 +329,10 @@ enum PolishRenderer {
         ctx.clip()
         if L.titleBar > 0 { drawTitleBar(doc.style.frame, in: ctx, L: L) }
         drawImage(drawMarks ? redacted : cropped, in: L.image, ctx: ctx)
-        if drawMarks { MarkPainter.drawAnnotations(doc.marks, crop: doc.crop, layout: L, excluding: masks, in: ctx) }
+        if drawMarks {
+            MarkPainter.drawAnnotations(doc.marks, crop: doc.crop, layout: L, excluding: masks, in: ctx,
+                                        measurementUnits: originalUnits)
+        }
         ctx.restoreGState()
         if L.titleBar > 0 || L.radius > 0, !doc.style.isPlain {
             // A hairline, so a white screenshot doesn't melt into a white background.

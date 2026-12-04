@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreML
 import Darwin
 import Foundation
 import Vision
@@ -144,12 +145,26 @@ enum Redactor {
 
     private enum DetectionError: Error { case missingBounds }
 
+    private static func perform(_ requests: [VNRequest], in image: CGImage) throws {
+#if targetEnvironment(simulator)
+        // The simulator can advertise accelerated inference even when a model needs the host CPU.
+        for request in requests {
+            for (stage, devices) in (try? request.supportedComputeStageDevices) ?? [:] {
+                if let cpu = devices.first(where: { if case .cpu = $0 { return true }; return false }) {
+                    request.setComputeDevice(cpu, for: stage)
+                }
+            }
+        }
+#endif
+        try VNImageRequestHandler(cgImage: image).perform(requests)
+    }
+
     private static func recognize(_ image: CGImage, corrected: Bool) throws -> [VNRecognizedTextObservation] {
         let req = VNRecognizeTextRequest()
         req.recognitionLevel = .accurate
         // Language correction "fixes" keys and numbers into words, so it's off when looking for them.
         req.usesLanguageCorrection = corrected
-        try VNImageRequestHandler(cgImage: image).perform([req])
+        try perform([req], in: image)
         return req.results ?? []
     }
 
@@ -160,7 +175,11 @@ enum Redactor {
 
     /// Boxes to cover, in the image's pixels. Slow: call it off the main thread.
     static func find(in image: CGImage, kinds: Set<Kind> = Set(Kind.allCases), faces: Bool = false) throws -> [(Kind?, CGRect)] {
-        let scan = Scan.of(image)
+        try find(in: image, kinds: kinds, faces: faces, reuseScan: true)
+    }
+
+    static func find(in image: CGImage, kinds: Set<Kind>, faces: Bool, reuseScan: Bool) throws -> [(Kind?, CGRect)] {
+        let scan = reuseScan ? Scan.of(image) : Scan(image)
         var boxes: [(Kind?, CGRect)] = []
         for line in try scan.lines() {
             let s = line.string
@@ -184,7 +203,11 @@ enum Redactor {
 
     /// Every line of text (with its words), face and picture that one click can cover. Slow: call it off the main thread.
     static func elements(in image: CGImage) throws -> [RedactElement] {
-        let scan = Scan.of(image)
+        try elements(in: image, reuseScan: true)
+    }
+
+    static func elements(in image: CGImage, reuseScan: Bool) throws -> [RedactElement] {
+        let scan = reuseScan ? Scan.of(image) : Scan(image)
         let lines = try scan.lines().map { RedactElement(kind: .text, rect: $0.box, words: $0.words) }
         return RedactPick.clean(lines: lines, faces: try scan.faces(), islands: try scan.islands(), pictures: try scan.pictures(), size: scan.size,
                                 detail: try scan.detail())
@@ -211,7 +234,7 @@ enum Redactor {
             textOnce = Once { try Scan.readLines(image, size: size) }
             facesOnce = Once {
                 let req = VNDetectFaceRectanglesRequest()
-                try VNImageRequestHandler(cgImage: image).perform([req])
+                try perform([req], in: image)
                 return (req.results ?? []).map { pixels($0.boundingBox, in: size) }
             }
             detailOnce = Once { try Scan.detail(of: image) }
@@ -290,7 +313,7 @@ enum Redactor {
             rects.quadratureTolerance = 6
             let salient = VNGenerateObjectnessBasedSaliencyImageRequest()
             let animals = VNRecognizeAnimalsRequest()
-            try VNImageRequestHandler(cgImage: image).perform([rects, salient, animals])
+            try perform([rects, salient, animals], in: image)
             var out = (rects.results ?? []).map { pixels($0.boundingBox, in: size) }
             out += (animals.results ?? []).map { pixels($0.boundingBox, in: size) }
             out += (salient.results ?? []).flatMap { $0.salientObjects ?? [] }.map { pixels($0.boundingBox, in: size) }

@@ -816,8 +816,7 @@ struct KeyboardChip: View {
     var body: some View {
         Group {
             if let p = clip.imagePath, !clip.remote {
-                Color.clear
-                    .overlay { Thumb(p, pixels: 540).scaledToFill() }
+                FillThumb(p)
                     .clipped()
                     .overlay(alignment: .bottomLeading) {
                         meta.padding(.horizontal, 6).padding(.vertical, 3)

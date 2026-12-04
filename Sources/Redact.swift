@@ -143,9 +143,12 @@ enum Redactor {
 
     // MARK: Vision
 
-    private enum DetectionError: Error { case missingBounds }
-
     private static func perform(_ requests: [VNRequest], in image: CGImage) throws {
+        try perform(requests, with: VNImageRequestHandler(cgImage: image))
+    }
+
+    /// Runs requests on a handler that may be shared, so Vision converts and scales the image once for all of them.
+    private static func perform(_ requests: [VNRequest], with handler: VNImageRequestHandler) throws {
 #if targetEnvironment(simulator)
         // The simulator can advertise accelerated inference even when a model needs the host CPU.
         for request in requests {
@@ -156,14 +159,21 @@ enum Redactor {
             }
         }
 #endif
-        try VNImageRequestHandler(cgImage: image).perform(requests)
+        try handler.perform(requests)
     }
 
-    private static func recognize(_ image: CGImage, corrected: Bool) throws -> [VNRecognizedTextObservation] {
+    private static func textRequest(corrected: Bool) -> VNRecognizeTextRequest {
         let req = VNRecognizeTextRequest()
         req.recognitionLevel = .accurate
         // Language correction "fixes" keys and numbers into words, so it's off when looking for them.
         req.usesLanguageCorrection = corrected
+        // Text that's copied out reads in whatever language it's in, not only English.
+        if corrected { req.automaticallyDetectsLanguage = true }
+        return req
+    }
+
+    private static func recognize(_ image: CGImage, corrected: Bool) throws -> [VNRecognizedTextObservation] {
+        let req = textRequest(corrected: corrected)
         try perform([req], in: image)
         return req.results ?? []
     }
@@ -180,14 +190,15 @@ enum Redactor {
 
     static func find(in image: CGImage, kinds: Set<Kind>, faces: Bool, reuseScan: Bool) throws -> [(Kind?, CGRect)] {
         let scan = reuseScan ? Scan.of(image) : Scan(image)
+        defer { scan.finish() }
         var boxes: [(Kind?, CGRect)] = []
         for line in try scan.lines() {
             let s = line.string
             for m in matches(in: s, kinds: kinds) {
-                guard let range = Range(m.range, in: s), let box = try line.text.boundingBox(for: range) else {
-                    throw DetectionError.missingBounds
-                }
-                let r = pixels(box.boundingBox, in: scan.size)
+                guard let range = Range(m.range, in: s) else { continue }
+                // Vision can't always box part of a line. Estimate it from the line rather than giving up on every match.
+                let r = (try? line.text.boundingBox(for: range)).flatMap { $0 }.map { pixels($0.boundingBox, in: scan.size) }
+                    ?? RedactPick.estimate(range, in: s, line: line.box)
                 // A little extra all round, so the tops of letters aren't left showing.
                 let pad = max(2, r.height * 0.18)
                 boxes.append((m.kind, r.insetBy(dx: -pad, dy: -pad)))
@@ -208,6 +219,7 @@ enum Redactor {
 
     static func elements(in image: CGImage, reuseScan: Bool) throws -> [RedactElement] {
         let scan = reuseScan ? Scan.of(image) : Scan(image)
+        defer { scan.finish() }
         let lines = try scan.lines().map { RedactElement(kind: .text, rect: $0.box, words: $0.words) }
         return RedactPick.clean(lines: lines, faces: try scan.faces(), islands: try scan.islands(), pictures: try scan.pictures(), size: scan.size,
                                 detail: try scan.detail())
@@ -227,19 +239,46 @@ enum Redactor {
         private let textOnce: Once<[Line]>, facesOnce: Once<[CGRect]>, picturesOnce: Once<[CGRect]>
         private let detailOnce: Once<DetailMap>, islandsOnce: Once<[CGRect]>
 
+        private let vision: Requests
+
         init(_ image: CGImage) {
             self.image = image
             let size = CGSize(width: image.width, height: image.height)
             self.size = size
-            textOnce = Once { try Scan.readLines(image, size: size) }
+            let vision = Requests(image)
+            self.vision = vision
+            textOnce = Once { try Scan.readLines(vision, size: size) }
             facesOnce = Once {
                 let req = VNDetectFaceRectanglesRequest()
-                try perform([req], in: image)
+                try vision.perform([req])
                 return (req.results ?? []).map { pixels($0.boundingBox, in: size) }
             }
             detailOnce = Once { try Scan.detail(of: image) }
             islandsOnce = Once { [textOnce, detailOnce] in try detailOnce.get().islands(excluding: try textOnce.get().map(\.box)) }
-            picturesOnce = Once { try Scan.findPictures(image, size: size) }
+            picturesOnce = Once { try Scan.findPictures(vision, size: size) }
+        }
+
+        /// Done asking for now: let go of Vision's copies of the image. Answers already worked out are kept.
+        func finish() { vision.release() }
+
+        /// One Vision handler for every request on this image, made when first needed and dropped by `finish()`.
+        /// Vision isn't documented as thread safe, so requests take turns.
+        private final class Requests {
+            private let image: CGImage
+            private let lock = NSLock()
+            private var handler: VNImageRequestHandler?
+
+            init(_ image: CGImage) { self.image = image }
+
+            func perform(_ requests: [VNRequest]) throws {
+                try lock.withLock {
+                    let handler = self.handler ?? VNImageRequestHandler(cgImage: image)
+                    self.handler = handler
+                    try Redactor.perform(requests, with: handler)
+                }
+            }
+
+            func release() { lock.withLock { handler = nil } }
         }
 
         func lines() throws -> [Line] { try textOnce.get() }
@@ -266,8 +305,10 @@ enum Redactor {
             }
         }
 
-        private static func readLines(_ image: CGImage, size: CGSize) throws -> [Line] {
-            try recognize(image, corrected: false).compactMap { obs in
+        private static func readLines(_ vision: Requests, size: CGSize) throws -> [Line] {
+            let req = textRequest(corrected: false)
+            try vision.perform([req])
+            return (req.results ?? []).compactMap { obs in
                 guard let best = obs.topCandidates(1).first else { return nil }
                 let box = pixels(obs.boundingBox, in: size)
                 let s = best.string
@@ -304,7 +345,7 @@ enum Redactor {
         }
 
         /// Photos, avatars, icons and other pictures: rectangles with strong edges, and whatever stands out.
-        private static func findPictures(_ image: CGImage, size: CGSize) throws -> [CGRect] {
+        private static func findPictures(_ vision: Requests, size: CGSize) throws -> [CGRect] {
             let rects = VNDetectRectanglesRequest()
             rects.maximumObservations = 32
             rects.minimumConfidence = 0.6
@@ -313,7 +354,7 @@ enum Redactor {
             rects.quadratureTolerance = 6
             let salient = VNGenerateObjectnessBasedSaliencyImageRequest()
             let animals = VNRecognizeAnimalsRequest()
-            try perform([rects, salient, animals], in: image)
+            try vision.perform([rects, salient, animals])
             var out = (rects.results ?? []).map { pixels($0.boundingBox, in: size) }
             out += (animals.results ?? []).map { pixels($0.boundingBox, in: size) }
             out += (salient.results ?? []).flatMap { $0.salientObjects ?? [] }.map { pixels($0.boundingBox, in: size) }
@@ -342,19 +383,27 @@ enum Redactor {
     /// All the text, in reading order. Slow: call it off the main thread.
     static func text(in image: CGImage) -> String {
         guard let obs = try? recognize(image, corrected: true) else { return "" }
-        // Vision mostly returns reading order; sort rows top to bottom anyway, then left to right within a row.
-        let rows = obs.sorted { a, b in
-            let h = min(a.boundingBox.height, b.boundingBox.height) / 2
-            if abs(a.boundingBox.midY - b.boundingBox.midY) > h { return a.boundingBox.midY > b.boundingBox.midY }
-            return a.boundingBox.minX < b.boundingBox.minX
+        let lines = obs.compactMap { o in o.topCandidates(1).first.map { (string: $0.string, box: o.boundingBox) } }
+        return readingOrder(lines)
+    }
+
+    /// Lines of text (Vision boxes, origin bottom left) joined top to bottom, with pieces that share a row
+    /// joined left to right. Rows are grouped first and then sorted, so the order is stable: comparing
+    /// "same row" pairwise isn't transitive and can shuffle a sort.
+    static func readingOrder(_ lines: [(string: String, box: CGRect)]) -> String {
+        var rows: [(top: CGFloat, bottom: CGFloat, items: [(string: String, box: CGRect)])] = []
+        for line in lines.sorted(by: { $0.box.midY > $1.box.midY }) where !line.string.isEmpty {
+            // Joins the row it overlaps by at least half of the shorter of the two heights.
+            if let i = rows.indices.last, min(rows[i].top, line.box.maxY) - max(rows[i].bottom, line.box.minY)
+                >= min(rows[i].top - rows[i].bottom, line.box.height) / 2 {
+                rows[i].items.append(line)
+                rows[i].top = max(rows[i].top, line.box.maxY)
+                rows[i].bottom = min(rows[i].bottom, line.box.minY)
+            } else {
+                rows.append((line.box.maxY, line.box.minY, [line]))
+            }
         }
-        var out = "", lastY: CGFloat?
-        for o in rows {
-            guard let s = o.topCandidates(1).first?.string else { continue }
-            if let y = lastY { out += abs(y - o.boundingBox.midY) > o.boundingBox.height / 2 ? "\n" : "  " }
-            out += s
-            lastY = o.boundingBox.midY
-        }
-        return out
+        return rows.map { row in row.items.sorted { $0.box.minX < $1.box.minX }.map(\.string).joined(separator: "  ") }
+            .joined(separator: "\n")
     }
 }

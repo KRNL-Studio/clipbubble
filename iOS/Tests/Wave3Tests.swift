@@ -26,6 +26,7 @@ struct Wave3Tests {
             print(hash)
             return
         }
+        tierTests()
         try transportTests()
         try pairingTests()
         try await outboxTests()

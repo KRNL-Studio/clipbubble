@@ -142,7 +142,9 @@ final class Model: ObservableObject {
     private var proObserver: AnyCancellable?
 
     init() {
-        proObserver = Pro.shared.$unlocked.removeDuplicates().dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in self?.reload() }
+        proObserver = Pro.shared.$unlocked.removeDuplicates().dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in
+            withAnimation(.snappy) { self?.reload() }
+        }
         #if DEBUG
         // `-demo YES` (debug builds only): a linked Mac, Windows PC and Linux computer, and more nearby, without any
         // computers, for App Store screenshots.
@@ -161,13 +163,13 @@ final class Model: ObservableObject {
         }
         #endif
         let engine = SyncEngine.shared
-        engine.onReceived = { [weak self] in self?.reload() }
-        engine.onStatus = { [weak self] in self?.statuses = engine.statuses; self?.reload() }
+        engine.onReceived = { [weak self] in self?.reloadSoon() }
+        engine.onStatus = { [weak self] in self?.statuses = engine.statuses; self?.reloadSoon() }
         engine.onApplied = { [weak self] _, peer in self?.say("On \(peer)'s clipboard") }
         engine.onTransfers = { [weak self] in self?.transfers = $0 }
         engine.start()
-        DB().prune()
         reload()
+        prune()
         shareObserver = NotificationCenter.default.addObserver(forName: ShareOutbox.saved, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.refreshSharedHistory() }
         }
@@ -175,7 +177,7 @@ final class Model: ObservableObject {
         // The share sheet and the keyboard write to the same history while the app is away.
         NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
-                DB().prune()
+                self?.prune()
                 self?.hosts = SyncEngine.enabledHosts
                 self?.refreshSharedHistory()
             }
@@ -186,8 +188,17 @@ final class Model: ObservableObject {
         if let shareObserver { NotificationCenter.default.removeObserver(shareObserver) }
     }
 
+    /// Expiring week-old items sweeps the image folder, so it runs off the main thread, at launch and on each return.
+    private func prune() {
+        Task { [weak self] in
+            await Task.detached(priority: .utility) { DB().prune() }.value
+            self?.reloadSoon()
+        }
+    }
+
     func refreshSharedHistory() {
-        reload()
+        // Coming back calls this twice (the scene and the app both wake); one read covers both.
+        reloadSoon()
         ShareSync.refresh()
         DispatchQueue.global(qos: .utility).async { ShareOutbox.recover() }
     }
@@ -216,7 +227,21 @@ final class Model: ObservableObject {
         beat = .scheduledTimer(withTimeInterval: 4, repeats: true) { _ in Platform.defaults.set(Date().timeIntervalSince1970, forKey: "app.alive") }
     }
 
+    /// A link coming up delivers a burst of items and status changes; they share one read of the history instead of
+    /// one each, which kept the main thread busy right as the screen should be scrolling.
+    private var reloadQueued = false
+    func reloadSoon() {
+        guard !reloadQueued else { return }
+        reloadQueued = true
+        Task { @MainActor [weak self] in
+            await Task.yield()
+            guard let self, self.reloadQueued else { return }
+            self.reload()
+        }
+    }
+
     func reload() {
+        reloadQueued = false
         let since = Tier.sinceHours
         clips = db.clips(query: query.isEmpty ? nil : query, sinceHours: since, preview: true)
         locked = since.map { db.count(olderThanHours: $0) } ?? 0
@@ -229,11 +254,6 @@ final class Model: ObservableObject {
         guard !origin.isEmpty else { return "ios" }
         for case .live(let h) in statuses.values where h.device == origin || h.name == devices[origin] { return h.os }
         return DirectPeers.peer(id: origin)?.os
-    }
-
-    /// Everything kept, for the Library.
-    func library(query: String) -> [Clip] {
-        db.clips(limit: 5000, query: query.isEmpty ? nil : query, sinceHours: Tier.sinceHours, preview: true)
     }
 
     func clip(_ hash: String) -> Clip? { db.clip(hash: hash) }
@@ -466,11 +486,12 @@ final class Model: ObservableObject {
     /// What the bottom line shows: linking for as long as it lasts, or what just happened.
     var line: Line? { linking ? Line(text: "Linking…", look: .busy) : toast }
 
-    func say(_ s: String, _ look: Line.Look = .done) {
+    /// Shows a line for `seconds`, or until the next one replaces it.
+    func say(_ s: String, _ look: Line.Look = .done, for seconds: Double = 2.5) {
         toast = Line(text: s, look: look)
         AccessibilityNotification.Announcement(s).post()
         toastTask?.cancel()
-        toastTask = Task { try? await Task.sleep(nanoseconds: 2_500_000_000); if !Task.isCancelled { toast = nil } }
+        toastTask = Task { try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000)); if !Task.isCancelled { toast = nil } }
     }
 }
 
@@ -568,12 +589,14 @@ struct HistoryView: View {
             .listRowBackground(Color.clear)
             ForEach(model.clips, id: \.hash) { c in
                 ZStack(alignment: .topTrailing) {
+                    // The whole card dips under the finger, then springs back as it copies.
                     Button { model.copy(c) } label: {
                         ClipRow(clip: c, device: model.devices[c.origin], os: model.os(of: c.origin))
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .contentShape(Rectangle())
+                            .brandCard(padding: 14)
+                            .contentShape(RoundedRectangle(cornerRadius: Brand.radius, style: .continuous))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(Pressable(scale: 0.98))
                     Button { viewing = c } label: {
                         Image(systemName: "ellipsis")
                             .font(.footnote.weight(.bold)).foregroundStyle(.secondary)
@@ -582,10 +605,9 @@ struct HistoryView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.borderless)
-                    .padding(-7)
+                    .padding(7)
                     .accessibilityLabel("Item details")
                 }
-                .brandCard(padding: 14)
                 .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: Brand.radius, style: .continuous))
                 .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
                 .listRowSeparator(.hidden)
@@ -745,13 +767,16 @@ struct AddPanel: View {
     }
 }
 
-/// Items dip when touched.
+/// Items dip when touched, quickly, and spring back with a little bounce when let go. Big cards dip less.
 struct Pressable: ButtonStyle {
+    var scale: CGFloat = 0.96
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect(configuration.isPressed ? 0.96 : 1)
-            .opacity(configuration.isPressed ? 0.85 : 1)
-            .animation(.snappy(duration: 0.18), value: configuration.isPressed)
+            .scaleEffect(configuration.isPressed ? scale : 1)
+            .opacity(configuration.isPressed ? 0.88 : 1)
+            .animation(configuration.isPressed ? .snappy(duration: 0.12) : .spring(duration: 0.35, bounce: 0.35),
+                       value: configuration.isPressed)
     }
 }
 
@@ -761,11 +786,13 @@ extension View {
         safeAreaInset(edge: .bottom) {
             if let line {
                 Label {
-                    Text(line.text)
+                    Text(line.text).contentTransition(.opacity)
                 } icon: {
                     switch line.look {
                     case .done: Image(systemName: "checkmark.circle.fill").foregroundStyle(Brand.sky)
+                        .symbolEffect(.bounce, value: line.text)
                     case .failed: Image(systemName: "exclamationmark.circle.fill").foregroundStyle(Brand.peach)
+                        .symbolEffect(.bounce, value: line.text)
                     case .busy: ProgressView().controlSize(.small).tint(.white)
                     }
                 }
@@ -776,10 +803,10 @@ extension View {
                     .overlay(Capsule().strokeBorder(.white.opacity(0.08)))
                     .shadow(color: .black.opacity(0.22), radius: 16, y: 6)
                     .padding(.bottom, 8)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                    .transition(.move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.92, anchor: .bottom)))
             }
         }
-        .animation(.spring(duration: 0.35), value: line)
+        .animation(.spring(duration: 0.4, bounce: 0.3), value: line)
     }
 
     /// iOS 26 shrinks the tab bar while you scroll down a list.
@@ -1034,8 +1061,7 @@ struct ClipRow: View {
         VStack(alignment: .leading, spacing: 10) {
             if let p = clip.imagePath, !clip.remote {
                 // The frame sets the size and the image fills it, so a wide screenshot can't push the row out.
-                Color.clear.frame(height: 170).frame(maxWidth: .infinity)
-                    .overlay { Thumb(p, pixels: 900).scaledToFill() }
+                FillThumb(p).frame(height: 170).frame(maxWidth: .infinity)
                     .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             } else {
                 Text(clip.kind == "file" ? clip.paths.map { ($0 as NSString).lastPathComponent }.joined(separator: ", ")
@@ -1083,7 +1109,7 @@ struct ClipRow: View {
 
 struct SettingsView: View {
     @EnvironmentObject var model: Model
-    @ObservedObject private var pro = Pro.shared
+    @ObservedObject fileprivate var pro = Pro.shared
     @State private var confirmClear = false
     @State private var removing: String?
     @AppStorage("appearance") private var appearance = Appearance.system
@@ -1110,25 +1136,27 @@ struct SettingsView: View {
                 .listRowBackground(Brand.gradient)
 
                 Section {
-                    if pro.unlocked {
-                        Label { VStack(alignment: .leading, spacing: 2) {
-                            Text("ClipBubble Pro")
-                            Text("Unlocked. Thank you!").font(.caption).foregroundStyle(.secondary)
-                        } } icon: { IconTile(symbol: "sparkles", color: Brand.butter, filled: true) }
-                    } else {
-                        Button { model.paywall = .settings } label: {
-                            HStack {
-                                Label { VStack(alignment: .leading, spacing: 2) {
+                    // Opens the upgrade screen, or for Pro what it includes.
+                    Button { model.paywall = .settings } label: {
+                        HStack {
+                            Label { VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
                                     Text("ClipBubble Pro").foregroundStyle(Color.primary)
-                                    Text("Every computer and all 7 days, \(pro.price) once").font(.caption).foregroundStyle(Color.secondary)
-                                } } icon: { IconTile(symbol: "sparkles", color: Brand.butter, filled: true) }
-                                Spacer()
-                                Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
+                                    if pro.beta { ProBadge(beta: true) }
+                                }
+                                Text(proStatus).font(.caption).foregroundStyle(Color.secondary)
+                            } } icon: {
+                                IconTile(symbol: pro.unlocked ? "checkmark.seal.fill" : "sparkles", color: pro.beta ? Brand.mint : Brand.butter, filled: true)
                             }
+                            Spacer()
+                            Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
                         }
+                        .contentShape(Rectangle())
                     }
+                    .accessibilityHint(pro.unlocked ? "Shows what Pro includes" : "Opens ClipBubble Pro")
                 }
                 .listRowBackground(Brand.card)
+                .animation(.snappy, value: pro.unlocked)
 
                 // What's linked comes first: it's what you check most often.
                 if !model.hosts.isEmpty {
@@ -1201,6 +1229,18 @@ struct SettingsView: View {
             } message: {
                 Text("To also take this iPhone's access away, unlink it in ClipBubble on the computer.")
             }
+        }
+    }
+}
+
+extension SettingsView {
+    /// Under "ClipBubble Pro": what it costs, or why it's on.
+    fileprivate var proStatus: String {
+        switch pro.source {
+        case .beta?: return "On for TestFlight testers: every computer and all 7 days"
+        case .early?: return "Unlocked for early supporters. Thank you!"
+        case .purchase?: return "Unlocked. Thank you!"
+        case nil: return "Every computer and all 7 days, \(pro.price) once"
         }
     }
 }

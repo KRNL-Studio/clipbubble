@@ -15,26 +15,44 @@ private extension Clip {
 }
 
 extension Model {
+    /// Opens the editor with a soft tap, so the full-screen cover feels like it came from the finger.
+    func polish(_ image: PolishImage) {
+        guard polishing == nil else { return }
+        UIImpactFeedbackGenerator(style: .soft).impactOccurred()
+        polishing = image
+    }
+
+    /// The last Polish style, straight onto the clipboard: no editor, one tap.
     func polishAndCopy(_ image: PolishImage) {
         guard !quickPolishing else { return }
         quickPolishing = true
-        say("Polishing…", .busy)
+        let haptics = UINotificationFeedbackGenerator()
+        haptics.prepare()
+        // Stays up for as long as rendering takes; the result replaces it.
+        say("Polishing…", .busy, for: 30)
         Task {
             defer { quickPolishing = false }
             guard let png = await PolishQuickRender.png(image.url, using: PolishPreferences(defaults: Platform.defaults)) else {
+                haptics.notificationOccurred(.error)
                 say("Couldn’t polish this image", .failed)
                 return
             }
             UIPasteboard.general.setData(png, forPasteboardType: UTType.png.identifier)
+            haptics.notificationOccurred(.success)
             say("Polished image copied")
         }
     }
 
+    /// The editor's Save to History: the new picture joins the top of Recent.
     func savePolishedImage(_ png: Data) async -> Bool {
         guard await Task.detached(priority: .userInitiated, operation: {
             Inbox.savePNG(png, source: "Polish")
-        }).value != nil else { return false }
-        reload()
+        }).value != nil else {
+            UINotificationFeedbackGenerator().notificationOccurred(.error)
+            return false
+        }
+        withAnimation(.snappy) { reload() }
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
         say("Polished copy saved")
         return true
     }
@@ -59,7 +77,7 @@ struct ClipMenu: View {
             Button { model.get(clip) } label: { Label("Get from \(model.devices[clip.origin] ?? "computer")", systemImage: "icloud.and.arrow.down") }
         } else {
             if let image = clip.polishImage {
-                Button { model.polishing = image } label: { Label("Edit", systemImage: "pencil") }
+                Button { model.polish(image) } label: { Label("Edit", systemImage: "pencil") }
                 Button { model.polishAndCopy(image) } label: { Label("Polish and Copy", systemImage: "sparkles") }
                     .disabled(model.quickPolishing)
             }
@@ -89,9 +107,7 @@ struct ClipPreview: View {
     var body: some View {
         if let p = clip.imagePath, !clip.remote {
             let size = imageSize(p)
-            Color.clear.frame(width: size.width, height: size.height)
-                .overlay { Thumb(p, pixels: 900).scaledToFill() }
-                .clipped()
+            FillThumb(p).frame(width: size.width, height: size.height)
         } else if clip.kind == "text" {
             Text(clip.text.trimmingCharacters(in: .whitespacesAndNewlines))
                 .font(.body).lineLimit(18)
@@ -106,17 +122,28 @@ struct ClipPreview: View {
     }
 
     private func imageSize(_ path: String) -> CGSize {
+        guard let size = ImageInfo.pixelSize(path) else { return CGSize(width: 340, height: 260) }
+        let scale = min(340 / size.width, 420 / size.height)
+        return CGSize(width: size.width * scale, height: size.height * scale)
+    }
+}
+
+/// A picture's upright size in pixels, read from its header once and remembered, so a screen can lay out at its real
+/// shape before the pixels arrive.
+enum ImageInfo {
+    private static let sizes = NSCache<NSString, NSValue>()
+
+    static func pixelSize(_ path: String) -> CGSize? {
+        if let known = sizes.object(forKey: path as NSString) { return known.cgSizeValue }
         let options = [kCGImageSourceShouldCache: false] as CFDictionary
         guard let image = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, options),
               let properties = CGImageSourceCopyPropertiesAtIndex(image, 0, nil) as? [CFString: Any],
-              let width = properties[kCGImagePropertyPixelWidth] as? CGFloat, width > 0,
-              let height = properties[kCGImagePropertyPixelHeight] as? CGFloat, height > 0 else {
-            return CGSize(width: 340, height: 260)
-        }
-        let orientation = properties[kCGImagePropertyOrientation] as? Int ?? 1
-        let (w, h) = (5...8).contains(orientation) ? (height, width) : (width, height)
-        let scale = min(340 / w, 420 / h)
-        return CGSize(width: w * scale, height: h * scale)
+              let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue, width > 0,
+              let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue, height > 0 else { return nil }
+        let orientation = (properties[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+        let size = (5...8).contains(orientation) ? CGSize(width: height, height: width) : CGSize(width: width, height: height)
+        sizes.setObject(NSValue(cgSize: size), forKey: path as NSString)
+        return size
     }
 }
 
@@ -129,9 +156,17 @@ struct ClipDetail: View {
     private static let shownLength = 20_000
     private let item: Clip
     @State private var confirmDelete = false
+    /// Starts as the row's copy, so the screen never opens on "Item deleted"; the whole item replaces it at once.
     @State private var live: Clip?
+    /// Counting the characters of a long text is slow, so it's done once per change, not on every redraw.
+    @State private var length: Int
+    @State private var counted = false
 
-    init(clip: Clip) { item = clip }
+    init(clip: Clip) {
+        item = clip
+        _live = State(initialValue: clip)
+        _length = State(initialValue: clip.kind == "text" ? clip.text.count : 0)
+    }
 
     var body: some View {
         Group {
@@ -149,15 +184,18 @@ struct ClipDetail: View {
         .onChange(of: model.revision, initial: true) {
             live = model.clip(item.hash)
             if live == nil { confirmDelete = false }
+            // An item's text never changes, so the whole of it is counted once.
+            if !counted, let live, live.kind == "text" { length = live.text.count; counted = true }
         }
     }
 
     private func detail(_ clip: Clip) -> some View {
         let device = clip.origin.isEmpty ? "This iPhone" : model.devices[clip.origin] ?? "computer"
+        let image = clip.polishImage
         return ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 if dynamicTypeSize.isAccessibilitySize {
-                    VStack { detailActions(clip, device: device, fitsRow: false) }
+                    VStack { detailActions(clip, image: image, device: device, fitsRow: false) }
                 }
                 if let t = model.transfers[clip.hash] { TransferRow(hash: clip.hash, transfer: t).card() }
                 content(clip, device: device)
@@ -185,8 +223,8 @@ struct ClipDetail: View {
         .safeAreaInset(edge: .bottom) {
             if !dynamicTypeSize.isAccessibilitySize {
                 ViewThatFits(in: .horizontal) {
-                    HStack { detailActions(clip, device: device, fitsRow: true) }
-                    VStack { detailActions(clip, device: device, fitsRow: false) }
+                    HStack { detailActions(clip, image: image, device: device, fitsRow: true) }
+                    VStack { detailActions(clip, image: image, device: device, fitsRow: false) }
                 }
                 .padding(.horizontal).padding(.bottom, 8)
                 .background(Brand.background)
@@ -194,8 +232,7 @@ struct ClipDetail: View {
         }
     }
 
-    @ViewBuilder private func detailActions(_ clip: Clip, device: String, fitsRow: Bool) -> some View {
-        let image = clip.polishImage
+    @ViewBuilder private func detailActions(_ clip: Clip, image: PolishImage?, device: String, fitsRow: Bool) -> some View {
         Button { model.copy(clip) } label: {
             Label(clip.remote ? "Get from \(device)" : "Copy", systemImage: clip.remote ? "icloud.and.arrow.down" : "doc.on.doc")
                 .fixedSize(horizontal: fitsRow && image != nil, vertical: false)
@@ -203,19 +240,30 @@ struct ClipDetail: View {
         }
         .buttonStyle(GlowButton())
         if let image {
-            Button { model.polishing = image } label: {
+            Button { model.polish(image) } label: {
                 Label("Edit", systemImage: "pencil")
                     .fixedSize(horizontal: fitsRow, vertical: !fitsRow)
                     .frame(maxWidth: .infinity, minHeight: 44)
             }
             .buttonStyle(.bordered)
+            .buttonBorderShape(.capsule)
             Button { model.polishAndCopy(image) } label: {
-                Label("Polish and Copy", systemImage: "sparkles")
-                    .fixedSize(horizontal: fitsRow, vertical: !fitsRow)
-                    .frame(maxWidth: .infinity, minHeight: 44)
+                Label {
+                    Text("Polish and Copy")
+                } icon: {
+                    // The sparkles turn into a spinner while it renders, without the button changing size.
+                    ZStack {
+                        Image(systemName: "sparkles").opacity(model.quickPolishing ? 0 : 1)
+                        if model.quickPolishing { ProgressView().controlSize(.small) }
+                    }
+                }
+                .fixedSize(horizontal: fitsRow, vertical: !fitsRow)
+                .frame(maxWidth: .infinity, minHeight: 44)
             }
             .buttonStyle(.bordered)
+            .buttonBorderShape(.capsule)
             .disabled(model.quickPolishing)
+            .animation(.snappy, value: model.quickPolishing)
         }
     }
 
@@ -265,7 +313,7 @@ struct ClipDetail: View {
             row("When", clip.created.formatted(date: .abbreviated, time: .shortened))
             if clip.kind == "text" {
                 Divider()
-                row("Length", "\(clip.text.count) characters")
+                row("Length", length == 1 ? "1 character" : "\(length.formatted()) characters")
             }
         }
         .card(padding: 0)
@@ -299,10 +347,15 @@ struct ZoomableImage: View {
                     .aspectRatio(image.size, contentMode: .fit)
                     .accessibilityLabel("Image")
                     .accessibilityHint("Pinch to zoom. Double-tap to reset.")
+                    .transition(.opacity)
             } else {
-                Color(.tertiarySystemFill).aspectRatio(4 / 3, contentMode: .fit)
+                // Already the picture's shape, so nothing jumps when it arrives.
+                Color(.tertiarySystemFill)
+                    .aspectRatio(ImageInfo.pixelSize(path).map { $0.width / $0.height } ?? 4 / 3, contentMode: .fit)
+                    .overlay { ProgressView() }
             }
         }
+        .animation(.easeOut(duration: 0.2), value: image != nil)
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .task(id: path) {
             image = Thumbnails.cached(path, pixels: 2400)

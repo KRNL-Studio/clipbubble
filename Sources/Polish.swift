@@ -112,6 +112,29 @@ struct PolishStyle: Codable, Equatable {
 
     /// Nothing around the image at all: export is the cropped, marked-up image.
     var isPlain: Bool { background == .none && padding == 0 && frame == .none && size == .auto }
+
+    /// Just the cropped, marked-up image, with no background, frame or fixed output size.
+    static let plain = PolishStyle(background: .none, padding: 0, radius: 0, shadow: 0, frame: .none, size: .auto)
+
+    /// The style with every number finite and in a range the editor can produce, for styles read back from storage.
+    /// A corrupt or hand-edited preset can't then ask for a gigantic canvas or an invalid gradient.
+    var sanitized: PolishStyle {
+        func clamp(_ value: CGFloat, _ range: ClosedRange<CGFloat>, _ fallback: CGFloat) -> CGFloat {
+            value.isFinite ? min(max(value, range.lowerBound), range.upperBound) : fallback
+        }
+        var style = self
+        let defaults = PolishStyle()
+        style.padding = clamp(padding, 0...0.5, defaults.padding)
+        style.radius = clamp(radius, 0...0.5, defaults.radius)
+        style.shadow = clamp(shadow, 0...1, defaults.shadow)
+        switch background {
+        case .gradient(let index): style.background = .gradient(min(max(index, 0), Gradients.all.count - 1))
+        case .solid(let c):
+            style.background = .solid(RGBA(clamp(c.r, 0...1, 0), clamp(c.g, 0...1, 0), clamp(c.b, 0...1, 0), clamp(c.a, 0...1, 1)))
+        case .none, .blurred: break
+        }
+        return style
+    }
 }
 
 enum Gradients {
@@ -282,9 +305,15 @@ enum PolishRenderer {
         }
         let rect = CGRect(x: 0, y: 0, width: w, height: h)
         let size = rect.applying(transform).size
-        let space = image.colorSpace.flatMap { $0.model == .rgb ? $0 : nil } ?? CGColorSpace(name: CGColorSpace.sRGB)!
-        guard let ctx = CGContext(data: nil, width: Int(size.width), height: Int(size.height), bitsPerComponent: 8, bytesPerRow: 0,
-                                  space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        let width = Int(size.width.rounded()), height = Int(size.height.rounded())
+        let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
+        let space = image.colorSpace.flatMap { $0.model == .rgb ? $0 : nil } ?? sRGB
+        // Some embedded RGB profiles can't back an 8-bit context. Fall back to sRGB rather than failing to open.
+        func context(_ space: CGColorSpace) -> CGContext? {
+            CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                      space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        }
+        guard let ctx = context(space) ?? context(sRGB) else { return nil }
         ctx.concatenate(transform)
         ctx.draw(image, in: rect)
         return ctx.makeImage()
@@ -328,7 +357,17 @@ enum PolishRenderer {
         ctx.addPath(cardPath)
         ctx.clip()
         if L.titleBar > 0 { drawTitleBar(doc.style.frame, in: ctx, L: L) }
-        drawImage(drawMarks ? redacted : cropped, in: L.image, ctx: ctx)
+        let content = drawMarks ? redacted : cropped
+        if bounds == doc.crop {
+            drawImage(content, in: L.image, ctx: ctx)
+        } else {
+            // A fractional crop reads the whole pixels around it. Put them where the marks expect them
+            // instead of stretching them over the image, so marks and pixels line up in the live preview.
+            ctx.saveGState()
+            ctx.clip(to: L.image)
+            drawImage(content, in: MarkPainter.rectOnCanvas(bounds) { L.toCanvas($0, crop: doc.crop) }, ctx: ctx)
+            ctx.restoreGState()
+        }
         if drawMarks {
             MarkPainter.drawAnnotations(doc.marks, crop: doc.crop, layout: L, excluding: masks, in: ctx,
                                         measurementUnits: originalUnits)
@@ -371,15 +410,32 @@ enum PolishRenderer {
             // Fill the canvas, then blur: clamped first so the edges don't fade to clear.
             let k = max(L.canvas.width / img.extent.width, L.canvas.height / img.extent.height)
             let scaled = img.transformed(by: CGAffineTransform(scaleX: k, y: k))
-            let out = scaled.clampedToExtent().applyingGaussianBlur(sigma: blur).cropped(to: scaled.extent)
-            if let cg = ci.createCGImage(out, from: out.extent) {
-                let r = CGRect(x: (L.canvas.width - out.extent.width) / 2, y: (L.canvas.height - out.extent.height) / 2,
-                               width: out.extent.width, height: out.extent.height)
-                drawImage(cg, in: r, ctx: ctx)
+            let visible = blurredRegion(scaled: scaled.extent.size, canvas: L.canvas)
+            let out = scaled.clampedToExtent().applyingGaussianBlur(sigma: blur).cropped(to: visible)
+            if let cg = ci.createCGImage(out, from: visible) {
+                drawImage(cg, in: blurredPlacement(visible, scaled: scaled.extent.size, canvas: L.canvas), ctx: ctx)
             }
             ctx.setFillColor(gray: 0, alpha: 0.18)
             ctx.fill(all)
         }
+    }
+
+    /// The part of the scaled-up screenshot (Core Image coordinates, origin bottom left) that lands on the canvas.
+    /// The fill is scaled to cover the canvas on both axes, so on a mismatched aspect ratio (a wide screenshot on
+    /// a square or tall canvas) most of it hangs off the edges. Blurring and copying only what shows saves that
+    /// memory; a couple of spare pixels keep the edge resampling the same as drawing the whole image.
+    static func blurredRegion(scaled: CGSize, canvas: CGSize, margin: CGFloat = 2) -> CGRect {
+        let dx = max(0, (scaled.width - canvas.width) / 2), dy = max(0, (scaled.height - canvas.height) / 2)
+        let x0 = max(0, floor(dx) - margin), y0 = max(0, floor(dy) - margin)
+        let x1 = min(ceil(scaled.width), ceil(dx + canvas.width) + margin)
+        let y1 = min(ceil(scaled.height), ceil(dy + canvas.height) + margin)
+        return CGRect(x: x0, y: y0, width: max(0, x1 - x0), height: max(0, y1 - y0))
+    }
+
+    /// Where `region` of the scaled fill goes on the canvas (origin top left), keeping the fill centered.
+    static func blurredPlacement(_ region: CGRect, scaled: CGSize, canvas: CGSize) -> CGRect {
+        let dx = (scaled.width - canvas.width) / 2, dy = (scaled.height - canvas.height) / 2
+        return CGRect(x: region.minX - dx, y: scaled.height - region.maxY - dy, width: region.width, height: region.height)
     }
 
     private static func drawTitleBar(_ frame: PolishStyle.Frame, in ctx: CGContext, L: PolishLayout) {
@@ -417,10 +473,17 @@ enum PolishRenderer {
 
     /// A finished PNG. `retina: false` halves a 2× screenshot for a smaller file.
     static func png(_ doc: PolishDoc, retina: Bool = true, reuseRedactions: Bool = true) -> Data? {
-        guard let src = load(doc.source) else { return nil }
-        guard let img = render(doc, source: src, scale: exportScale(for: doc.style, retina: retina),
-                               reuseRedactions: reuseRedactions) else { return nil }
-        return png(img)
+        png(doc, scale: exportScale(for: doc.style, retina: retina), reuseRedactions: reuseRedactions)
+    }
+
+    /// A finished PNG at an explicit scale, for exports that have to fit a memory budget.
+    static func png(_ doc: PolishDoc, scale: CGFloat, reuseRedactions: Bool = true) -> Data? {
+        // Let the decoded source go before encoding, so both full-size bitmaps aren't held through the PNG write.
+        let rendered: CGImage? = {
+            guard let src = load(doc.source) else { return nil }
+            return render(doc, source: src, scale: scale, reuseRedactions: reuseRedactions)
+        }()
+        return rendered.flatMap { png($0) }
     }
 
     static func png(_ img: CGImage) -> Data? {

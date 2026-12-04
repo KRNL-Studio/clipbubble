@@ -237,6 +237,7 @@ func polishTests() {
     let secrets: [String] = [
         "sk-" + "ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz012345",
         "sk_" + "live_4eC39HqLyjWDarjtT1zdp7dc",
+        "sk " + "live 4eC39HqLyjWDarjtT1zdp7dc",
         "ghp" + "_16C7e42F292c6912E7710c838347Ae178B4a",
         "git" + "hub_pat_11ABCDEFG0123456789_abcdefghijklmnop",
         "AKI" + "AIOSFODNN7EXAMPLE",

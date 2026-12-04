@@ -144,11 +144,22 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
     var acceptsInput = true {
         didSet {
             guard acceptsInput != oldValue else { return }
-            if acceptsInput, window != nil {
-                becomeFirstResponder()
-            } else {
+            if !acceptsInput {
                 stopDrag(cancelled: true)
-                resignFirstResponder()
+            }
+            syncFirstResponder()
+        }
+    }
+
+    private func syncFirstResponder() {
+        // Never mutate the responder chain synchronously inside SwiftUI's updateUIView pass:
+        // resigning while a sheet presentation is starting can stall the main thread.
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if self.acceptsInput, self.window != nil {
+                if !self.isFirstResponder { self.becomeFirstResponder() }
+            } else if self.isFirstResponder {
+                self.resignFirstResponder()
             }
         }
     }
@@ -304,7 +315,7 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
     override func didMoveToWindow() {
         super.didMoveToWindow()
         if window != nil {
-            if acceptsInput { becomeFirstResponder() }
+            if acceptsInput { syncFirstResponder() }
             if showsStylePreview {
                 requestStylePreview()
             } else {

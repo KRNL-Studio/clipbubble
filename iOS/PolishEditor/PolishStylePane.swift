@@ -260,9 +260,10 @@ struct PolishStylePane: View {
 
     private func slider(_ title: String, key: WritableKeyPath<PolishStyle, CGFloat>,
                         range: ClosedRange<CGFloat>) -> some View {
-        let value = session.doc.style[keyPath: key]
+        let value = Double(session.doc.style[keyPath: key]).formatted(.percent.precision(.fractionLength(0)))
         return VStack(alignment: .leading) {
-            LabeledContent(title, value: Double(value).formatted(.percent.precision(.fractionLength(0))))
+            LabeledContent(title, value: value)
+                .accessibilityHidden(true)
             Slider(value: style(key), in: range) { Text(title) } onEditingChanged: { editing in
                 if editing {
                     beforeSlider = session.doc
@@ -270,6 +271,7 @@ struct PolishStylePane: View {
                     finishSlider()
                 }
             }
+            .accessibilityValue(value)
             .frame(minHeight: 44)
         }
     }

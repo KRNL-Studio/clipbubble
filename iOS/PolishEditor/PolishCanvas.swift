@@ -4,6 +4,7 @@ import UIKit
 struct PolishCanvas: UIViewRepresentable {
     @ObservedObject var session: PolishSession
     let acceptsInput: Bool
+    var showsStylePreview = false
     let copy: () -> Void
     let save: () -> Void
     let close: () -> Void
@@ -14,6 +15,7 @@ struct PolishCanvas: UIViewRepresentable {
         view.onSave = save
         view.onClose = close
         view.acceptsInput = acceptsInput
+        view.showsStylePreview = showsStylePreview
         view.update()
     }
 }
@@ -76,6 +78,17 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
     private var pinchCenter: CGPoint?
     private var baseDoc: PolishDoc?
     private var baseImage: CGImage?
+    private var stylePreview: (doc: PolishDoc, image: CGImage?)?
+    private var styleRender: Task<Void, Never>?
+    var showsStylePreview = false {
+        didSet {
+            if oldValue && !showsStylePreview {
+                styleRender?.cancel()
+                styleRender = nil
+                stylePreview = nil
+            }
+        }
+    }
 
     init(session: PolishSession) {
         self.session = session
@@ -116,6 +129,7 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
     func update() {
         if let lastTool, (lastTool == .crop) != (session.tool == .crop) { fitCanvas() }
         lastTool = session.tool
+        requestStylePreview()
         refreshAccessibility()
         setNeedsDisplay()
     }
@@ -138,6 +152,22 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
     override func draw(_ rect: CGRect) {
         guard let context = UIGraphicsGetCurrentContext() else { return }
         let geometry = geometry
+        if showsStylePreview {
+            if let stylePreview, let preview = stylePreview.image,
+               stylePreview.doc.crop == session.doc.crop, stylePreview.doc.marks == session.doc.marks {
+                let width = CGFloat(preview.width), height = CGFloat(preview.height)
+                let available = bounds.insetBy(dx: 14, dy: 18)
+                let scale = min(available.width / width, available.height / height)
+                if scale > 0 {
+                    let imageRect = CGRect(x: bounds.midX - width * scale / 2, y: bounds.midY - height * scale / 2,
+                                           width: width * scale, height: height * scale)
+                    PolishRenderer.drawImage(preview, in: imageRect, ctx: context)
+                }
+            } else if baseDoc == backgroundDocument(for: geometry.doc) {
+                drawCanvas(geometry, in: context)
+            }
+            return
+        }
         drawCanvas(geometry, in: context)
         if session.tool == .crop {
             drawCrop(geometry, in: context)
@@ -145,6 +175,30 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
             drawSelection(mark, geometry, in: context)
         }
         if let point = magnifyAt { drawLoupe(at: point, geometry, in: context) }
+    }
+
+    /// Render at most one style preview at a time, then catch up to the latest slider value.
+    private func requestStylePreview() {
+        guard showsStylePreview, styleRender == nil, stylePreview?.doc != session.doc else { return }
+        let doc = session.doc, source = session.input.preview
+        let size = PolishLayout(doc: doc).canvas
+        let scale = min(1, 960 / max(size.width, size.height))
+        styleRender = Task { [weak self] in
+            let image = await Task.detached(priority: .userInitiated) {
+                autoreleasepool { PolishRenderer.render(doc, source: source, scale: scale) }
+            }.value
+            guard let self, !Task.isCancelled else { return }
+            stylePreview = (doc, image)
+            styleRender = nil
+            setNeedsDisplay()
+            requestStylePreview()
+        }
+    }
+
+    private func backgroundDocument(for doc: PolishDoc) -> PolishDoc {
+        var base = doc
+        base.marks = doc.style.background == .blurred ? doc.marks.filter { $0.kind == .redact } : []
+        return base
     }
 
     private func drawCanvas(_ g: Geometry, in context: CGContext) {
@@ -158,8 +212,7 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
             return
         }
 
-        var base = g.doc
-        base.marks = base.style.background == .blurred ? base.marks.filter { $0.kind == .redact } : []
+        let base = backgroundDocument(for: g.doc)
         if baseDoc != base {
             baseImage = PolishRenderer.render(base, source: session.input.preview, marks: false)
             baseDoc = base

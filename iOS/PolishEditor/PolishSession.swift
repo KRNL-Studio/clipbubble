@@ -120,8 +120,6 @@ struct PolishInk: Codable, Equatable {
     var fill: Mark.Fill = .stroke
     var pill = false
     var doubleHead = false
-
-
 }
 
 @MainActor

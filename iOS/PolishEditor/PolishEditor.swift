@@ -66,10 +66,12 @@ private struct PolishWorkspace: View {
                 PolishCanvas(session: session,
                              acceptsInput: !working && !showingInspector && !showingStyle && session.textRequest == nil
                                 && sharing == nil && !showingExport && !discard && error == nil,
+                             showsStylePreview: showingStyle,
                              copy: { export(.copy) },
                              save: { export(saveToHistory == nil ? .photos : .history) }, close: cancel)
                     .padding(.bottom, showingStyle ? geometry.size.height * 0.52 : 0)
             }
+            .animation(.easeInOut(duration: 0.24), value: showingStyle)
                 .background(Color(uiColor: .secondarySystemBackground))
                 .clipped()
                 .overlay {

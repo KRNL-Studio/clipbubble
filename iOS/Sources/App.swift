@@ -34,7 +34,7 @@ struct ClipBubbleApp: App {
                     guard phase != .inactive else { return }
                     model.setForeground(phase == .active)
                     model.heartbeat(phase == .active)
-                    SyncEngine.shared.suspend(phase == .background)
+                    if !Platform.syncDisabled { SyncEngine.shared.suspend(phase == .background) }
                     if phase == .active { model.refreshSharedHistory() }
                 }
         }
@@ -162,6 +162,10 @@ final class Model: ObservableObject {
             return
         }
         #endif
+        if Platform.syncDisabled {
+            reload()
+            return
+        }
         let engine = SyncEngine.shared
         engine.onReceived = { [weak self] in self?.reloadSoon() }
         engine.onStatus = { [weak self] in self?.statuses = engine.statuses; self?.reloadSoon() }
@@ -199,6 +203,7 @@ final class Model: ObservableObject {
     func refreshSharedHistory() {
         // Coming back calls this twice (the scene and the app both wake); one read covers both.
         reloadSoon()
+        guard !Platform.syncDisabled else { return }
         ShareSync.refresh()
         DispatchQueue.global(qos: .utility).async { ShareOutbox.recover() }
     }
@@ -209,7 +214,7 @@ final class Model: ObservableObject {
     }
 
     private func updateDiscovery() {
-        if inForeground && !demo && (showingLinkSheet || !DirectPeers.all.isEmpty) {
+        if inForeground && !demo && !Platform.syncDisabled && (showingLinkSheet || !DirectPeers.all.isEmpty) {
             if browser == nil { browser = Pairing.browseNearby { [weak self] in self?.nearby = $0 } }
         } else {
             browser?.stop()

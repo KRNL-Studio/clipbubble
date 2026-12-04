@@ -1187,18 +1187,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var displays: () -> [Display] = { Display.real }
     var pointer: () -> NSPoint = { NSEvent.mouseLocation }
 
+    static let reopenNotification = Notification.Name("studio.krnl.clipbubble.reopen")
+
+    /// Decide whether startup should pop open a window and take focus.
+    /// ClipBubble is a floating-bubble accessory app: returning users (`!needsSetup`) stay quietly in the
+    /// background as the bubble only (even on `open -g` or login launch), and open the window on demand via
+    /// the bubble menu or reopening the app. First-run onboarding opens only on a normal interactive launch.
+    static func shouldOpenWindowOnLaunch(needsSetup: Bool, isOpenApplicationEvent: Bool,
+                                         isLoginItem: Bool, isHidden: Bool,
+                                         arguments: [String]) -> Bool {
+        guard needsSetup, isOpenApplicationEvent, !isLoginItem, !isHidden,
+              !arguments.contains(Updater.relaunchArgument),
+              !arguments.contains("--background") else { return false }
+        return true
+    }
+
     func applicationDidFinishLaunching(_ n: Notification) {
         let launch = NSAppleEventManager.shared().currentAppleEvent
         setUpWindows()
         startServices()
-        guard launch?.eventClass == AEEventClass(kCoreEventClass), launch?.eventID == AEEventID(kAEOpenApplication),
-              launch?.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue != OSType(keyAELaunchedAsLogInItem),
-              launch?.paramDescriptor(forKeyword: AEKeyword(keyAELaunchedAsLogInItem)) == nil,
-              !CommandLine.arguments.contains(Updater.relaunchArgument) else { return }
+        DistributedNotificationCenter.default().addObserver(forName: Self.reopenNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.openAppWindow() }
+        }
+        let isOpenEvent = launch?.eventClass == AEEventClass(kCoreEventClass)
+            && launch?.eventID == AEEventID(kAEOpenApplication)
+        let isLoginItem = launch?.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue == OSType(keyAELaunchedAsLogInItem)
+            || launch?.paramDescriptor(forKeyword: AEKeyword(keyAELaunchedAsLogInItem)) != nil
+        let args = CommandLine.arguments
         DispatchQueue.main.async { [weak self] in
             // Launch Services can hide the app just after it finishes launching.
-            guard let self, !NSApp.isHidden, !NSRunningApplication.current.isHidden, self.appWindow.window == nil else { return }
-            self.appWindow.show(.history)
+            guard let self, self.appWindow.window == nil else { return }
+            let hidden = NSApp.isHidden || NSRunningApplication.current.isHidden
+            guard Self.shouldOpenWindowOnLaunch(needsSetup: self.appWindow.onboarding.needsSetup,
+                                                isOpenApplicationEvent: isOpenEvent,
+                                                isLoginItem: isLoginItem,
+                                                isHidden: hidden,
+                                                arguments: args) else { return }
+            self.appWindow.showSetup()
         }
     }
 
@@ -1209,10 +1234,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidBecomeActive(_ n: Notification) {
         syncScreenshotThumbnail()
-        guard let window = appWindow?.window, window.isVisible, !window.isMiniaturized else { return }
-        screenshots?.retryIfPaused()
-        downloads?.retryIfPaused()
-        backfillWatchedFolders()
+        if let window = appWindow?.window, window.isVisible, !window.isMiniaturized {
+            screenshots?.retryIfPaused()
+            downloads?.retryIfPaused()
+            backfillWatchedFolders()
+            return
+        }
+        // An accessory app with no visible window or modal must never stay frontmost eating keystrokes with beeps.
+        guard !Presence.showing, appWindow?.isConfirmingDirectPair != true,
+              NSApp.modalWindow == nil, panel?.isKeyWindow != true else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, NSApp.isActive, !Presence.showing, self.appWindow?.isConfirmingDirectPair != true,
+                  NSApp.modalWindow == nil, self.panel?.isKeyWindow != true else { return }
+            NSApp.deactivate()
+        }
     }
 
     /// The bubble, panel and peek. Tests stop here, so they start no capture, sync or global shortcuts, and pass

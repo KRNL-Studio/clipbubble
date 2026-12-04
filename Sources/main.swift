@@ -4,7 +4,7 @@ import AppKit
 signal(SIGPIPE, SIG_IGN)
 
 // A typo'd or newer option shouldn't open a second bubble next to the running one.
-let options = ["--peer", "--peer-stdio", "--pair", "--status", "--update", "--mcp"]
+let options = ["--peer", "--peer-stdio", "--pair", "--status", "--update", "--mcp", "--background"]
 if let unknown = CommandLine.arguments.dropFirst().first(where: { $0.hasPrefix("--") && !options.contains($0) }) {
     print("ClipBubble: unknown option \(unknown). Options: \(options.joined(separator: ", "))")
     exit(2)
@@ -47,11 +47,10 @@ if CommandLine.arguments.contains("--mcp") {
 
 do {
     guard let lock = try GUIInstanceLock() else {
-        let bundleID = Bundle.main.bundleIdentifier ?? "studio.krnl.clipbubble"
-        let pid = ProcessInfo.processInfo.processIdentifier
-        // macOS 14 and later ignore the old activateIgnoringOtherApps flag.
-        NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
-            .first { $0.processIdentifier != pid }?.activate(options: [])
+        if !CommandLine.arguments.contains("--background") {
+            // Ask the running instance to open its window rather than blindly activating a windowless accessory app.
+            DistributedNotificationCenter.default().postNotificationName(AppDelegate.reopenNotification, object: nil, userInfo: nil, deliverImmediately: true)
+        }
         exit(0)
     }
     withExtendedLifetime(lock) {

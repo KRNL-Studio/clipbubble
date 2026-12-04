@@ -17,6 +17,10 @@ struct ClipBubbleApp: App {
         WindowGroup {
             HistoryView().environmentObject(model)
                 .tint(Brand.tint)
+                .fullScreenCover(item: $model.polishing) { image in
+                    PolishEditor(url: image.url, saveToHistory: model.savePolishedImage)
+                        .tint(Brand.tint)
+                }
                 .onOpenURL { model.open($0) }
                 // Set on the window, not with preferredColorScheme, which leaves sheets behind and doesn't switch back to System.
                 .onChange(of: appearance, initial: true) {
@@ -106,6 +110,7 @@ final class Model: ObservableObject {
     @Published private(set) var transfers: [String: Transfer] = [:]
     @Published private var toast: Line?
     @Published var showingLinkSheet = false { didSet { updateDiscovery() } }
+    @Published var polishing: PolishImage?
     @Published private(set) var nearby: [DiscoveredPeer] = []
     @Published private(set) var verification: Verification?
     /// The upgrade screen, when something free ClipBubble doesn't do was asked for.

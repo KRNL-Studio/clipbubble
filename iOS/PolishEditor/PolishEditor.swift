@@ -61,6 +61,7 @@ private struct PolishWorkspace: View {
     var body: some View {
         VStack(spacing: 0) {
             toolbar
+                .disabled(showingStyle)
             Divider()
             GeometryReader { geometry in
                 PolishCanvas(session: session,
@@ -83,6 +84,7 @@ private struct PolishWorkspace: View {
                 }
             Divider()
             tools
+                .disabled(showingStyle)
         }
         .background(Color(uiColor: .systemBackground))
         .disabled(working)
@@ -101,6 +103,8 @@ private struct PolishWorkspace: View {
             PolishStylePane(session: session)
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
+                .presentationContentInteraction(.scrolls)
+                .presentationBackgroundInteraction(.enabled(upThrough: .medium))
         }
         .sheet(item: $sharing) { file in
             PolishShareSheet(file: file)

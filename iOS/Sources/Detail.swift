@@ -1,6 +1,29 @@
 import ImageIO
 import SwiftUI
 
+struct PolishImage: Identifiable {
+    let url: URL
+    var id: URL { url }
+}
+
+private extension Clip {
+    var polishImage: PolishImage? {
+        guard !remote, let imagePath, FileManager.default.isReadableFile(atPath: imagePath) else { return nil }
+        return PolishImage(url: URL(fileURLWithPath: imagePath))
+    }
+}
+
+extension Model {
+    func savePolishedImage(_ png: Data) async -> Bool {
+        guard await Task.detached(priority: .userInitiated, operation: {
+            Inbox.image(png, source: "Polish")
+        }).value != nil else { return false }
+        reload()
+        say("Polished copy saved")
+        return true
+    }
+}
+
 extension View {
     /// Long-press: a large preview of the whole item, with Open first in the menu. A tap stays Copy.
     func clipMenu(_ clip: Clip, open: @escaping () -> Void) -> some View {
@@ -19,6 +42,9 @@ struct ClipMenu: View {
         if clip.remote {
             Button { model.get(clip) } label: { Label("Get from \(model.devices[clip.origin] ?? "computer")", systemImage: "icloud.and.arrow.down") }
         } else {
+            if let image = clip.polishImage {
+                Button { model.polishing = image } label: { Label("Edit", systemImage: "pencil") }
+            }
             ClipShare(clip: clip)
         }
         Button(role: .destructive) { model.delete(clip) } label: { Label("Delete", systemImage: "trash") }
@@ -135,12 +161,28 @@ struct ClipDetail: View {
             Button("Delete", role: .destructive) { model.delete(clip); dismiss() }
         }
         .safeAreaInset(edge: .bottom) {
-            Button { model.copy(clip) } label: {
-                Label(clip.remote ? "Get from \(device)" : "Copy", systemImage: clip.remote ? "icloud.and.arrow.down" : "doc.on.doc")
-                    .frame(maxWidth: .infinity)
+            ViewThatFits(in: .horizontal) {
+                HStack { detailActions(clip, device: device) }
+                VStack { detailActions(clip, device: device) }
             }
-            .buttonStyle(GlowButton())
             .padding(.horizontal).padding(.bottom, 8)
+        }
+    }
+
+    @ViewBuilder private func detailActions(_ clip: Clip, device: String) -> some View {
+        Button { model.copy(clip) } label: {
+            Label(clip.remote ? "Get from \(device)" : "Copy", systemImage: clip.remote ? "icloud.and.arrow.down" : "doc.on.doc")
+                .fixedSize(horizontal: true, vertical: false)
+                .frame(maxWidth: .infinity, minHeight: 44)
+        }
+        .buttonStyle(GlowButton())
+        if let image = clip.polishImage {
+            Button { model.polishing = image } label: {
+                Label("Edit", systemImage: "pencil")
+                    .fixedSize(horizontal: true, vertical: false)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+            }
+            .buttonStyle(.bordered)
         }
     }
 

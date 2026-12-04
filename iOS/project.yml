@@ -50,6 +50,7 @@ targets:
     templates: [Synced]
     sources:
       - Sources
+      - PolishEditor
       - ../Sources/Polish.swift
       - ../Sources/Marks.swift
       - ../Sources/Redact.swift
@@ -69,6 +70,7 @@ targets:
         NSLocalNetworkUsageDescription: ClipBubble finds nearby computers and syncs your clipboard over a direct, encrypted connection.
         NSBonjourServices: ["_clipbubble._tcp"]
         NSCameraUsageDescription: To scan the code your computer shows when you link this iPhone.
+        NSPhotoLibraryAddUsageDescription: Save the polished image you choose to Photos.
         CFBundleURLTypes:
           - CFBundleURLName: studio.krnl.clipbubble
             CFBundleURLSchemes: [clipbubble]

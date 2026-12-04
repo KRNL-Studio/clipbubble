@@ -125,10 +125,19 @@ final class PolishActionViewController: UIViewController {
         finished = true
         loadTask?.cancel()
         loadTask = nil
-        // Tear down the editor view before releasing the staged file so its session and preview images drop immediately.
-        state.phase = .closed
-        input = nil
-        extensionContext?.completeRequest(returningItems: nil)
+        // Dismiss with the editor still on screen: blanking it first faded the sheet to an empty background as it
+        // slid away. Once the host has taken the sheet down, drop the editor, then the staged file it read from.
+        let teardown: @MainActor () -> Void = { [weak self] in
+            guard let self else { return }
+            var quiet = Transaction()
+            quiet.disablesAnimations = true
+            withTransaction(quiet) { self.state.phase = .closed }
+            self.input = nil
+        }
+        guard let context = extensionContext else { return teardown() }
+        context.completeRequest(returningItems: nil) { _ in
+            DispatchQueue.main.async { MainActor.assumeIsolated { teardown() } }
+        }
     }
 }
 

@@ -353,6 +353,7 @@ private struct ShotCardView: View {
                         }
                     }
                         .font(.system(size: 12.5, weight: .semibold))
+                        .lineLimit(1).minimumScaleFactor(0.85)
                         .contentTransition(.symbolEffect(.replace))
                         .frame(maxWidth: .infinity).frame(height: 30)
                         .background(LinearGradient(colors: [Color(red: 0.42, green: 0.36, blue: 0.98), Color(red: 0.84, green: 0.43, blue: 0.99)],
@@ -376,6 +377,7 @@ private struct ShotCardView: View {
                 Button(action: state.copy) {
                     Label(state.copyLabel, systemImage: state.copyIcon)
                         .font(.system(size: 12.5, weight: .medium))
+                        .lineLimit(1).minimumScaleFactor(0.85)
                         .contentTransition(.symbolEffect(.replace))
                         .frame(width: state.polished == nil ? 92 : 112, height: 30)
                 }

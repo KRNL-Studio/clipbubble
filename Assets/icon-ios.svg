@@ -1,11 +1,93 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
-<defs><linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#EEF6FF"/><stop offset="1" stop-color="#D2E5FA"/></linearGradient><mask id="gap"><rect width="1024" height="1024" fill="#fff"/><circle cx="440" cy="584" r="304" fill="#000"/></mask></defs>
-<rect width="1024" height="1024" fill="url(#bg)"/>
-<circle cx="584" cy="424" r="236" fill="none" stroke="#8EC5FF" stroke-width="64" mask="url(#gap)"/>
-<circle cx="440" cy="584" r="268" fill="#8EC5FF"/>
-<rect x="338" y="498" width="70" height="122" rx="35" fill="#17212E"/>
-<rect x="472" y="498" width="70" height="122" rx="35" fill="#17212E"/>
-<circle cx="360" cy="527" r="14" fill="#8EC5FF"/>
-<circle cx="494" cy="527" r="14" fill="#8EC5FF"/>
-<path d="M 380 690 Q 440 752 500 690" fill="none" stroke="#17212E" stroke-width="34" stroke-linecap="round"/>
+<defs>
+    <linearGradient id="bg" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop offset="0" stop-color="#6CC8FF"/>
+      <stop offset="0.45" stop-color="#2E8CF3"/>
+      <stop offset="1" stop-color="#1D46C4"/>
+    </linearGradient>
+    <radialGradient id="sky" cx="0.18" cy="0.08" r="0.75">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.45"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="peri" cx="0.95" cy="0.98" r="0.7">
+      <stop offset="0" stop-color="#7C63FF" stop-opacity="0.55"/>
+      <stop offset="1" stop-color="#7C63FF" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <rect width="1024" height="1024" fill="url(#bg)"/>
+  <rect width="1024" height="1024" fill="url(#peri)"/>
+  <rect width="1024" height="1024" fill="url(#sky)"/>
+
+  <defs>
+    <radialGradient id="frontBody" cx="0.40" cy="0.34" r="0.74" fx="0.33" fy="0.25">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="0.16" stop-color="#E6F4FF"/>
+      <stop offset="0.48" stop-color="#A9D7FF"/>
+      <stop offset="0.80" stop-color="#5EACF8"/>
+      <stop offset="1" stop-color="#2F74E0"/>
+    </radialGradient>
+    <radialGradient id="backBody" cx="0.42" cy="0.36" r="0.72" fx="0.34" fy="0.26">
+      <stop offset="0" stop-color="#F4F3FF" stop-opacity="0.70"/>
+      <stop offset="0.45" stop-color="#B9C1FF" stop-opacity="0.42"/>
+      <stop offset="0.85" stop-color="#8E92FF" stop-opacity="0.62"/>
+      <stop offset="1" stop-color="#6C66F2" stop-opacity="0.92"/>
+    </radialGradient>
+    <linearGradient id="backRim" x1="0.15" y1="0.1" x2="0.85" y2="0.9">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.95"/>
+      <stop offset="0.5" stop-color="#FFFFFF" stop-opacity="0.15"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0.55"/>
+    </linearGradient>
+    <linearGradient id="gloss" x1="0" y1="0" x2="0.35" y2="1">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.95"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="eye" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2A4373"/>
+      <stop offset="0.55" stop-color="#0C1733"/>
+      <stop offset="1" stop-color="#0C1733"/>
+    </linearGradient>
+    <filter id="blur40" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="40"/></filter>
+    <filter id="blur22" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="22"/></filter>
+    <filter id="blur10" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="10"/></filter>
+    <filter id="blur5" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="5"/></filter>
+    <filter id="blur2" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="2"/></filter>
+    <clipPath id="clipFront"><circle cx="446" cy="598" r="268"/></clipPath>
+    <clipPath id="clipBack"><circle cx="686" cy="360" r="204"/></clipPath>
+    <mask id="frontBounce"><rect width="1024" height="1024" fill="#000"/>
+      <circle cx="446" cy="598" r="268" fill="#fff"/>
+      <circle cx="419.2" cy="565.84" r="259.96" fill="#000"/></mask>
+    <mask id="frontRimLight"><rect width="1024" height="1024" fill="#000"/>
+      <circle cx="446" cy="598" r="268" fill="#fff"/>
+      <circle cx="455.38" cy="610.06" r="263.98" fill="#000"/></mask>
+    <mask id="backCrescent"><rect width="1024" height="1024" fill="#000"/>
+      <circle cx="686" cy="360" r="204" fill="#fff"/>
+      <circle cx="700.28" cy="376.32" r="196.85999999999999" fill="#000"/></mask>
+  </defs>
+<circle cx="694" cy="382" r="204" fill="#041135" opacity="0.23" filter="url(#blur22)"/>
+<circle cx="686" cy="360" r="204" fill="url(#backBody)"/>
+<g clip-path="url(#clipBack)"><circle cx="686" cy="360" r="204" fill="none" stroke="#FFFFFF" stroke-opacity="0.65" stroke-width="30" filter="url(#blur10)"/></g>
+<circle cx="686" cy="360" r="204" fill="#FFFFFF" opacity="0.85" mask="url(#backCrescent)"/>
+<ellipse cx="612.56" cy="266.15999999999997" rx="69.36" ry="30.599999999999998" transform="rotate(-38 612.56 266.15999999999997)" fill="url(#gloss)" opacity="0.75"/>
+<circle cx="686" cy="360" r="202.5" fill="none" stroke="url(#backRim)" stroke-width="3"/>
+<g clip-path="url(#clipBack)"><circle cx="476" cy="592" r="282" fill="#041135" opacity="0.19" filter="url(#blur22)"/></g>
+<circle cx="458" cy="628" r="262.64" fill="#041135" opacity="0.42" filter="url(#blur40)"/>
+<ellipse cx="456" cy="847.24" rx="166.16" ry="29.48" fill="#041135" opacity="0.25" filter="url(#blur22)"/>
+<circle cx="446" cy="598" r="268" fill="url(#frontBody)"/>
+<g clip-path="url(#clipFront)"><ellipse cx="478.15999999999997" cy="745.4" rx="174.20000000000002" ry="101.84" fill="#E6F4FF" opacity="0.28" filter="url(#blur40)"/></g>
+<g filter="url(#blur5)"><circle cx="446" cy="598" r="268" fill="#C9F1FF" opacity="0.75" mask="url(#frontBounce)"/></g>
+<circle cx="446" cy="598" r="268" fill="#FFFFFF" opacity="0.65" mask="url(#frontRimLight)"/>
+<ellipse cx="338.8" cy="464.0" rx="96.47999999999999" ry="42.88" transform="rotate(-36 338.8 464.0)" fill="url(#gloss)" opacity="0.9"/>
+<circle cx="258.4" cy="571.2" r="9.38" fill="#FFFFFF" opacity="0.9"/>
+<ellipse cx="336.12" cy="667.6800000000001" rx="34.84" ry="20.099999999999998" fill="#FF8FB3" opacity="0.42" filter="url(#blur10)"/>
+<ellipse cx="588.04" cy="667.6800000000001" rx="34.84" ry="20.099999999999998" fill="#FF8FB3" opacity="0.42" filter="url(#blur10)"/>
+<ellipse cx="389.71999999999997" cy="600.6800000000001" rx="30.016000000000002" ry="40.736" fill="url(#eye)"/>
+<path d="M 371.11008 619.4185600000001 Q 389.71999999999997 635.7129600000001 408.32991999999996 619.4185600000001" fill="none" stroke="#A9D7FF" stroke-opacity="0.55" stroke-width="6.6035200000000005" stroke-linecap="round"/>
+<circle cx="380.7152" cy="583.5708800000001" r="12.006400000000001" fill="#FFFFFF"/>
+<circle cx="400.52576" cy="607.19776" r="4.802560000000001" fill="#FFFFFF" opacity="0.85"/>
+<ellipse cx="534.4399999999999" cy="600.6800000000001" rx="30.016000000000002" ry="40.736" fill="url(#eye)"/>
+<path d="M 515.83008 619.4185600000001 Q 534.4399999999999 635.7129600000001 553.0499199999999 619.4185600000001" fill="none" stroke="#A9D7FF" stroke-opacity="0.55" stroke-width="6.6035200000000005" stroke-linecap="round"/>
+<circle cx="525.4351999999999" cy="583.5708800000001" r="12.006400000000001" fill="#FFFFFF"/>
+<circle cx="545.2457599999999" cy="607.19776" r="4.802560000000001" fill="#FFFFFF" opacity="0.85"/>
+<path d="M 403.12 681.08 Q 462.08 740.0400000000001 521.04 681.08" fill="none" stroke="#132447" stroke-width="21.44" stroke-linecap="round"/>
 </svg>

@@ -224,11 +224,15 @@ struct BlobFace: View {
         }
         .animation(.spring(response: 0.18, dampingFraction: 0.7), value: mood)
         .task {
+            // A quick close and a slightly slower open reads as a real blink; now and then it blinks twice.
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(Double.random(in: 2.5...5.5)))
-                blink = true
-                try? await Task.sleep(for: .milliseconds(110))
-                blink = false
+                do { try await Task.sleep(for: .seconds(Double.random(in: 2.5...5.5))) } catch { return }
+                for _ in 0..<(Int.random(in: 0..<6) == 0 ? 2 : 1) {
+                    withAnimation(.easeIn(duration: 0.06)) { blink = true }
+                    do { try await Task.sleep(for: .milliseconds(90)) } catch { return }
+                    withAnimation(.easeOut(duration: 0.1)) { blink = false }
+                    do { try await Task.sleep(for: .milliseconds(140)) } catch { return }
+                }
             }
         }
     }
@@ -282,8 +286,18 @@ struct AnimatedImage: NSViewRepresentable {
     let url: URL
     let playing: Bool
     private static var cache: [URL: NSImage] = [:]
+    /// Files that didn't load, so a broken mascot isn't read from disk again on every hover.
+    private static var missing: Set<URL> = []
 
-    static func clearCache() { cache.removeAll() }
+    static func clearCache() { cache.removeAll(); missing.removeAll() }
+
+    private static func image(_ url: URL) -> NSImage? {
+        if let hit = cache[url] { return hit }
+        guard !missing.contains(url) else { return nil }
+        guard let img = NSImage(contentsOf: url) else { missing.insert(url); return nil }
+        cache[url] = img
+        return img
+    }
 
     func makeNSView(context: Context) -> NSImageView {
         let v = NSImageView()
@@ -294,9 +308,8 @@ struct AnimatedImage: NSViewRepresentable {
     }
 
     func updateNSView(_ v: NSImageView, context: Context) {
-        let img = Self.cache[url] ?? NSImage(contentsOf: url)
-        Self.cache[url] = img
+        let img = Self.image(url)
         if v.image !== img { v.image = img }
-        v.animates = playing
+        if v.animates != playing { v.animates = playing }
     }
 }

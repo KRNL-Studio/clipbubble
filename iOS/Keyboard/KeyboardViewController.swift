@@ -94,6 +94,9 @@ final class KeyboardModel: ObservableObject {
     struct Note: Equatable {
         var text: String
         var ok = true
+        /// Each flash is its own note, so the same message twice in a row gets its full time on screen instead of
+        /// being cleared by the first one's timer.
+        var id = UUID()
     }
 
     static func height(compact: Bool) -> CGFloat { compact ? 216 : 296 }
@@ -684,6 +687,9 @@ private struct KeyCap<Label: View>: View {
 
     @State private var pressed = false
     @State private var repeater: Task<Void, Never>?
+    /// True while a finger is down. A touch the system takes away (a swipe from the edge, the keyboard closing)
+    /// never reaches onEnded, but this resets, so a held delete key can't keep deleting after it's let go.
+    @GestureState private var touching = false
 
     init(kind: Kind, slot: CGFloat?, visual: CGFloat? = nil, align: Alignment = .center, height: CGFloat,
          popup: String? = nil, selected: Bool = false, onDown: (() -> Void)? = nil, onUp: (() -> Void)? = nil,
@@ -733,6 +739,7 @@ private struct KeyCap<Label: View>: View {
         .contentShape(Rectangle())
         .gesture(
             DragGesture(minimumDistance: 0)
+                .updating($touching) { _, state, _ in state = true }
                 .onChanged { _ in
                     guard !pressed else { return }
                     pressed = true
@@ -747,7 +754,17 @@ private struct KeyCap<Label: View>: View {
                 }
         )
         .zIndex(pressed ? 1 : 0)
-        .onDisappear { repeater?.cancel() }
+        .onChange(of: touching) { _, down in
+            guard !down, pressed else { return }
+            pressed = false
+            repeater?.cancel()
+            repeater = nil
+        }
+        .onDisappear {
+            pressed = false
+            repeater?.cancel()
+            repeater = nil
+        }
         .accessibilityElement(children: .ignore)
         .accessibilityAddTraits(.isButton)
         .accessibilityAction { onDown?(); onUp?() }

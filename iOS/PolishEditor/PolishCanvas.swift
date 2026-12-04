@@ -6,6 +6,9 @@ struct PolishCanvas: UIViewRepresentable {
     @ObservedObject var session: PolishSession
     let acceptsInput: Bool
     var showsStylePreview = false
+    /// Room the Style sheet takes at the bottom. The canvas recenters inside the rest with its own spring, so the
+    /// view never changes size mid-animation (which stretched its drawing for a frame or two).
+    var bottomInset: CGFloat = 0
     let copy: () -> Void
     let save: () -> Void
     let close: () -> Void
@@ -19,6 +22,7 @@ struct PolishCanvas: UIViewRepresentable {
         view.onPrivacyAction = privacyAction
         view.acceptsInput = acceptsInput
         view.showsStylePreview = showsStylePreview
+        view.bottomInset = bottomInset
         view.update()
     }
 }
@@ -158,6 +162,31 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
     private var isPanning = false
     private var isCameraGestureActive: Bool { isPinching || isPanning }
 
+    // Stage inset (the Style sheet's footprint), eased on the display link.
+    private var currentBottomInset: CGFloat = 0
+    private var bottomInsetVelocity: CGFloat = 0
+    private var animatingInset = false
+    var bottomInset: CGFloat = 0 {
+        didSet {
+            guard abs(bottomInset - oldValue) > 0.5 else { return }
+            if UIAccessibility.isReduceMotionEnabled || window == nil || bounds.height <= 1 {
+                animatingInset = false
+                bottomInsetVelocity = 0
+                currentBottomInset = bottomInset
+                setNeedsDisplay()
+            } else {
+                animatingInset = true
+                startDisplayLinkIfNeeded()
+            }
+        }
+    }
+
+    /// Where the canvas is laid out: the view minus whatever the Style sheet covers, never collapsing completely.
+    private var stage: CGRect {
+        let inset = min(max(0, currentBottomInset), max(0, bounds.height - 120))
+        return CGRect(x: bounds.minX, y: bounds.minY, width: bounds.width, height: bounds.height - inset)
+    }
+
     // Gesture & drag state
     private var singleFingerDoubleTap: UITapGestureRecognizer?
     private var lastTool: PolishTool?
@@ -209,6 +238,9 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
                 stopDrag(cancelled: true)
                 stopCameraAnimation()
                 bridgedPreview = nil
+                // The preview is always shown fitted; return to the same framing so closing the sheet doesn't jump.
+                zoom = 1
+                offset = .zero
             } else {
                 styleRender?.cancel()
                 styleRender = nil
@@ -254,6 +286,8 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
         doubleTap.numberOfTapsRequired = 2
         doubleTap.numberOfTouchesRequired = 1
         doubleTap.delegate = self
+        // Taps (deselect, cycling overlapping marks) land at once instead of waiting out the double-tap window.
+        doubleTap.delaysTouchesEnded = false
         addGestureRecognizer(doubleTap)
         singleFingerDoubleTap = doubleTap
 
@@ -286,6 +320,9 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
             styleRender = nil
             previousBaseImage = nil
             baseFadeProgress = 1
+            animatingInset = false
+            currentBottomInset = bottomInset
+            bottomInsetVelocity = 0
         }
     }
 
@@ -335,7 +372,7 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
     }
 
     private func fitScale(for layout: PolishLayout) -> CGFloat {
-        let available = bounds.insetBy(dx: 14, dy: 18)
+        let available = stage.insetBy(dx: 14, dy: 18)
         guard available.width > 1, available.height > 1,
               layout.canvas.width > 0, layout.canvas.height > 0 else { return 0.001 }
         return max(0.001, min(available.width / layout.canvas.width, available.height / layout.canvas.height))
@@ -346,8 +383,8 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
         let layout = layout(for: doc)
         let scale = fitScale(for: layout) * zoom
         return Geometry(doc: doc, layout: layout, scale: scale,
-                        origin: CGPoint(x: bounds.midX - layout.canvas.width * scale / 2 + offset.x,
-                                        y: bounds.midY - layout.canvas.height * scale / 2 + offset.y))
+                        origin: CGPoint(x: stage.midX - layout.canvas.width * scale / 2 + offset.x,
+                                        y: stage.midY - layout.canvas.height * scale / 2 + offset.y))
     }
 
     private var resolvedAccent: UIColor {
@@ -372,11 +409,11 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
                stylePreview.doc.crop == session.doc.crop,
                stylePreview.doc.marks == session.doc.marks {
                 let width = CGFloat(stylePreview.image.width), height = CGFloat(stylePreview.image.height)
-                let available = bounds.insetBy(dx: 14, dy: 18)
+                let available = stage.insetBy(dx: 14, dy: 18)
                 if available.width > 1, available.height > 1, width > 0, height > 0 {
                     let scale = min(available.width / width, available.height / height)
-                    let imageRect = CGRect(x: bounds.midX - width * scale / 2,
-                                           y: bounds.midY - height * scale / 2,
+                    let imageRect = CGRect(x: available.midX - width * scale / 2,
+                                           y: available.midY - height * scale / 2,
                                            width: width * scale,
                                            height: height * scale)
                     PolishRenderer.drawImage(stylePreview.image, in: imageRect, ctx: context)
@@ -1012,6 +1049,7 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
         context.scaleBy(x: 2.2, y: 2.2)
         context.translateBy(x: -p.x, y: -p.y)
         drawCanvas(g, in: context)
+        drawLoupeGuides(g, magnification: 2.2, in: context)
         context.restoreGState()
 
         // Crisp multi-ring glass bezel & open-center high-contrast crosshair.
@@ -1045,6 +1083,32 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
         context.setLineWidth(1.5)
         drawCross()
         context.restoreGState()
+    }
+
+    /// The crop edge or selection outline, hairline thin at the loupe's magnification, so the edge being dragged is
+    /// visible under the finger instead of only the image.
+    private func drawLoupeGuides(_ g: Geometry, magnification: CGFloat, in context: CGContext) {
+        let hairline = 1.5 / magnification
+        context.saveGState()
+        defer { context.restoreGState() }
+        if session.tool == .crop {
+            let r = g.view(session.doc.crop)
+            context.addRect(g.view(session.sourceBounds))
+            context.addRect(r)
+            context.setFillColor(UIColor.black.withAlphaComponent(0.5).cgColor)
+            context.fillPath(using: .evenOdd)
+            context.setStrokeColor(UIColor.white.cgColor)
+            context.setLineWidth(hairline)
+            context.stroke(r)
+        } else if session.tool == .select, let mark = session.selected, !mark.isLiney {
+            let box = corners(of: mark.unrotatedBounds).map { g.view($0.applying(mark.rotationTransform)) }
+            context.setLineJoin(.round)
+            context.setStrokeColor(resolvedAccent.cgColor)
+            context.setLineWidth(hairline)
+            context.addLines(between: box)
+            context.closePath()
+            context.strokePath()
+        }
     }
 
     // MARK: - Handles & Hit-Testing
@@ -1683,7 +1747,7 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
     }
 
     private func stopDisplayLinkIfIdle() {
-        if cameraSpring == nil && baseFadeProgress >= 1 {
+        if cameraSpring == nil && baseFadeProgress >= 1 && !animatingInset {
             displayLink?.stop()
         }
     }
@@ -1723,6 +1787,21 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
             needsRedraw = true
         }
 
+        if animatingInset {
+            // Critically damped, like the camera, at about the sheet's own pace.
+            let w: CGFloat = 15, dtF = CGFloat(dt), decay = exp(-w * dtF)
+            let x0 = currentBottomInset - bottomInset
+            let c = bottomInsetVelocity + w * x0
+            currentBottomInset = bottomInset + (x0 + c * dtF) * decay
+            bottomInsetVelocity = (bottomInsetVelocity - w * c * dtF) * decay
+            if abs(currentBottomInset - bottomInset) < 0.25 && abs(bottomInsetVelocity) < 2 {
+                currentBottomInset = bottomInset
+                bottomInsetVelocity = 0
+                animatingInset = false
+            }
+            needsRedraw = true
+        }
+
         if baseFadeProgress < 1 {
             baseFadeProgress = min(1, baseFadeProgress + CGFloat(dt) / 0.12)
             if baseFadeProgress >= 1 {
@@ -1743,13 +1822,13 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
     private func clampedOffset(_ raw: CGPoint, zoom z: CGFloat, layout: PolishLayout) -> CGPoint {
         let scale = fitScale(for: layout) * z
         let margin: CGFloat = z > 1.001 ? 24 : 0
-        let maxX = max(0, (layout.canvas.width * scale - bounds.width) / 2 + margin)
-        let maxY = max(0, (layout.canvas.height * scale - bounds.height) / 2 + margin)
+        let maxX = max(0, (layout.canvas.width * scale - stage.width) / 2 + margin)
+        let maxY = max(0, (layout.canvas.height * scale - stage.height) / 2 + margin)
         return CGPoint(x: min(max(-maxX, raw.x), maxX), y: min(max(-maxY, raw.y), maxY))
     }
 
     private func zoomedOffset(for targetZoom: CGFloat, centeredAt point: CGPoint, layout: PolishLayout) -> CGPoint {
-        let center = CGPoint(x: bounds.midX + offset.x, y: bounds.midY + offset.y)
+        let center = CGPoint(x: stage.midX + offset.x, y: stage.midY + offset.y)
         let factor = targetZoom / max(0.001, zoom)
         let raw = CGPoint(x: offset.x + (center.x - point.x) * (factor - 1),
                           y: offset.y + (center.y - point.y) * (factor - 1))
@@ -1824,7 +1903,7 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
             } else {
                 next = min(Self.maxZoom + 1.5, max(0.55, zoom * recognizer.scale))
             }
-            let center = CGPoint(x: bounds.midX + offset.x, y: bounds.midY + offset.y)
+            let center = CGPoint(x: stage.midX + offset.x, y: stage.midY + offset.y)
             let factor = next / max(0.001, zoom)
             offset.x += (center.x - centroid.x) * (factor - 1)
             offset.y += (center.y - centroid.y) * (factor - 1)
@@ -1854,8 +1933,8 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
             let currentLayout = layout(for: activeDoc)
             let scale = fitScale(for: currentLayout) * zoom
             let margin: CGFloat = zoom > 1.001 ? 24 : 0
-            let maxX = max(0, (currentLayout.canvas.width * scale - bounds.width) / 2 + margin)
-            let maxY = max(0, (currentLayout.canvas.height * scale - bounds.height) / 2 + margin)
+            let maxX = max(0, (currentLayout.canvas.width * scale - stage.width) / 2 + margin)
+            let maxY = max(0, (currentLayout.canvas.height * scale - stage.height) / 2 + margin)
             let movingOutX = (offset.x > maxX && delta.x > 0) || (offset.x < -maxX && delta.x < 0)
             let movingOutY = (offset.y > maxY && delta.y > 0) || (offset.y < -maxY && delta.y < 0)
             let limitX = maxX + 56, limitY = maxY + 56
@@ -1913,11 +1992,11 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
 
     @objc private func accessibleFit() -> Bool { resetCamera(animated: true, haptic: true); return true }
     @objc private func accessibleZoomIn() -> Bool {
-        changeZoom(to: zoom * 1.25, centeredAt: bounds.center, animated: true)
+        changeZoom(to: zoom * 1.25, centeredAt: stage.center, animated: true)
         return true
     }
     @objc private func accessibleZoomOut() -> Bool {
-        changeZoom(to: zoom * 0.8, centeredAt: bounds.center, animated: true)
+        changeZoom(to: zoom * 0.8, centeredAt: stage.center, animated: true)
         return true
     }
     @objc private func accessibleDelete() -> Bool { session.deleteSelection(); return true }
@@ -1974,7 +2053,7 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
     }
 
     @objc private func zoomKey(_ command: UIKeyCommand) {
-        changeZoom(to: zoom * (command.input == "=" ? 1.25 : 0.8), centeredAt: bounds.center, animated: true)
+        changeZoom(to: zoom * (command.input == "=" ? 1.25 : 0.8), centeredAt: stage.center, animated: true)
     }
 }
 

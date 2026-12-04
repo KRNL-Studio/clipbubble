@@ -1,3 +1,5 @@
+import SwiftUI
+import UIKit
 import XCTest
 @testable import ClipBubble
 
@@ -114,3 +116,36 @@ final class PolishStyleTests: XCTestCase {
         XCTAssertFalse(session.savedPresets.contains { $0.name.lowercased() == "preset 6" })
     }
 }
+
+/// The mascot's shading, worked out from its base color: lighter toward the sky highlight, cooler and deeper toward
+/// the periwinkle edge, and the base itself untouched.
+final class MascotToneTests: XCTestCase {
+    private func rgb(_ color: UIColor) -> (CGFloat, CGFloat, CGFloat) {
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        XCTAssertTrue(color.getRed(&r, green: &g, blue: &b, alpha: &a))
+        return (r, g, b)
+    }
+
+    func testMixingMovesPartWayAndClamps() {
+        let black = UIColor(red: 0, green: 0, blue: 0, alpha: 1), white = UIColor(red: 1, green: 1, blue: 1, alpha: 1)
+        let half = rgb(black.mixed(with: white, by: 0.5))
+        XCTAssertEqual(half.0, 0.5, accuracy: 0.001)
+        XCTAssertEqual(half.2, 0.5, accuracy: 0.001)
+        XCTAssertEqual(rgb(black.mixed(with: white, by: 2)).1, 1, accuracy: 0.001)
+        XCTAssertEqual(rgb(black.mixed(with: white, by: -1)).1, 0, accuracy: 0.001)
+    }
+
+    func testToneLightsAndShadesTheBubble() {
+        let base = UIColor(hex: 0x8EC5FF)
+        let tone = Mascot.Tone(Color(uiColor: base))
+        let (br, bg, bb) = rgb(base)
+        let lit = rgb(UIColor(tone.lit)), shade = rgb(UIColor(tone.shade))
+        let luminance = { (c: (CGFloat, CGFloat, CGFloat)) in 0.2126 * c.0 + 0.7152 * c.1 + 0.0722 * c.2 }
+        XCTAssertGreaterThan(luminance(lit), luminance((br, bg, bb)), "the highlight is lighter than the body")
+        XCTAssertLessThan(luminance(shade), luminance((br, bg, bb)), "the edge is deeper than the body")
+        // Periwinkle: the shade keeps blue dominant and leans away from green, toward violet.
+        XCTAssertGreaterThan(shade.2, shade.0)
+        XCTAssertLessThan(shade.1 - shade.0, bg - br)
+    }
+}
+

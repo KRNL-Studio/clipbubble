@@ -464,11 +464,12 @@ struct OnboardingView: View {
                     ZStack {
                         Circle().fill(active || passed ? Color.accentColor : Color.primary.opacity(0.08))
                         if passed {
-                            Image(systemName: "checkmark")
+                            Image(systemName: "checkmark").transition(.scale(scale: 0.5).combined(with: .opacity))
                         } else {
-                            Text("\(step.rawValue + 1)")
+                            Text("\(step.rawValue + 1)").transition(.opacity)
                         }
                     }
+                    .scaleEffect(active && !reduceMotion ? 1.1 : 1)
                     .font(.system(size: 10, weight: .semibold, design: .rounded))
                     .foregroundStyle(active || passed ? Color.white : Color.secondary)
                     .frame(width: 20, height: 20)
@@ -480,6 +481,8 @@ struct OnboardingView: View {
             }
         }
         .frame(maxWidth: 372)
+        // The dots and the line between them follow the step, so moving on reads as progress rather than a swap.
+        .animation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.8), value: state.step)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Step \(state.step.rawValue + 1) of 4, \(state.step.label)")
     }

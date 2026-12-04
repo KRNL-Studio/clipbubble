@@ -155,6 +155,8 @@ final class PolishSession: ObservableObject {
 
     var sourceBounds: CGRect { CGRect(origin: .zero, size: input.previewSize) }
     var selected: Mark? { doc.marks.first { $0.id == selection } }
+    /// One stroke-width unit in preview pixels, so defaults read similarly on different image sizes.
+    var inkUnit: CGFloat { max(1, CGFloat(max(input.preview.width, input.preview.height)) / 900) }
 
     func use(_ tool: PolishTool) {
         cancelInteraction?()
@@ -165,8 +167,8 @@ final class PolishSession: ObservableObject {
     func mark(_ kind: Mark.Kind, at point: CGPoint) -> Mark {
         var mark = Mark(kind, [point])
         mark.color = ink.color
-        mark.width = ink.width
-        mark.size = ink.size
+        mark.width = ink.width * inkUnit
+        mark.size = ink.size * inkUnit
         mark.fill = ink.fill
         mark.pill = ink.pill
         mark.doubleHead = ink.doubleHead
@@ -224,12 +226,12 @@ final class PolishSession: ObservableObject {
     }
 
     func setInk<Value>(_ value: Value, _ key: WritableKeyPath<PolishInk, Value>,
-                       on markKey: WritableKeyPath<Mark, Value>, commitChange: Bool = true) {
+                       on markKey: WritableKeyPath<Mark, Value>, markValue: Value? = nil, commitChange: Bool = true) {
         ink[keyPath: key] = value
         PolishInk.remembered = ink
         guard tool == .select, var mark = selected else { return }
         let before = doc
-        mark[keyPath: markKey] = value
+        mark[keyPath: markKey] = markValue ?? value
         replace(mark)
         if commitChange { commit(before) }
     }

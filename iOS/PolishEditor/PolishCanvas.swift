@@ -487,7 +487,8 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
         case .size:
             let anchor = mark.a
             let original = max(1, start.distance(to: anchor))
-            result.size = min(240, max(8, mark.size * point.distance(to: anchor) / original))
+            let unit = session.inkUnit
+            result.size = min(240 * unit, max(4 * unit, mark.size * point.distance(to: anchor) / original))
         }
         return result
     }

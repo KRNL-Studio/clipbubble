@@ -170,13 +170,14 @@ struct ClipDetail: View {
     }
 
     @ViewBuilder private func detailActions(_ clip: Clip, device: String) -> some View {
+        let image = clip.polishImage
         Button { model.copy(clip) } label: {
             Label(clip.remote ? "Get from \(device)" : "Copy", systemImage: clip.remote ? "icloud.and.arrow.down" : "doc.on.doc")
-                .fixedSize(horizontal: true, vertical: false)
+                .fixedSize(horizontal: image != nil, vertical: false)
                 .frame(maxWidth: .infinity, minHeight: 44)
         }
         .buttonStyle(GlowButton())
-        if let image = clip.polishImage {
+        if let image {
             Button { model.polishing = image } label: {
                 Label("Edit", systemImage: "pencil")
                     .fixedSize(horizontal: true, vertical: false)

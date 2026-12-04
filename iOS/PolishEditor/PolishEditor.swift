@@ -181,38 +181,26 @@ private struct PolishWorkspace: View {
 
     private var tools: some View {
         HStack(spacing: 0) {
-            ScrollViewReader { scroll in
-                ScrollView(.horizontal) {
-                    HStack(spacing: 4) {
-                        ForEach(PolishTool.allCases) { tool in
-                            Button {
-                                session.use(tool)
-                            } label: {
-                                VStack(spacing: 5) {
-                                    Image(systemName: tool.symbol)
-                                        .font(.body.weight(.medium))
-                                    Text(tool.title)
-                                        .font(.caption2.weight(.medium))
-                                        .fixedSize()
-                                }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 5)
-                                .frame(minWidth: 53, minHeight: 52)
-                                .foregroundStyle(session.tool == tool ? Color.accentColor : .primary)
-                                .background(session.tool == tool ? Color.accentColor.opacity(0.14) : .clear,
-                                            in: RoundedRectangle(cornerRadius: 12))
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityAddTraits(session.tool == tool ? .isSelected : [])
-                            .id(tool)
+            if typeSize.isAccessibilitySize {
+                Menu {
+                    ForEach(PolishTool.allCases) { tool in
+                        Button { session.use(tool) } label: {
+                            Label(tool.title, systemImage: session.tool == tool ? "checkmark" : tool.symbol)
                         }
                     }
-                    .padding(.horizontal, 10)
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: session.tool.symbol)
+                        Text(session.tool.title).lineLimit(1).minimumScaleFactor(0.75)
+                        Image(systemName: "chevron.up.chevron.down").font(.caption)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 52)
+                    .padding(.horizontal, 8)
+                    .contentShape(Rectangle())
                 }
-                .scrollIndicators(.hidden)
-                .onChange(of: session.tool) { _, tool in
-                    withAnimation(.easeOut(duration: 0.18)) { scroll.scrollTo(tool, anchor: .center) }
-                }
+                .accessibilityLabel("Tool, \(session.tool.title)")
+            } else {
+                toolStrip
             }
             Divider().frame(height: 32)
             Button {
@@ -228,6 +216,42 @@ private struct PolishWorkspace: View {
             .accessibilityLabel("Tool Options")
         }
         .padding(.vertical, 6)
+    }
+
+    private var toolStrip: some View {
+        ScrollViewReader { scroll in
+            ScrollView(.horizontal) {
+                HStack(spacing: 4) {
+                    ForEach(PolishTool.allCases) { tool in
+                        Button {
+                            session.use(tool)
+                        } label: {
+                            VStack(spacing: 5) {
+                                Image(systemName: tool.symbol)
+                                    .font(.body.weight(.medium))
+                                Text(tool.title)
+                                    .font(.caption2.weight(.medium))
+                                    .fixedSize()
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .frame(minWidth: 53, minHeight: 52)
+                            .foregroundStyle(session.tool == tool ? Color.accentColor : .primary)
+                            .background(session.tool == tool ? Color.accentColor.opacity(0.14) : .clear,
+                                        in: RoundedRectangle(cornerRadius: 12))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(session.tool == tool ? .isSelected : [])
+                        .id(tool)
+                    }
+                }
+                .padding(.horizontal, 10)
+            }
+            .scrollIndicators(.hidden)
+            .onChange(of: session.tool) { _, tool in
+                withAnimation(.easeOut(duration: 0.18)) { scroll.scrollTo(tool, anchor: .center) }
+            }
+        }
     }
 
     private func cancel() {
@@ -367,9 +391,9 @@ private struct PolishInspector: View {
     @ViewBuilder private func parameters(_ kind: Mark.Kind) -> some View {
         Section("Appearance") {
             if kind == .text || kind == .step {
-                slider("Size", ink(\.size, mark: \.size, batch: true), range: 10...120)
+                slider("Size", dimension(\.size, mark: \.size), range: 4...240)
             } else {
-                slider("Width", ink(\.width, mark: \.width, batch: true), range: 1...32)
+                slider("Width", dimension(\.width, mark: \.width), range: 1...32)
             }
 
             if kind == .rect || kind == .ellipse {
@@ -431,6 +455,13 @@ private struct PolishInspector: View {
                         batch: Bool = false) -> Binding<T> {
         Binding(get: { session.selected?[keyPath: mark] ?? session.ink[keyPath: key] },
                 set: { session.setInk($0, key, on: mark, commitChange: !batch || (sliderStart == nil && colorStart == nil)) })
+    }
+
+    private func dimension(_ key: WritableKeyPath<PolishInk, CGFloat>,
+                           mark: WritableKeyPath<Mark, CGFloat>) -> Binding<CGFloat> {
+        let unit = session.inkUnit
+        return Binding(get: { session.selected.map { $0[keyPath: mark] / unit } ?? session.ink[keyPath: key] },
+                       set: { session.setInk($0, key, on: mark, markValue: $0 * unit, commitChange: sliderStart == nil) })
     }
 }
 

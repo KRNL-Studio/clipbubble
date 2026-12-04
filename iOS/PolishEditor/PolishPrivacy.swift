@@ -1,26 +1,31 @@
 import CoreGraphics
 import Foundation
 
-/// Owns the original image used by Vision. All scanning runs away from the UI.
+/// Runs scans away from the UI and releases full-size images when each scan finishes.
 actor PolishVision {
     enum Failure: Error { case unreadableImage }
 
     private let url: URL
-    private var source: CGImage?
+    private let preview: CGImage
 
-    init(url: URL) { self.url = url }
+    init(input: PolishInput) {
+        url = input.url
+        preview = input.preview
+    }
 
     private func image() throws -> CGImage {
-        if let source { return source }
         guard let image = PolishRenderer.load(url) else { throw Failure.unreadableImage }
-        source = image
         return image
     }
 
-    func elements() throws -> [RedactElement] { try Redactor.elements(in: image()) }
+    func elements() throws -> [RedactElement] {
+        try autoreleasepool { try Redactor.elements(in: preview, reuseScan: false) }
+    }
 
     func sensitive(kinds: Set<Redactor.Kind>, faces: Bool) throws -> [CGRect] {
-        try Redactor.find(in: image(), kinds: kinds, faces: faces).map { $0.1 }
+        try autoreleasepool {
+            try Redactor.find(in: image(), kinds: kinds, faces: faces, reuseScan: false).map { $0.1 }
+        }
     }
 
     func text(in doc: PolishDoc) throws -> String {
@@ -30,8 +35,12 @@ actor PolishVision {
             covered.marks[index].redaction = .solid
             covered.marks[index].color = .black
         }
-        guard let rendered = PolishRenderer.render(covered, source: try image()) else { throw Failure.unreadableImage }
-        return Redactor.text(in: rendered)
+        return try autoreleasepool {
+            guard let rendered = PolishRenderer.render(covered, source: try image(), reuseRedactions: false) else {
+                throw Failure.unreadableImage
+            }
+            return Redactor.text(in: rendered)
+        }
     }
 }
 
@@ -58,10 +67,7 @@ extension PolishSession {
                 tapScanFailed = true
                 return
             }
-            tapTargets = found.map { element in
-                RedactElement(kind: element.kind, rect: self.input.previewRect(element.rect),
-                              words: element.words.map(self.input.previewRect))
-            }
+            tapTargets = found
         }
     }
 
@@ -71,7 +77,9 @@ extension PolishSession {
 
     func tapTarget(at point: CGPoint, word: Bool, slop: CGFloat) -> RedactPick.Hit? {
         guard let tapTargets else { return nil }
-        return RedactPick.hit(at: point, elements: tapTargets, covers: covers, word: word, bounds: sourceBounds, slop: slop)
+        let current = covers
+        return RedactPick.hit(at: point, elements: tapTargets, covers: current, word: word, bounds: sourceBounds)
+            ?? RedactPick.hit(at: point, elements: tapTargets, covers: current, word: word, bounds: sourceBounds, slop: slop)
     }
 
     func tapTargets(in band: CGRect, words: Bool) -> [CGRect] {

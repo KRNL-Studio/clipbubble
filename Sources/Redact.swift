@@ -160,7 +160,11 @@ enum Redactor {
 
     /// Boxes to cover, in the image's pixels. Slow: call it off the main thread.
     static func find(in image: CGImage, kinds: Set<Kind> = Set(Kind.allCases), faces: Bool = false) throws -> [(Kind?, CGRect)] {
-        let scan = Scan.of(image)
+        try find(in: image, kinds: kinds, faces: faces, reuseScan: true)
+    }
+
+    static func find(in image: CGImage, kinds: Set<Kind>, faces: Bool, reuseScan: Bool) throws -> [(Kind?, CGRect)] {
+        let scan = reuseScan ? Scan.of(image) : Scan(image)
         var boxes: [(Kind?, CGRect)] = []
         for line in try scan.lines() {
             let s = line.string
@@ -184,7 +188,11 @@ enum Redactor {
 
     /// Every line of text (with its words), face and picture that one click can cover. Slow: call it off the main thread.
     static func elements(in image: CGImage) throws -> [RedactElement] {
-        let scan = Scan.of(image)
+        try elements(in: image, reuseScan: true)
+    }
+
+    static func elements(in image: CGImage, reuseScan: Bool) throws -> [RedactElement] {
+        let scan = reuseScan ? Scan.of(image) : Scan(image)
         let lines = try scan.lines().map { RedactElement(kind: .text, rect: $0.box, words: $0.words) }
         return RedactPick.clean(lines: lines, faces: try scan.faces(), islands: try scan.islands(), pictures: try scan.pictures(), size: scan.size,
                                 detail: try scan.detail())

@@ -348,7 +348,10 @@ private struct PolishWorkspace: View {
 
     private func handlePrivacy(_ action: PolishPrivacyAction) {
         guard !working, privacyWork == nil else { return }
-        if action == .hide, session.sensitiveKinds.isEmpty && !session.hideFaces { return }
+        if action == .hide, session.sensitiveKinds.isEmpty && !session.hideFaces {
+            privacyStatus = "Choose a category or Faces in Privacy."
+            return
+        }
         session.cancelInteraction?()
         if session.tool == .crop { session.use(.select) }
         let doc = session.input.original(session.doc)
@@ -362,9 +365,10 @@ private struct PolishWorkspace: View {
                 switch action {
                 case .hide:
                     let rectangles = try await session.vision.sensitive(kinds: kinds, faces: faces)
+                    let replacedCovers = session.doc.marks.contains(where: \.auto)
                     let hidden = session.replaceAutoRedactions(rectangles)
                     if rectangles.isEmpty {
-                        message = "No sensitive information found."
+                        message = replacedCovers ? "No matches. Previous automatic covers removed." : "No sensitive information found."
                     } else if hidden == 0 {
                         message = "No sensitive information in this crop."
                     } else {
@@ -493,7 +497,10 @@ private struct PolishInspector: View {
                 if let colorStart { session.commit(colorStart) }
                 colorStart = nil
             }) {
-                PolishColorPicker(color: ink(\.color, mark: \.color, batch: true)) { showingColors = false }
+                PolishColorPicker(color: Binding(
+                    get: { session.selected?.color ?? session.ink.color },
+                    set: { applyColor($0, commit: colorStart == nil) }
+                )) { showingColors = false }
             }
             .onDisappear { finishSlider() }
         }
@@ -543,7 +550,7 @@ private struct PolishInspector: View {
         Section("Appearance") {
             if kind == .text || kind == .step {
                 slider("Size", dimension(\.size, mark: \.size), range: 4...240)
-            } else {
+            } else if kind != .measure || session.tool == .select {
                 slider("Width", dimension(\.width, mark: \.width), range: 1...32)
             }
 
@@ -562,7 +569,7 @@ private struct PolishInspector: View {
     private func swatch(_ color: RGBA, label: String) -> some View {
         let current = session.selected?.color ?? session.ink.color
         return Button {
-            session.setInk(color, \.color, on: \.color)
+            applyColor(color, commit: true)
         } label: {
             Circle()
                 .fill(Color(uiColor: color.ui))
@@ -602,10 +609,20 @@ private struct PolishInspector: View {
         sliderStart = nil
     }
 
-    private func ink<T>(_ key: WritableKeyPath<PolishInk, T>, mark: WritableKeyPath<Mark, T>,
-                        batch: Bool = false) -> Binding<T> {
+    private func applyColor(_ color: RGBA, commit: Bool) {
+        if var mark = session.selected, mark.kind == .redact {
+            let before = session.doc
+            mark.color = color
+            session.replace(mark)
+            if commit { session.commit(before) }
+        } else {
+            session.setInk(color, \.color, on: \.color, commitChange: commit)
+        }
+    }
+
+    private func ink<T>(_ key: WritableKeyPath<PolishInk, T>, mark: WritableKeyPath<Mark, T>) -> Binding<T> {
         Binding(get: { session.selected?[keyPath: mark] ?? session.ink[keyPath: key] },
-                set: { session.setInk($0, key, on: mark, commitChange: !batch || (sliderStart == nil && colorStart == nil)) })
+                set: { session.setInk($0, key, on: mark) })
     }
 
     private func dimension(_ key: WritableKeyPath<PolishInk, CGFloat>,

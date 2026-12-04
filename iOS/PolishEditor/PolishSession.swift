@@ -175,7 +175,7 @@ final class PolishSession: ObservableObject {
     init(input: PolishInput, preferences: PolishPreferences = .shared) {
         self.input = input
         self.preferences = preferences
-        vision = PolishVision(url: input.url)
+        vision = PolishVision(input: input)
         sensitiveKinds = preferences.sensitiveKinds
         hideFaces = preferences.hideFaces
         doc = PolishDoc(source: input.url, size: input.previewSize, style: preferences.lastStyle)

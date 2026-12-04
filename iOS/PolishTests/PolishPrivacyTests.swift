@@ -27,7 +27,7 @@ final class PolishPrivacyTests: XCTestCase {
     func testTapAWordAndDragAcrossLines() throws {
         let preview = PolishRenderFixtures.source()
         let input = PolishInput(url: URL(fileURLWithPath: "/screenshot.png"), preview: preview,
-                                originalSize: CGSize(width: preview.width, height: preview.height))
+                                originalSize: CGSize(width: preview.width * 2, height: preview.height * 3))
         let session = PolishSession(input: input)
         let firstWord = CGRect(x: 10, y: 20, width: 30, height: 12)
         let line = CGRect(x: 10, y: 20, width: 115, height: 12)
@@ -39,6 +39,8 @@ final class PolishPrivacyTests: XCTestCase {
         let word = try XCTUnwrap(session.tapTarget(at: CGPoint(x: 22, y: 25), word: true, slop: 0))
         session.applyTapTarget(word)
         XCTAssertEqual(session.doc.marks.map(\.rect), [RedactPick.cover(firstWord, .text, in: session.sourceBounds)])
+        let exported = try XCTUnwrap(input.original(session.doc).marks.first)
+        XCTAssertTrue(exported.rect.contains(firstWord.applying(CGAffineTransform(scaleX: 2, y: 3))))
 
         let band = CGRect(x: 12, y: 24, width: 1, height: 25)
         let covers = session.tapTargets(in: band, words: false)

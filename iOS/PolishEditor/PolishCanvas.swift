@@ -195,7 +195,7 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
         let scale = min(1, 960 / max(size.width, size.height))
         styleRender = Task { [weak self] in
             let image = await Task.detached(priority: .userInitiated) {
-                autoreleasepool { PolishRenderer.render(doc, source: source, scale: scale, measurementUnits: units) }
+                autoreleasepool { PolishRenderer.render(doc, source: source, scale: scale, originalUnits: units) }
             }.value
             guard let self, !Task.isCancelled else { return }
             stylePreview = (doc, image)
@@ -220,13 +220,14 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
         if session.tool == .crop {
             PolishRenderer.drawImage(session.input.preview, in: canvas, ctx: context)
             MarkPainter.draw(session.doc.marks, doc: g.doc, source: session.input.preview, layout: g.layout,
-                             in: context, measurementUnits: session.input.originalUnits)
+                             in: context, originalUnits: session.input.originalUnits)
             return
         }
 
         let base = backgroundDocument(for: g.doc)
         if baseDoc != base {
-            baseImage = PolishRenderer.render(base, source: session.input.preview, marks: false)
+            baseImage = PolishRenderer.render(base, source: session.input.preview, marks: false,
+                                              originalUnits: session.input.originalUnits)
             baseDoc = base
         }
         if let baseImage {
@@ -237,7 +238,7 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
         var marks = session.doc.marks
         if let draft { marks.append(draft) }
         MarkPainter.draw(marks, doc: g.doc, source: session.input.preview, layout: g.layout, in: context,
-                         measurementUnits: session.input.originalUnits)
+                         originalUnits: session.input.originalUnits)
     }
 
     private func drawCrop(_ g: Geometry, in context: CGContext) {
@@ -440,7 +441,7 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
                 session.selection = nil
             }
         case .pick:
-            if inImage, session.tapTargets != nil { beginPick(at: p, slop: 4 * g.pixelsPerPoint) }
+            if inImage, session.tapTargets != nil { beginPick(at: p, slop: 8 * g.pixelsPerPoint) }
         case .crop:
             let rect = session.doc.crop
             let handles = corners(of: rect).map { (Handle.corner($0), g.view($0)) }

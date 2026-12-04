@@ -121,13 +121,7 @@ struct PolishInk: Codable, Equatable {
     var pill = false
     var doubleHead = false
 
-    private static let key = "polish.ink"
-    static var remembered: PolishInk {
-        get {
-            Platform.defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(Self.self, from: $0) } ?? Self()
-        }
-        set { Platform.defaults.set(try? JSONEncoder().encode(newValue), forKey: key) }
-    }
+
 }
 
 @MainActor
@@ -138,19 +132,26 @@ final class PolishSession: ObservableObject {
     }
 
     let input: PolishInput
+    let preferences: PolishPreferences
     @Published var doc: PolishDoc
     @Published var tool: PolishTool = .select
     @Published var selection: UUID?
     @Published var cropAspect: PolishCropAspect = .free
     @Published var textRequest: TextRequest?
     @Published var textDraft = ""
-    @Published private(set) var ink = PolishInk.remembered
+    @Published private(set) var ink: PolishInk
+    @Published private(set) var savedPresets: [PolishPreset]
+    @Published var retina: Bool { didSet { preferences.retina = retina } }
     @Published private(set) var history = DocHistory()
     var cancelInteraction: (() -> Void)?
 
-    init(input: PolishInput) {
+    init(input: PolishInput, preferences: PolishPreferences = .shared) {
         self.input = input
-        doc = PolishDoc(source: input.url, size: input.previewSize)
+        self.preferences = preferences
+        doc = PolishDoc(source: input.url, size: input.previewSize, style: preferences.lastStyle)
+        ink = preferences.ink
+        savedPresets = preferences.savedPresets
+        retina = preferences.retina
     }
 
     var sourceBounds: CGRect { CGRect(origin: .zero, size: input.previewSize) }
@@ -188,7 +189,9 @@ final class PolishSession: ObservableObject {
     }
 
     func commit(_ before: PolishDoc) {
-        if before != doc { history.record(before) }
+        guard before != doc else { return }
+        history.record(before)
+        if before.style != doc.style { preferences.lastStyle = doc.style }
     }
 
     func undo() {
@@ -204,6 +207,7 @@ final class PolishSession: ObservableObject {
     }
 
     private func restore(_ snapshot: PolishDoc) {
+        if snapshot.style != doc.style { preferences.lastStyle = snapshot.style }
         doc = snapshot
         if let ratio = cropAspect.ratio, abs(snapshot.crop.width - snapshot.crop.height * ratio) > 1 {
             cropAspect = .free
@@ -228,12 +232,37 @@ final class PolishSession: ObservableObject {
     func setInk<Value>(_ value: Value, _ key: WritableKeyPath<PolishInk, Value>,
                        on markKey: WritableKeyPath<Mark, Value>, markValue: Value? = nil, commitChange: Bool = true) {
         ink[keyPath: key] = value
-        PolishInk.remembered = ink
+        preferences.ink = ink
         guard tool == .select, var mark = selected else { return }
         let before = doc
         mark[keyPath: markKey] = markValue ?? value
         replace(mark)
         if commitChange { commit(before) }
+    }
+
+    func applyStyle<Value>(_ key: WritableKeyPath<PolishStyle, Value>, _ value: Value, commit change: Bool = true) {
+        let before = doc
+        doc.style[keyPath: key] = value
+        if change { commit(before) }
+    }
+
+    func applyPreset(_ preset: PolishPreset) {
+        let before = doc
+        doc.style = preset.style
+        commit(before)
+    }
+
+    func savePreset(named rawName: String) {
+        let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, !PolishPreset.builtIn.contains(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) else { return }
+        savedPresets.removeAll { $0.name.caseInsensitiveCompare(name) == .orderedSame }
+        savedPresets.append(PolishPreset(name: name, style: doc.style))
+        preferences.savedPresets = savedPresets
+    }
+
+    func removePreset(_ preset: PolishPreset) {
+        savedPresets.removeAll { $0.id == preset.id }
+        preferences.savedPresets = savedPresets
     }
 
     func setAspect(_ aspect: PolishCropAspect) {

@@ -159,7 +159,7 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
         }
 
         var base = g.doc
-        if base.style.background != .blurred { base.marks = [] }
+        base.marks = base.style.background == .blurred ? base.marks.filter { $0.kind == .redact } : []
         if baseDoc != base {
             baseImage = PolishRenderer.render(base, source: session.input.preview, marks: false)
             baseDoc = base

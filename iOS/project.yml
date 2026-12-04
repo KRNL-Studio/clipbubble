@@ -117,6 +117,7 @@ targets:
       path: PolishAction/Info.plist
       properties:
         CFBundleDisplayName: Polish
+        CFBundleSymbolName: sparkles
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         PolishAppGroup: group.studio.krnl.clipbubble

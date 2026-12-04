@@ -50,6 +50,7 @@ func windowTests() {
     check(browser.count == 1 && browser.clips.first?.hash == "window-shot", "History counts source-filtered matches")
 
     historyRecycledIDTest(model)
+    launchActivationTests()
     shotCardDragDismissTest()
     shotCardReplacementTest()
 }
@@ -124,4 +125,25 @@ private func historyRecycledIDTest(_ model: Model) {
     if let boundary = browser.clips.last { browser.loadMore(after: boundary.id) }
     check(browser.count == 101 && browser.clips.count == 101 && browser.clips.last?.hash == "recycled-100",
           "the next page includes the remaining match and excludes the recycled ID's unrelated clip")
+}
+
+private func launchActivationTests() {
+    check(!AppDelegate.shouldOpenWindowOnLaunch(needsSetup: false, isOpenApplicationEvent: true,
+                                                isLoginItem: false, isHidden: false, arguments: []),
+          "returning users stay quietly in the background on launch (bubble only, no focus steal)")
+    check(AppDelegate.shouldOpenWindowOnLaunch(needsSetup: true, isOpenApplicationEvent: true,
+                                               isLoginItem: false, isHidden: false, arguments: []),
+          "first-run setup opens on a normal interactive launch")
+    check(!AppDelegate.shouldOpenWindowOnLaunch(needsSetup: true, isOpenApplicationEvent: true,
+                                                isLoginItem: true, isHidden: false, arguments: []),
+          "login-item launches never steal focus")
+    check(!AppDelegate.shouldOpenWindowOnLaunch(needsSetup: true, isOpenApplicationEvent: true,
+                                                isLoginItem: false, isHidden: true, arguments: []),
+          "hidden launches never steal focus")
+    check(!AppDelegate.shouldOpenWindowOnLaunch(needsSetup: true, isOpenApplicationEvent: true,
+                                                isLoginItem: false, isHidden: false, arguments: ["--background"]),
+          "--background launches never steal focus")
+    check(!AppDelegate.shouldOpenWindowOnLaunch(needsSetup: true, isOpenApplicationEvent: true,
+                                                isLoginItem: false, isHidden: false, arguments: [Updater.relaunchArgument]),
+          "updater relaunches never steal focus")
 }

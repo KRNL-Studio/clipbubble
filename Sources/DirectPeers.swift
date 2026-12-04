@@ -124,7 +124,15 @@ extension DiscoveredPeer {
 #endif
 
 final class DirectBrowser {
+    #if targetEnvironment(simulator)
+    /// Keep iOS Simulator builds on a separate Bonjour service type unless `-allowSimulatorSync YES` is set,
+    /// so simulator runs never discover or pair with the user's real Mac ClipBubble.
+    static var serviceType: String {
+        UserDefaults.standard.bool(forKey: "allowSimulatorSync") ? "_clipbubble._tcp" : "_clipbubble-sim._tcp"
+    }
+    #else
     static let serviceType = "_clipbubble._tcp"
+    #endif
     private static let lock = NSLock()
     private static var live: [UUID: [DiscoveredPeer]] = [:]
 

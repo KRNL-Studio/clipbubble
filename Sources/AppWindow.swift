@@ -107,6 +107,7 @@ final class AppWindow: NSObject, NSWindowDelegate {
     }
 
     var isVisible: Bool { window?.isVisible ?? false }
+    var isConfirmingDirectPair: Bool { confirmingDirectPair }
 
     func show(_ page: AppPage? = nil) {
         if onboarding.needsSetup || onboarding.isRunning { showSetup(); return }
@@ -143,6 +144,12 @@ final class AppWindow: NSObject, NSWindowDelegate {
         alert.accessoryView = accessory
 
         let parent = window.flatMap { $0.isVisible && !$0.isMiniaturized && $0.attachedSheet == nil ? $0 : nil }
+        let hadWindow = Presence.showing
+        let previousApp: NSRunningApplication? = {
+            guard !hadWindow, let front = NSWorkspace.shared.frontmostApplication,
+                  front.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return nil }
+            return front
+        }()
         let expires = ProcessInfo.processInfo.systemUptime + 90
         let timeout = Timer(timeInterval: 90, repeats: false) { [weak panel = alert.window] _ in
             guard let panel else { return }
@@ -156,6 +163,17 @@ final class AppWindow: NSObject, NSWindowDelegate {
             timeout.invalidate()
             self?.confirmingDirectPair = false
             decide(response == .alertFirstButtonReturn && ProcessInfo.processInfo.systemUptime < expires)
+            if !Presence.showing, !hadWindow {
+                // Return focus immediately so ClipBubble never stays stuck as a windowless frontmost accessory app.
+                DispatchQueue.main.async {
+                    guard !Presence.showing, NSApp.modalWindow == nil else { return }
+                    if let previousApp, !previousApp.isTerminated {
+                        previousApp.activate(options: [])
+                    } else if NSApp.isActive {
+                        NSApp.deactivate()
+                    }
+                }
+            }
         }
         NSApp.activate(ignoringOtherApps: true)
         RunLoop.main.add(timeout, forMode: .common)
@@ -318,12 +336,17 @@ final class AppWindow: NSObject, NSWindowDelegate {
 /// ClipBubble shows in the Dock, with a full menu bar, only while one of its windows is open.
 enum Presence {
     private static var open = Set<ObjectIdentifier>()
+    private static var previousApp: NSRunningApplication?
     static var showing: Bool { !open.isEmpty }
 
     static func opened(_ w: NSWindow) {
         let first = open.isEmpty
         open.insert(ObjectIdentifier(w))
         guard first else { return }
+        if let front = NSWorkspace.shared.frontmostApplication,
+           front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            previousApp = front
+        }
         NSApp.setActivationPolicy(.regular)
         MainMenu.install(full: true)
     }
@@ -332,8 +355,20 @@ enum Presence {
         open.remove(ObjectIdentifier(w))
         guard open.isEmpty else { return }
         MainMenu.install(full: false)
-        // Straight after the window goes, or macOS keeps the Dock icon until the next activation.
-        DispatchQueue.main.async { if open.isEmpty { NSApp.setActivationPolicy(.accessory) } }
+        let restore = previousApp
+        previousApp = nil
+        // Straight after the window goes, or macOS keeps the Dock icon until the next activation,
+        // and yield focus so the accessory app doesn't stay frontmost with no key window.
+        DispatchQueue.main.async {
+            guard open.isEmpty else { return }
+            NSApp.setActivationPolicy(.accessory)
+            guard NSApp.isActive, NSApp.modalWindow == nil else { return }
+            if let restore, !restore.isTerminated {
+                restore.activate(options: [])
+            } else {
+                NSApp.deactivate()
+            }
+        }
     }
 }
 

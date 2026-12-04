@@ -7,17 +7,46 @@ enum Platform {
     static let group = "group.studio.krnl.clipbubble"
     static let os = "ios"
     static var deviceName: String { UIDevice.current.name }
+
+    /// Running as an XCTest host: keep storage and defaults isolated in a throwaway temp container and never sync.
+    static let isRunningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+
+    /// Disable live sync and Bonjour discovery in XCTest, `-demo YES`, `-noSync YES`, and iOS Simulator builds
+    /// (unless `-allowSimulatorSync YES` is explicitly set) so simulator/test runs never pair with or sync to a real Mac.
+    static let syncDisabled: Bool = {
+        if isRunningTests { return true }
+        let args = UserDefaults.standard
+        #if DEBUG
+        if args.bool(forKey: "demo") || args.bool(forKey: "noSync") { return true }
+        #endif
+        #if targetEnvironment(simulator)
+        return !args.bool(forKey: "allowSimulatorSync")
+        #else
+        return false
+        #endif
+    }()
+
     static let dataDir: URL = {
         let fm = FileManager.default
-        var dir = (fm.containerURL(forSecurityApplicationGroupIdentifier: group)
-            ?? fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]).appendingPathComponent("ClipBubble")
+        var dir: URL
+        if isRunningTests {
+            dir = fm.temporaryDirectory.appendingPathComponent("clipbubble-ios-tests-\(ProcessInfo.processInfo.processIdentifier)", isDirectory: true)
+        } else {
+            dir = (fm.containerURL(forSecurityApplicationGroupIdentifier: group)
+                ?? fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]).appendingPathComponent("ClipBubble")
+        }
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
         try? dir.setResourceValues(values)
         return dir
     }()
-    static let defaults = UserDefaults(suiteName: group) ?? .standard
+    static let defaults: UserDefaults = {
+        if isRunningTests {
+            return UserDefaults(suiteName: "studio.krnl.clipbubble.tests.\(ProcessInfo.processInfo.processIdentifier)") ?? .standard
+        }
+        return UserDefaults(suiteName: group) ?? .standard
+    }()
     /// The app is only ever linking while you're looking at it, so it never waits long.
     static let retryCap: Double = 30
     /// Files from other devices; open them from ClipBubble to save or share.

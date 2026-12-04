@@ -1,5 +1,21 @@
-import AppKit
 import CoreImage
+#if os(macOS)
+import AppKit
+typealias MarkFont = NSFont
+#elseif os(iOS)
+import UIKit
+typealias MarkFont = UIFont
+#endif
+
+private extension RGBA {
+    var textColor: Any {
+#if os(macOS)
+        ns
+#elseif os(iOS)
+        ui
+#endif
+    }
+}
 
 // Marks: the arrows, boxes, text and redactions drawn on a screenshot.
 // Every point is in source pixels (origin top left), so a mark stays put when the style or zoom changes.
@@ -57,10 +73,10 @@ struct Mark: Codable, Equatable, Identifiable {
 
     // MARK: Geometry
 
-    static func font(_ size: CGFloat) -> NSFont { .systemFont(ofSize: size, weight: .semibold) }
+    static func font(_ size: CGFloat) -> MarkFont { .systemFont(ofSize: size, weight: .semibold) }
 
     var textAttributes: [NSAttributedString.Key: Any] {
-        [.font: Mark.font(size), .foregroundColor: (pill ? color.contrast : color).ns]
+        [.font: Mark.font(size), .foregroundColor: (pill ? color.contrast : color).textColor]
     }
 
     /// The text's box, pill included.
@@ -395,9 +411,9 @@ enum MarkPainter {
             ctx.setStrokeColor(CGColor(gray: 1, alpha: 0.9))
             ctx.setLineWidth(max(1, d * 0.07))
             ctx.strokeEllipse(in: r.insetBy(dx: d * 0.035, dy: d * 0.035))
-            let font = NSFont.systemFont(ofSize: d * (m.number > 9 ? 0.46 : 0.56), weight: .bold)
+            let font = MarkFont.systemFont(ofSize: d * (m.number > 9 ? 0.46 : 0.56), weight: .bold)
             let label = "\(m.number)" as NSString
-            let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: m.color.contrast.ns]
+            let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: m.color.contrast.textColor]
             let sz = label.size(withAttributes: attrs)
             text("\(m.number)", at: CGPoint(x: c.x - sz.width / 2, y: c.y - sz.height / 2), attrs: attrs, in: ctx)
 
@@ -433,8 +449,8 @@ enum MarkPainter {
         let px = hypot(m.b.x - m.a.x, m.b.y - m.a.y)
         let dx = Int(abs(m.b.x - m.a.x).rounded()), dy = Int(abs(m.b.y - m.a.y).rounded())
         let label = dx == 0 || dy == 0 ? "\(Int(px.rounded())) px" : "\(Int(px.rounded())) px  (\(dx)×\(dy))"
-        let font = NSFont.monospacedDigitSystemFont(ofSize: max(m.size * 0.5, 11) * s, weight: .semibold)
-        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: m.color.contrast.ns]
+        let font = MarkFont.monospacedDigitSystemFont(ofSize: max(m.size * 0.5, 11) * s, weight: .semibold)
+        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: m.color.contrast.textColor]
         let sz = (label as NSString).size(withAttributes: attrs)
         let mid = CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2)
         let pill = CGRect(x: mid.x - sz.width / 2 - sz.height * 0.45, y: mid.y - sz.height * 0.6 - sz.height * 0.9,
@@ -447,10 +463,15 @@ enum MarkPainter {
 
     /// Draws text the right way up in a top-down context.
     static func text(_ s: String, at p: CGPoint, attrs: [NSAttributedString.Key: Any], in ctx: CGContext) {
+#if os(macOS)
         let saved = NSGraphicsContext.current
         NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
+        defer { NSGraphicsContext.current = saved }
+#elseif os(iOS)
+        UIGraphicsPushContext(ctx)
+        defer { UIGraphicsPopContext() }
+#endif
         (s as NSString).draw(at: p, withAttributes: attrs)
-        NSGraphicsContext.current = saved
     }
 
     // MARK: Redaction

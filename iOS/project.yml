@@ -48,7 +48,12 @@ targets:
     type: application
     platform: iOS
     templates: [Synced]
-    sources: [Sources]
+    sources:
+      - Sources
+      - ../Sources/Polish.swift
+      - ../Sources/Marks.swift
+      - ../Sources/Redact.swift
+      - ../Sources/RedactPick.swift
     dependencies:
       - target: ClipBubbleShare
       - target: ClipBubbleKeyboard
@@ -70,9 +75,27 @@ targets:
     # Run from Xcode buys Pro from ClipBubble.storekit instead of the App Store.
     scheme:
       storeKitConfiguration: ClipBubble.storekit
+      testTargets: [PolishRenderTests]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: studio.krnl.clipbubble
+  PolishRenderTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - PolishTests
+      - ../Tests/fixtures/polish/PolishRenderFixtures.swift
+      - path: ../Tests/fixtures/polish/annotations-gradient.png
+        buildPhase: resources
+      - path: ../Tests/fixtures/polish/privacy-blurred-x.png
+        buildPhase: resources
+    dependencies:
+      - target: ClipBubble
+    settings:
+      base:
+        TARGETED_DEVICE_FAMILY: "1"
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: studio.krnl.clipbubble.polishtests
   ClipBubbleShare:
     type: app-extension
     platform: iOS

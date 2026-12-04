@@ -1,9 +1,10 @@
-import AppKit
+import CoreGraphics
 import Darwin
+import Foundation
 import Vision
 
 // Finding what to hide in a screenshot: emails, phone and card numbers, IP addresses, keys and tokens, and faces.
-// Vision reads the text on the device; nothing leaves the Mac.
+// Vision reads the text on the device.
 
 enum Redactor {
     enum Kind: String, CaseIterable {

@@ -3,7 +3,7 @@
 set -e
 cd "$(dirname "$0")"
 mkdir -p .build
-swiftc -swift-version 5 $(ls Sources/*.swift | grep -v main.swift) Tests/*.swift -o .build/tests
+swiftc -swift-version 5 $(ls Sources/*.swift | grep -v main.swift) Tests/*.swift Tests/fixtures/polish/PolishRenderFixtures.swift -o .build/tests
 .build/tests
 if [[ -d Linux/tests ]]; then
   (cd Linux && python3 -m unittest discover -s tests -t . -q)

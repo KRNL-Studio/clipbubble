@@ -1,0 +1,37 @@
+name: iOS
+
+on:
+  push:
+    paths: ['iOS/**', 'Sources/**', 'Tests/fixtures/polish/**', '.github/workflows/ios.yml']
+  pull_request:
+    paths: ['iOS/**', 'Sources/**', 'Tests/fixtures/polish/**', '.github/workflows/ios.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - run: brew install xcodegen
+      - run: xcodegen generate --spec iOS/project.yml
+      - run: ./iOS/Tests/run.sh
+      - name: Build ClipBubble and test Polish render parity
+        run: |
+          device=$(xcrun simctl list devices available --json | python3 -c '
+          import json, sys
+          groups = json.load(sys.stdin)["devices"]
+          for runtime, devices in reversed(list(groups.items())):
+              if "SimRuntime.iOS-" not in runtime:
+                  continue
+              for device in devices:
+                  if device["name"].startswith("iPhone"):
+                      print(device["udid"])
+                      sys.exit(0)
+          sys.exit("No iPhone simulator available")
+          ')
+          xcodebuild -project iOS/ClipBubble.xcodeproj -scheme ClipBubble \
+            -destination "platform=iOS Simulator,id=$device" -parallel-testing-enabled NO \
+            CODE_SIGNING_ALLOWED=NO test

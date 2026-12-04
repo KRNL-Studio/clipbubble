@@ -43,6 +43,7 @@ catch { check(false, "handoff fixtures: \(error)") }
 oneShotTests()
 bubbleTests()
 polishTests()
+polishRenderFixtureTests()
 polishEditorTests()
 redactPickTests()
 windowTests()

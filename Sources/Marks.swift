@@ -2,13 +2,15 @@ import CoreImage
 #if os(macOS)
 import AppKit
 typealias MarkFont = NSFont
+private typealias MarkColor = NSColor
 #elseif os(iOS)
 import UIKit
 typealias MarkFont = UIFont
+private typealias MarkColor = UIColor
 #endif
 
 private extension RGBA {
-    var textColor: Any {
+    var textColor: MarkColor {
 #if os(macOS)
         ns
 #elseif os(iOS)

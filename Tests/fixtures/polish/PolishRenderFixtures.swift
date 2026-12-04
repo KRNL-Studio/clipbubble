@@ -93,4 +93,79 @@ enum PolishRenderFixtures {
             Fixture(name: "privacy-blurred-x", doc: privacy)
         ]
     }
+
+    private static func pixels(_ image: CGImage) -> [UInt8]? {
+        let width = image.width, height = image.height
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        let drawn = bytes.withUnsafeMutableBytes { buffer in
+            guard let context = CGContext(data: buffer.baseAddress, width: width, height: height,
+                                                  bitsPerComponent: 8, bytesPerRow: width * 4,
+                                                  space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                                                   | CGBitmapInfo.byteOrder32Big.rawValue) else { return false }
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        return drawn ? bytes : nil
+    }
+
+    struct LabelDifference {
+        var pixels = 0
+        var total = 0
+        var over24 = 0
+
+        mutating func add(_ delta: Int) {
+            pixels += 1
+            total += delta
+            if delta > 24 { over24 += 1 }
+        }
+
+        var mean: Double { Double(total) / Double(pixels) }
+        var outlierFraction: Double { Double(over24) / Double(pixels) }
+        var matches: Bool { pixels > 0 && mean <= 6 && outlierFraction <= 0.075 }
+    }
+
+    private static func delta(_ first: [UInt8], _ i: Int, _ second: [UInt8], _ j: Int) -> Int {
+        max(abs(Int(first[i]) - Int(second[j])),
+            abs(Int(first[i + 1]) - Int(second[j + 1])),
+            abs(Int(first[i + 2]) - Int(second[j + 2])),
+            abs(Int(first[i + 3]) - Int(second[j + 3])))
+    }
+
+    struct Comparison {
+        var geometryPeak = 0
+        var labels: [LabelDifference]
+        // Every non-text pixel must match within four 8-bit levels, including Core Image's filters.
+        var geometryMatches: Bool { geometryPeak <= 4 }
+    }
+
+    static func compare(_ actualImage: CGImage, _ referenceImage: CGImage, fixture: Fixture) -> Comparison? {
+        let width = actualImage.width, height = actualImage.height
+        guard width == referenceImage.width, height == referenceImage.height,
+              let actual = pixels(actualImage), let reference = pixels(referenceImage) else { return nil }
+        var result = Comparison(labels: Array(repeating: LabelDifference(), count: fixture.textRegions.count))
+
+        for y in 0..<height {
+            for x in 0..<width {
+                let offset = (y * width + x) * 4
+                let error = delta(actual, offset, reference, offset)
+                if let label = fixture.textRegions.firstIndex(where: { $0.contains(CGPoint(x: x, y: y)) }) {
+                    // UIKit and AppKit round font metrics and antialias glyph edges differently.
+                    var forward = error, reverse = error
+                    for row in max(0, y - 1)...min(height - 1, y + 1) {
+                        for column in max(0, x - 1)...min(width - 1, x + 1) {
+                            let neighbor = (row * width + column) * 4
+                            forward = min(forward, delta(actual, offset, reference, neighbor))
+                            reverse = min(reverse, delta(reference, offset, actual, neighbor))
+                        }
+                    }
+                    result.labels[label].add(max(forward, reverse))
+                } else {
+                    result.geometryPeak = max(result.geometryPeak, error)
+                }
+            }
+        }
+
+        return result
+    }
 }

@@ -95,6 +95,8 @@ targets:
       base:
         TARGETED_DEVICE_FAMILY: "1"
         GENERATE_INFOPLIST_FILE: YES
+        COMPRESS_PNG_FILES: NO
+        STRIP_PNG_TEXT: NO
         PRODUCT_BUNDLE_IDENTIFIER: studio.krnl.clipbubble.polishtests
   ClipBubbleShare:
     type: app-extension

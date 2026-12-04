@@ -146,6 +146,7 @@ final class PolishSession: ObservableObject {
     @Published var textDraft = ""
     @Published private(set) var ink = PolishInk.remembered
     @Published private(set) var history = DocHistory()
+    var cancelInteraction: (() -> Void)?
 
     init(input: PolishInput) {
         self.input = input
@@ -156,6 +157,7 @@ final class PolishSession: ObservableObject {
     var selected: Mark? { doc.marks.first { $0.id == selection } }
 
     func use(_ tool: PolishTool) {
+        cancelInteraction?()
         self.tool = tool
         selection = nil
     }
@@ -188,11 +190,13 @@ final class PolishSession: ObservableObject {
     }
 
     func undo() {
+        cancelInteraction?()
         guard let before = history.undo(doc) else { return }
         restore(before)
     }
 
     func redo() {
+        cancelInteraction?()
         guard let after = history.redo(doc) else { return }
         restore(after)
     }
@@ -206,10 +210,16 @@ final class PolishSession: ObservableObject {
     }
 
     func deleteSelection() {
-        guard let selection else { return }
+        cancelInteraction?()
+        guard let mark = selected else { return }
         let before = doc
-        doc.marks.removeAll { $0.id == selection }
-        self.selection = nil
+        doc.marks.removeAll { $0.id == mark.id }
+        if mark.kind == .step {
+            for index in doc.marks.indices where doc.marks[index].kind == .step && doc.marks[index].number > mark.number {
+                doc.marks[index].number -= 1
+            }
+        }
+        selection = nil
         commit(before)
     }
 

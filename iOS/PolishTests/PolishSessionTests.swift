@@ -33,4 +33,22 @@ final class PolishSessionTests: XCTestCase {
         session.redo()
         XCTAssertEqual(session.doc.marks, [arrow])
     }
+
+    @MainActor
+    func testDeletingAStepRenumbersAndUndoRestoresIt() {
+        let preview = PolishRenderFixtures.source()
+        let input = PolishInput(url: URL(fileURLWithPath: "/fixture.png"), preview: preview,
+                                originalSize: CGSize(width: preview.width, height: preview.height))
+        let session = PolishSession(input: input)
+        for x in [40, 80, 120] {
+            session.add(session.mark(.step, at: CGPoint(x: x, y: 40)))
+        }
+        let before = session.doc
+        session.selection = before.marks[1].id
+        session.deleteSelection()
+        XCTAssertEqual(session.doc.marks.map(\.number), [1, 2])
+        XCTAssertEqual(session.doc.marks.last?.id, before.marks.last?.id)
+        session.undo()
+        XCTAssertEqual(session.doc, before)
+    }
 }

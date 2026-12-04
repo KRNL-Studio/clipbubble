@@ -16,7 +16,7 @@ enum Inbox {
         autoreleasepool {
             guard let image = CGImageSourceCreateWithData(data as CFData, imageSourceOptions),
                   let png = pngData(image, original: { data }) else { return nil }
-            return saveImage(png, source: source)
+            return savePNG(png, source: source)
         }
     }
 
@@ -29,7 +29,7 @@ enum Inbox {
                             size <= Sync.autoFetchLimit else { return nil }
                       return try? Data(contentsOf: url, options: .mappedIfSafe)
                   }) else { return nil }
-            return saveImage(png, source: source)
+            return savePNG(png, source: source)
         }
     }
 
@@ -62,7 +62,8 @@ enum Inbox {
         return nil
     }
 
-    private static func saveImage(_ png: Data, source: String) -> String? {
+    /// Keep the bytes of a PNG already encoded by the caller.
+    static func savePNG(_ png: Data, source: String) -> String? {
         let hash = "i:" + sha(png)
         let db = DB()
         let fm = FileManager.default

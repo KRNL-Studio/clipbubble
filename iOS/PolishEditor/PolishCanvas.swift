@@ -3,6 +3,7 @@ import UIKit
 
 struct PolishCanvas: UIViewRepresentable {
     @ObservedObject var session: PolishSession
+    let acceptsInput: Bool
     let copy: () -> Void
     let save: () -> Void
     let close: () -> Void
@@ -12,6 +13,7 @@ struct PolishCanvas: UIViewRepresentable {
         view.onCopy = copy
         view.onSave = save
         view.onClose = close
+        view.acceptsInput = acceptsInput
         view.update()
     }
 }
@@ -50,6 +52,17 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
     var onCopy: (() -> Void)?
     var onSave: (() -> Void)?
     var onClose: (() -> Void)?
+    var acceptsInput = true {
+        didSet {
+            guard acceptsInput != oldValue else { return }
+            if acceptsInput, window != nil {
+                becomeFirstResponder()
+            } else {
+                stopDrag(cancelled: true)
+                resignFirstResponder()
+            }
+        }
+    }
     private var zoom: CGFloat = 1
     private var offset = CGPoint.zero
     private var lastTool: PolishTool?
@@ -72,7 +85,8 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
         isMultipleTouchEnabled = true
         isAccessibilityElement = true
         accessibilityLabel = "Screenshot canvas"
-        accessibilityHint = "Pinch to zoom, drag with two fingers to pan, or double-tap to fit."
+        accessibilityHint = "Pinch to zoom, drag with two fingers to pan, or double-tap with two fingers to fit."
+        session.cancelInteraction = { [weak self] in self?.stopDrag(cancelled: true) }
         let pinch = UIPinchGestureRecognizer(target: self, action: #selector(pinch(_:)))
         pinch.delegate = self
         addGestureRecognizer(pinch)
@@ -81,17 +95,18 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
         pan.maximumNumberOfTouches = 2
         pan.delegate = self
         addGestureRecognizer(pan)
-        let fit = UITapGestureRecognizer(target: self, action: #selector(fitCanvas))
-        fit.numberOfTapsRequired = 2
-        addGestureRecognizer(fit)
-        let tap = UITapGestureRecognizer(target: self, action: #selector(tapped(_:)))
-        tap.require(toFail: fit)
-        tap.cancelsTouchesInView = false
-        addGestureRecognizer(tap)
+        let twoFingerFit = UITapGestureRecognizer(target: self, action: #selector(fitCanvas))
+        twoFingerFit.numberOfTapsRequired = 2
+        twoFingerFit.numberOfTouchesRequired = 2
+        addGestureRecognizer(twoFingerFit)
+        let doubleTap = UITapGestureRecognizer(target: self, action: #selector(doubleTapped(_:)))
+        doubleTap.numberOfTapsRequired = 2
+        doubleTap.delegate = self
+        addGestureRecognizer(doubleTap)
     }
 
     required init?(coder: NSCoder) { nil }
-    override var canBecomeFirstResponder: Bool { true }
+    override var canBecomeFirstResponder: Bool { acceptsInput }
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
@@ -101,7 +116,7 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
     func update() {
         if let lastTool, (lastTool == .crop) != (session.tool == .crop) { fitCanvas() }
         lastTool = session.tool
-        accessibilityValue = "\(session.tool.title), zoom \(Int(zoom * 100)) percent"
+        refreshAccessibility()
         setNeedsDisplay()
     }
 
@@ -283,6 +298,7 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard acceptsInput else { return }
         guard touch == nil, touches.count == 1, let touch = touches.first,
               event?.allTouches?.filter({ $0.phase != .ended && $0.phase != .cancelled }).count == 1 else {
             stopDrag(cancelled: true)
@@ -314,8 +330,6 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
             } else if session.sourceBounds.contains(p) {
                 drag = .newCrop
             }
-        case .text, .step:
-            break
         default:
             if inImage, let kind = session.tool.mark {
                 drag = .new(session.mark(kind, at: p))
@@ -339,6 +353,7 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
 
         switch drag {
         case .new(let mark):
+            guard mark.kind != .text, mark.kind != .step else { return }
             let point = clamped(p, to: session.doc.crop)
             var result = draft ?? mark
             if mark.kind == .pen {
@@ -401,19 +416,24 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
         if var draft, draft.points.count > 1 {
             if draft.kind == .pen { draft.points = Mark.smooth(draft.points, minGap: geometry.pixelsPerPoint * 0.6) }
             session.doc.marks.append(draft)
+        } else if !hasMoved, case .new(let mark) = drag {
+            switch mark.kind {
+            case .text: session.requestText(mark, existing: false)
+            case .step, .pen: session.doc.marks.append(mark)
+            default: break
+            }
         }
         session.commit(before)
     }
 
-    @objc private func tapped(_ recognizer: UITapGestureRecognizer) {
+    @objc private func doubleTapped(_ recognizer: UITapGestureRecognizer) {
         guard recognizer.state == .ended else { return }
         let point = geometry.source(recognizer.location(in: self))
-        guard session.doc.crop.contains(point) else { return }
-        switch session.tool {
-        case .text: session.requestText(session.mark(.text, at: point), existing: false)
-        case .step: session.add(session.mark(.step, at: point))
-        case .pen: session.add(session.mark(.pen, at: point))
-        default: break
+        if session.tool == .select, session.doc.crop.contains(point),
+           let text = session.selected, text.kind == .text, text.hit(point, slop: 0) {
+            session.requestText(text, existing: true)
+        } else {
+            fitCanvas()
         }
     }
 
@@ -480,8 +500,36 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
     }
 
     private func updateZoom() {
-        accessibilityValue = "\(session.tool.title), zoom \(Int(zoom * 100)) percent"
+        refreshAccessibility()
         setNeedsDisplay()
+    }
+
+    private func refreshAccessibility() {
+        let zoomLabel = "zoom \(Int(zoom * 100)) percent"
+        accessibilityValue = session.selected.map { "Selected \($0.kind.rawValue), \(zoomLabel)" }
+            ?? "\(session.tool.title), \(zoomLabel)"
+        var actions = [
+            UIAccessibilityCustomAction(name: "Fit to Screen", target: self, selector: #selector(accessibleFit)),
+            UIAccessibilityCustomAction(name: "Zoom In", target: self, selector: #selector(accessibleZoomIn)),
+            UIAccessibilityCustomAction(name: "Zoom Out", target: self, selector: #selector(accessibleZoomOut))
+        ]
+        if session.selected != nil {
+            actions.append(UIAccessibilityCustomAction(name: "Delete Selection", target: self, selector: #selector(accessibleDelete)))
+        }
+        if session.selected?.kind == .text {
+            actions.append(UIAccessibilityCustomAction(name: "Edit Text", target: self, selector: #selector(accessibleEditText)))
+        }
+        accessibilityCustomActions = actions
+    }
+
+    @objc private func accessibleFit() -> Bool { fitCanvas(); return true }
+    @objc private func accessibleZoomIn() -> Bool { changeZoom(to: zoom * 1.25, centeredAt: bounds.center); return true }
+    @objc private func accessibleZoomOut() -> Bool { changeZoom(to: zoom * 0.8, centeredAt: bounds.center); return true }
+    @objc private func accessibleDelete() -> Bool { session.deleteSelection(); return true }
+    @objc private func accessibleEditText() -> Bool {
+        guard let mark = session.selected, mark.kind == .text else { return false }
+        session.requestText(mark, existing: true)
+        return true
     }
 
     private func changeZoom(to target: CGFloat, centeredAt point: CGPoint) {
@@ -532,7 +580,13 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
             || (gestureRecognizer is UIPinchGestureRecognizer && otherGestureRecognizer is UIPanGestureRecognizer)
     }
 
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        guard gestureRecognizer is UITapGestureRecognizer else { return true }
+        return session.tool != .step && session.tool != .pen && session.tool != .text
+    }
+
     override var keyCommands: [UIKeyCommand]? {
+        guard acceptsInput else { return [] }
         let tools = PolishTool.allCases.map {
             UIKeyCommand(title: $0.title, action: #selector(toolKey(_:)), input: $0.shortcut, modifierFlags: [])
         }

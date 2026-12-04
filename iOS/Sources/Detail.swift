@@ -16,7 +16,7 @@ private extension Clip {
 extension Model {
     func savePolishedImage(_ png: Data) async -> Bool {
         guard await Task.detached(priority: .userInitiated, operation: {
-            Inbox.image(png, source: "Polish")
+            Inbox.savePNG(png, source: "Polish")
         }).value != nil else { return false }
         reload()
         say("Polished copy saved")

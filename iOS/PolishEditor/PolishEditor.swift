@@ -61,7 +61,10 @@ private struct PolishWorkspace: View {
         VStack(spacing: 0) {
             toolbar
             Divider()
-            PolishCanvas(session: session, copy: { export(.copy) },
+            PolishCanvas(session: session,
+                         acceptsInput: !working && !showingInspector && session.textRequest == nil
+                            && sharing == nil && !showingExport && !discard && error == nil,
+                         copy: { export(.copy) },
                          save: { export(saveToHistory == nil ? .photos : .history) }, close: cancel)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Color(uiColor: .secondarySystemBackground))
@@ -161,6 +164,7 @@ private struct PolishWorkspace: View {
             Spacer(minLength: 0)
 
             Button {
+                session.cancelInteraction?()
                 showingExport = true
             } label: {
                 if typeSize.isAccessibilitySize {
@@ -212,6 +216,7 @@ private struct PolishWorkspace: View {
             }
             Divider().frame(height: 32)
             Button {
+                session.cancelInteraction?()
                 showingInspector = true
             } label: {
                 Image(systemName: "slider.horizontal.3")
@@ -226,6 +231,7 @@ private struct PolishWorkspace: View {
     }
 
     private func cancel() {
+        session.cancelInteraction?()
         if session.history.canUndo { discard = true } else { close() }
     }
 
@@ -236,6 +242,7 @@ private struct PolishWorkspace: View {
 
     private func export(_ destination: Destination) {
         guard !working else { return }
+        session.cancelInteraction?()
         working = true
         let doc = session.input.original(session.doc)
         Task {
@@ -249,6 +256,11 @@ private struct PolishWorkspace: View {
                 UIPasteboard.general.setData(png, forPasteboardType: UTType.png.identifier)
                 close()
             case .photos:
+                let access = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+                guard access == .authorized || access == .limited else {
+                    error = "Allow ClipBubble to add photos in Settings, then try again."
+                    return
+                }
                 do {
                     try await PHPhotoLibrary.shared().performChanges {
                         let request = PHAssetCreationRequest.forAsset()
@@ -256,7 +268,7 @@ private struct PolishWorkspace: View {
                     }
                     close()
                 } catch {
-                    self.error = "Allow ClipBubble to add photos in Settings, then try again."
+                    self.error = "Photos couldn’t save this image. \(error.localizedDescription)"
                 }
             case .share:
                 do {
@@ -281,6 +293,7 @@ private struct PolishInspector: View {
     @Environment(\.dismiss) private var dismiss
     @State private var showingColors = false
     @State private var sliderStart: PolishDoc?
+    @State private var colorStart: PolishDoc?
 
     private var kind: Mark.Kind? { session.tool == .select ? session.selected?.kind : session.tool.mark }
     private let paletteNames = ["Red", "Orange", "Yellow", "Green", "Blue", "Purple", "White", "Black"]
@@ -301,7 +314,10 @@ private struct PolishInspector: View {
                             ForEach(Array(zip(RGBA.palette, paletteNames)), id: \.0) { color, name in
                                 swatch(color, label: name)
                             }
-                            Button { showingColors = true } label: {
+                            Button {
+                                colorStart = session.doc
+                                showingColors = true
+                            } label: {
                                 Image(systemName: "eyedropper.halffull")
                                     .frame(width: 44, height: 44)
                                     .background(.quaternary, in: Circle())
@@ -338,18 +354,22 @@ private struct PolishInspector: View {
                     Button("Done") { dismiss() }.frame(minHeight: 44)
                 }
             }
-            .sheet(isPresented: $showingColors) {
-                PolishColorPicker(color: ink(\.color, mark: \.color)) { showingColors = false }
+            .sheet(isPresented: $showingColors, onDismiss: {
+                if let colorStart { session.commit(colorStart) }
+                colorStart = nil
+            }) {
+                PolishColorPicker(color: ink(\.color, mark: \.color, batch: true)) { showingColors = false }
             }
+            .onDisappear { finishSlider() }
         }
     }
 
     @ViewBuilder private func parameters(_ kind: Mark.Kind) -> some View {
         Section("Appearance") {
             if kind == .text || kind == .step {
-                slider("Size", ink(\.size, mark: \.size, commit: false), range: 10...120)
+                slider("Size", ink(\.size, mark: \.size, batch: true), range: 10...120)
             } else {
-                slider("Width", ink(\.width, mark: \.width, commit: false), range: 1...32)
+                slider("Width", ink(\.width, mark: \.width, batch: true), range: 1...32)
             }
 
             if kind == .rect || kind == .ellipse {
@@ -394,19 +414,23 @@ private struct PolishInspector: View {
             Slider(value: binding, in: range, step: 1) { Text(title) } onEditingChanged: { editing in
                 if editing {
                     sliderStart = session.doc
-                } else if let start = sliderStart {
-                    session.commit(start)
-                    sliderStart = nil
+                } else {
+                    finishSlider()
                 }
             }
             .frame(minHeight: 44)
         }
     }
 
+    private func finishSlider() {
+        if let sliderStart { session.commit(sliderStart) }
+        sliderStart = nil
+    }
+
     private func ink<T>(_ key: WritableKeyPath<PolishInk, T>, mark: WritableKeyPath<Mark, T>,
-                        commit: Bool = true) -> Binding<T> {
+                        batch: Bool = false) -> Binding<T> {
         Binding(get: { session.selected?[keyPath: mark] ?? session.ink[keyPath: key] },
-                set: { session.setInk($0, key, on: mark, commitChange: commit) })
+                set: { session.setInk($0, key, on: mark, commitChange: !batch || (sliderStart == nil && colorStart == nil)) })
     }
 }
 

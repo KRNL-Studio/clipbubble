@@ -40,8 +40,8 @@ enum Redactor {
     private static let ipv6 = rx(#"(?<![\w:.])(?:[\p{L}_]\w*:)??([0-9A-Fa-f]*:[0-9A-Fa-f:.]*:(?:[0-9A-Fa-f:.]*[0-9A-Fa-f:])?)(?![\w:]|\.[\w.])"#)
     private static let secrets: [NSRegularExpression] = [
         #"sk-[A-Za-z0-9_-]{16,}"#,                            // OpenAI and Anthropic style
-        #"[sr]k_(?:live|test)_[A-Za-z0-9]{16,}"#,             // Stripe
-        #"gh[pousr]_[A-Za-z0-9]{20,}"#,                       // GitHub tokens
+        #"[sr]k[_ -](?:live|test)[_ -][A-Za-z0-9]{16,}"#,    // Stripe (tolerates OCR dropping underscores)
+        #"gh[pousr][_ -][A-Za-z0-9]{20,}"#,                  // GitHub tokens
         #"github_pat_[A-Za-z0-9_]{20,}"#,
         #"AKIA[0-9A-Z]{16}"#,                                 // AWS access key ids
         #"xox[abprs]-[A-Za-z0-9-]{10,}"#,                     // Slack

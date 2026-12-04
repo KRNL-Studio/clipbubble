@@ -137,6 +137,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: studio.krnl.clipbubble.polish
         TARGETED_DEVICE_FAMILY: "1"
         APPLICATION_EXTENSION_API_ONLY: YES
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         LM_SKIP_METADATA_EXTRACTION: YES
   ClipBubbleShare:
     type: app-extension

@@ -50,6 +50,7 @@ private struct PolishWorkspace: View {
 
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var showingInspector = false
+    @State private var showingStyle = false
     @State private var textAfterInspector: Mark?
     @State private var showingExport = false
     @State private var discard = false
@@ -60,13 +61,18 @@ private struct PolishWorkspace: View {
     var body: some View {
         VStack(spacing: 0) {
             toolbar
+                .disabled(showingStyle)
             Divider()
-            PolishCanvas(session: session,
-                         acceptsInput: !working && !showingInspector && session.textRequest == nil
-                            && sharing == nil && !showingExport && !discard && error == nil,
-                         copy: { export(.copy) },
-                         save: { export(saveToHistory == nil ? .photos : .history) }, close: cancel)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            GeometryReader { geometry in
+                PolishCanvas(session: session,
+                             acceptsInput: !working && !showingInspector && !showingStyle && session.textRequest == nil
+                                && sharing == nil && !showingExport && !discard && error == nil,
+                             showsStylePreview: showingStyle,
+                             copy: { export(.copy) },
+                             save: { export(saveToHistory == nil ? .photos : .history) }, close: cancel)
+                    .padding(.bottom, showingStyle ? geometry.size.height * 0.52 : 0)
+            }
+            .animation(.easeInOut(duration: 0.24), value: showingStyle)
                 .background(Color(uiColor: .secondarySystemBackground))
                 .clipped()
                 .overlay {
@@ -78,6 +84,7 @@ private struct PolishWorkspace: View {
                 }
             Divider()
             tools
+                .disabled(showingStyle)
         }
         .background(Color(uiColor: .systemBackground))
         .disabled(working)
@@ -91,6 +98,13 @@ private struct PolishWorkspace: View {
             PolishInspector(session: session, editText: editSelectedText)
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $showingStyle) {
+            PolishStylePane(session: session)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+                .presentationContentInteraction(.scrolls)
+                .presentationBackgroundInteraction(.enabled(upThrough: .medium))
         }
         .sheet(item: $sharing) { file in
             PolishShareSheet(file: file)
@@ -218,6 +232,20 @@ private struct PolishWorkspace: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Tool Options")
+            Button {
+                if session.tool == .crop { session.use(.select) }
+                session.cancelInteraction?()
+                showingStyle = true
+            } label: {
+                VStack(spacing: 4) {
+                    Image(systemName: "paintpalette").font(.system(size: 20))
+                    if !typeSize.isAccessibilitySize { Text("Style").font(.caption2) }
+                }
+                .frame(width: 53, height: 52)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Style")
         }
         .padding(.vertical, 6)
     }
@@ -273,9 +301,10 @@ private struct PolishWorkspace: View {
         session.cancelInteraction?()
         working = true
         let doc = session.input.original(session.doc)
+        let retina = session.retina
         Task {
             defer { working = false }
-            guard let png = await Task.detached(priority: .userInitiated, operation: { PolishRenderer.png(doc) }).value else {
+            guard let png = await Task.detached(priority: .userInitiated, operation: { PolishRenderer.png(doc, retina: retina) }).value else {
                 error = "The source image may have been removed from ClipBubble."
                 return
             }

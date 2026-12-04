@@ -416,9 +416,10 @@ enum PolishRenderer {
     }
 
     /// A finished PNG. `retina: false` halves a 2× screenshot for a smaller file.
-    static func png(_ doc: PolishDoc, retina: Bool = true) -> Data? {
+    static func png(_ doc: PolishDoc, retina: Bool = true, reuseRedactions: Bool = true) -> Data? {
         guard let src = load(doc.source) else { return nil }
-        guard let img = render(doc, source: src, scale: exportScale(for: doc.style, retina: retina)) else { return nil }
+        guard let img = render(doc, source: src, scale: exportScale(for: doc.style, retina: retina),
+                               reuseRedactions: reuseRedactions) else { return nil }
         return png(img)
     }
 

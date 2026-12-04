@@ -106,5 +106,7 @@ struct ClipBubbleShortcuts: AppShortcutsProvider {
                     shortTitle: "Send Clipboard", systemImageName: "arrow.up.doc.on.clipboard")
         AppShortcut(intent: CopyLatestFromComputers(), phrases: ["Copy latest from \(.applicationName)", "\(.applicationName) get clipboard"],
                     shortTitle: "Copy Latest", systemImageName: "arrow.down.doc.on.clipboard")
+        AppShortcut(intent: PolishLatestScreenshot(), phrases: ["Polish my latest screenshot with \(.applicationName)"],
+                    shortTitle: "Polish Screenshot", systemImageName: "sparkles")
     }
 }

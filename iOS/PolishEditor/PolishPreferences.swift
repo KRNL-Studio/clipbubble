@@ -3,8 +3,6 @@ import Foundation
 struct PolishPreferences {
     let defaults: UserDefaults
 
-    static let shared = PolishPreferences(defaults: Platform.defaults)
-
     var lastStyle: PolishStyle {
         get { read("polish.last") ?? PolishPreset.gradient.style }
         nonmutating set { write(newValue, key: "polish.last") }

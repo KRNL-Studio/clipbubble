@@ -3,17 +3,22 @@ import Foundation
 
 /// Runs scans away from the UI and releases full-size images when each scan finishes.
 actor PolishVision {
-    enum Failure: Error { case unreadableImage }
+    enum Failure: Error { case unreadableImage, tooLarge }
 
     private let url: URL
     private let preview: CGImage
+    private let originalSize: CGSize
+    private let memoryLimited: Bool
 
-    init(input: PolishInput) {
+    init(input: PolishInput, memoryLimited: Bool = false) {
         url = input.url
         preview = input.preview
+        originalSize = input.originalSize
+        self.memoryLimited = memoryLimited
     }
 
     private func image() throws -> CGImage {
+        if memoryLimited && !PolishActionMemory.allowsScan(size: originalSize) { throw Failure.tooLarge }
         guard let image = PolishRenderer.load(url) else { throw Failure.unreadableImage }
         return image
     }
@@ -29,6 +34,9 @@ actor PolishVision {
     }
 
     func text(in doc: PolishDoc) throws -> String {
+        if memoryLimited && !PolishActionMemory.allowsExport(doc, size: originalSize, retina: true) {
+            throw Failure.tooLarge
+        }
         // Read the finished image. Use fully opaque covers for OCR so it cannot copy hidden text.
         var covered = doc
         for index in covered.marks.indices where covered.marks[index].kind == .redact {

@@ -4,7 +4,9 @@ import UniformTypeIdentifiers
 
 struct PolishEditor: View {
     let url: URL
-    var previewLimit = 1600
+    let preferences: PolishPreferences
+    var memoryLimited = false
+    var onClose: (() -> Void)?
     var saveToHistory: ((Data) async -> Bool)?
     @Environment(\.dismiss) private var dismiss
     @State private var session: PolishSession?
@@ -13,12 +15,12 @@ struct PolishEditor: View {
     var body: some View {
         Group {
             if let session {
-                PolishWorkspace(session: session, close: { dismiss() }, saveToHistory: saveToHistory)
+                PolishWorkspace(session: session, close: close, memoryLimited: memoryLimited, saveToHistory: saveToHistory)
             } else if failedToOpen {
                 ContentUnavailableView {
                     Label("Couldn’t open image", systemImage: "photo.badge.exclamationmark")
                 } actions: {
-                    Button("Close") { dismiss() }.frame(minHeight: 44)
+                    Button("Close", action: close).frame(minHeight: 44)
                 }
             } else {
                 ProgressView("Opening image…")
@@ -27,15 +29,19 @@ struct PolishEditor: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(uiColor: .systemBackground))
         .task(id: url) {
-            let url = url, limit = previewLimit
+            let url = url, limit = memoryLimited ? 900 : 1600
             let input = await Task.detached(priority: .userInitiated) { PolishInput.load(url, maxSide: limit) }.value
             guard !Task.isCancelled else { return }
             if let input {
-                session = PolishSession(input: input)
+                session = PolishSession(input: input, preferences: preferences, memoryLimited: memoryLimited)
             } else {
                 failedToOpen = true
             }
         }
+    }
+
+    private func close() {
+        if let onClose { onClose() } else { dismiss() }
     }
 }
 
@@ -46,6 +52,7 @@ private struct PolishWorkspace: View {
 
     @ObservedObject var session: PolishSession
     let close: () -> Void
+    let memoryLimited: Bool
     let saveToHistory: ((Data) async -> Bool)?
 
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -383,6 +390,8 @@ private struct PolishWorkspace: View {
                         message = "Text copied."
                     }
                 }
+            } catch PolishVision.Failure.tooLarge {
+                message = "Open this image in ClipBubble to scan it at full size."
             } catch {
                 message = action == .hide ? "Couldn’t check the image." : "Couldn’t read text in this image."
             }
@@ -394,12 +403,19 @@ private struct PolishWorkspace: View {
     private func export(_ destination: Destination) {
         guard !working, privacyWork == nil else { return }
         session.cancelInteraction?()
-        working = true
         let doc = session.input.original(session.doc)
         let retina = session.retina
+        if memoryLimited && !PolishActionMemory.allowsExport(doc, size: session.input.originalSize, retina: retina) {
+            error = "This image is too large to export from the share sheet. Choose a smaller output size or open it in ClipBubble."
+            return
+        }
+        working = true
+        let reuseRedactions = !memoryLimited
         Task {
             defer { working = false }
-            guard let png = await Task.detached(priority: .userInitiated, operation: { PolishRenderer.png(doc, retina: retina) }).value else {
+            guard let png = await Task.detached(priority: .userInitiated, operation: {
+                autoreleasepool { PolishRenderer.png(doc, retina: retina, reuseRedactions: reuseRedactions) }
+            }).value else {
                 error = "The source image may have been removed from ClipBubble."
                 return
             }

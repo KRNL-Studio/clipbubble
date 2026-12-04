@@ -7,7 +7,7 @@ final class PolishPrivacyTests: XCTestCase {
         let preview = PolishRenderFixtures.source()
         let input = PolishInput(url: URL(fileURLWithPath: "/screenshot.png"), preview: preview,
                                 originalSize: CGSize(width: preview.width * 2, height: preview.height * 2))
-        let session = PolishSession(input: input)
+        let session = PolishSession(input: input, preferences: PolishPreferences(defaults: .standard))
         let manual = session.cover(CGRect(x: 150, y: 24, width: 35, height: 21), auto: false)
         session.add(manual)
         let original = CGRect(x: 60, y: 40, width: 130, height: 28)
@@ -28,7 +28,7 @@ final class PolishPrivacyTests: XCTestCase {
         let preview = PolishRenderFixtures.source()
         let input = PolishInput(url: URL(fileURLWithPath: "/screenshot.png"), preview: preview,
                                 originalSize: CGSize(width: preview.width * 2, height: preview.height * 3))
-        let session = PolishSession(input: input)
+        let session = PolishSession(input: input, preferences: PolishPreferences(defaults: .standard))
         let firstWord = CGRect(x: 10, y: 20, width: 30, height: 12)
         let line = CGRect(x: 10, y: 20, width: 115, height: 12)
         let secondLine = CGRect(x: 10, y: 42, width: 100, height: 12)

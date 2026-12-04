@@ -58,6 +58,7 @@ targets:
     dependencies:
       - target: ClipBubbleShare
       - target: ClipBubbleKeyboard
+      - target: ClipBubblePolish
     info:
       path: Info.plist
       properties:
@@ -71,6 +72,7 @@ targets:
         NSBonjourServices: ["_clipbubble._tcp"]
         NSCameraUsageDescription: To scan the code your computer shows when you link this iPhone.
         NSPhotoLibraryAddUsageDescription: Save the polished image you choose to Photos.
+        NSPhotoLibraryUsageDescription: Find your most recent screenshot when you run the Polish Latest Screenshot shortcut.
         CFBundleURLTypes:
           - CFBundleURLName: studio.krnl.clipbubble
             CFBundleURLSchemes: [clipbubble]
@@ -100,6 +102,41 @@ targets:
         COMPRESS_PNG_FILES: NO
         STRIP_PNG_TEXT: NO
         PRODUCT_BUNDLE_IDENTIFIER: studio.krnl.clipbubble.polishtests
+  ClipBubblePolish:
+    type: app-extension
+    platform: iOS
+    sources:
+      - PolishAction
+      - PolishEditor
+      - Shared/PrivacyInfo.xcprivacy
+      - ../Sources/Polish.swift
+      - ../Sources/Marks.swift
+      - ../Sources/Redact.swift
+      - ../Sources/RedactPick.swift
+    info:
+      path: PolishAction/Info.plist
+      properties:
+        CFBundleDisplayName: Polish
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        PolishAppGroup: group.studio.krnl.clipbubble
+        NSPhotoLibraryAddUsageDescription: Save the polished image you choose to Photos.
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.ui-services
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).PolishActionViewController
+          NSExtensionAttributes:
+            NSExtensionActivationRule:
+              NSExtensionActivationSupportsImageWithMaxCount: 1
+    entitlements:
+      path: ClipBubblePolish.entitlements
+      properties:
+        com.apple.security.application-groups: [group.studio.krnl.clipbubble]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: studio.krnl.clipbubble.polish
+        TARGETED_DEVICE_FAMILY: "1"
+        APPLICATION_EXTENSION_API_ONLY: YES
+        LM_SKIP_METADATA_EXTRACTION: YES
   ClipBubbleShare:
     type: app-extension
     platform: iOS

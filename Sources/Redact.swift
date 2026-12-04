@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreML
 import Darwin
 import Foundation
 import Vision
@@ -144,12 +145,26 @@ enum Redactor {
 
     private enum DetectionError: Error { case missingBounds }
 
+    private static func perform(_ requests: [VNRequest], in image: CGImage) throws {
+#if targetEnvironment(simulator)
+        // The simulator can advertise accelerated inference even when a model needs the host CPU.
+        for request in requests {
+            for (stage, devices) in (try? request.supportedComputeStageDevices) ?? [:] {
+                if let cpu = devices.first(where: { if case .cpu = $0 { return true }; return false }) {
+                    request.setComputeDevice(cpu, for: stage)
+                }
+            }
+        }
+#endif
+        try VNImageRequestHandler(cgImage: image).perform(requests)
+    }
+
     private static func recognize(_ image: CGImage, corrected: Bool) throws -> [VNRecognizedTextObservation] {
         let req = VNRecognizeTextRequest()
         req.recognitionLevel = .accurate
         // Language correction "fixes" keys and numbers into words, so it's off when looking for them.
         req.usesLanguageCorrection = corrected
-        try VNImageRequestHandler(cgImage: image).perform([req])
+        try perform([req], in: image)
         return req.results ?? []
     }
 
@@ -219,7 +234,7 @@ enum Redactor {
             textOnce = Once { try Scan.readLines(image, size: size) }
             facesOnce = Once {
                 let req = VNDetectFaceRectanglesRequest()
-                try VNImageRequestHandler(cgImage: image).perform([req])
+                try perform([req], in: image)
                 return (req.results ?? []).map { pixels($0.boundingBox, in: size) }
             }
             detailOnce = Once { try Scan.detail(of: image) }
@@ -298,7 +313,7 @@ enum Redactor {
             rects.quadratureTolerance = 6
             let salient = VNGenerateObjectnessBasedSaliencyImageRequest()
             let animals = VNRecognizeAnimalsRequest()
-            try VNImageRequestHandler(cgImage: image).perform([rects, salient, animals])
+            try perform([rects, salient, animals], in: image)
             var out = (rects.results ?? []).map { pixels($0.boundingBox, in: size) }
             out += (animals.results ?? []).map { pixels($0.boundingBox, in: size) }
             out += (salient.results ?? []).flatMap { $0.salientObjects ?? [] }.map { pixels($0.boundingBox, in: size) }

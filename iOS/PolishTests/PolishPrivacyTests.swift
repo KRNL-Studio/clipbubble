@@ -54,4 +54,36 @@ final class PolishPrivacyTests: XCTestCase {
         let mark = Mark(.measure, [.zero, CGPoint(x: 30, y: 20)])
         XCTAssertEqual(mark.measurementLabel(units: CGSize(width: 2, height: 4)), "100 px  (60×80)")
     }
+
+    func testVisionFindsTargetsAndOCRLeavesCoveredTextOut() async throws {
+        let source = PolishRenderFixtures.source()
+        let size = CGSize(width: source.width, height: source.height)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+        defer { try? FileManager.default.removeItem(at: url) }
+        var fixture = PolishDoc(source: url, size: size, style: PolishPreset.builtIn[0].style)
+        for (text, y) in [("TRAVEL ITINERARY", 32.0), ("PRIVATE", 130.0)] {
+            var label = Mark(.text, [CGPoint(x: 24, y: y)])
+            label.color = .white
+            label.text = text
+            label.size = 30
+            fixture.marks.append(label)
+        }
+        let image = try XCTUnwrap(PolishRenderer.render(fixture, source: source))
+        try XCTUnwrap(PolishRenderer.png(image)).write(to: url)
+        let input = PolishInput(url: url, preview: image, originalSize: size)
+        let vision = PolishVision(input: input)
+        let targets = try await vision.elements()
+        XCTAssertGreaterThanOrEqual(targets.filter { $0.kind == .text }.count, 2)
+
+        var doc = PolishDoc(source: url, size: size, style: PolishPreset.builtIn[0].style)
+        let before = try await vision.text(in: doc).uppercased()
+        XCTAssertTrue(before.contains("PRIVATE"))
+
+        var mask = Mark(.redact, [CGPoint(x: 12, y: 118), CGPoint(x: 210, y: 178)])
+        mask.redaction = .pixelate
+        doc.marks = [mask]
+        let text = try await vision.text(in: doc).uppercased()
+        XCTAssertTrue(text.contains("TRAVEL ITINERARY"))
+        XCTAssertFalse(text.contains("PRIVATE"))
+    }
 }

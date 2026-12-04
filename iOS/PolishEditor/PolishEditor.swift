@@ -143,7 +143,7 @@ private struct PolishWorkspace: View {
         HStack(spacing: 2) {
             Button(action: cancel) {
                 if typeSize.isAccessibilitySize {
-                    Image(systemName: "xmark").frame(minWidth: 44, minHeight: 44)
+                    Image(systemName: "xmark").font(.system(size: 25)).frame(width: 44, height: 44)
                 } else {
                     Text("Cancel").padding(.horizontal, 5).frame(minHeight: 44)
                 }
@@ -152,12 +152,12 @@ private struct PolishWorkspace: View {
 
             Spacer(minLength: 0)
             Button(action: session.undo) {
-                Image(systemName: "arrow.uturn.backward").frame(width: 44, height: 44)
+                Image(systemName: "arrow.uturn.backward").font(.system(size: 22)).frame(width: 44, height: 44)
             }
             .accessibilityLabel("Undo")
             .disabled(!session.history.canUndo)
             Button(action: session.redo) {
-                Image(systemName: "arrow.uturn.forward").frame(width: 44, height: 44)
+                Image(systemName: "arrow.uturn.forward").font(.system(size: 22)).frame(width: 44, height: 44)
             }
             .accessibilityLabel("Redo")
             .disabled(!session.history.canRedo)
@@ -168,7 +168,7 @@ private struct PolishWorkspace: View {
                 showingExport = true
             } label: {
                 if typeSize.isAccessibilitySize {
-                    Image(systemName: "checkmark").frame(minWidth: 44, minHeight: 44)
+                    Image(systemName: "checkmark").font(.system(size: 25)).frame(width: 44, height: 44)
                 } else {
                     Text("Done").fontWeight(.semibold).padding(.horizontal, 5).frame(minHeight: 44)
                 }
@@ -191,8 +191,12 @@ private struct PolishWorkspace: View {
                 } label: {
                     HStack(spacing: 8) {
                         Image(systemName: session.tool.symbol)
+                            .font(.system(size: 24))
+                            .accessibilityHidden(true)
                         Text(session.tool.title).lineLimit(1).minimumScaleFactor(0.75)
-                        Image(systemName: "chevron.up.chevron.down").font(.caption)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 15))
+                            .accessibilityHidden(true)
                     }
                     .frame(maxWidth: .infinity, minHeight: 52)
                     .padding(.horizontal, 8)
@@ -208,7 +212,7 @@ private struct PolishWorkspace: View {
                 showingInspector = true
             } label: {
                 Image(systemName: "slider.horizontal.3")
-                    .font(.title3)
+                    .font(.system(size: 22))
                     .frame(width: 54, height: 52)
                     .contentShape(Rectangle())
             }
@@ -343,6 +347,7 @@ private struct PolishInspector: View {
                                 showingColors = true
                             } label: {
                                 Image(systemName: "eyedropper.halffull")
+                                    .font(.system(size: 18))
                                     .frame(width: 44, height: 44)
                                     .background(.quaternary, in: Circle())
                             }
@@ -419,7 +424,7 @@ private struct PolishInspector: View {
                 .overlay {
                     if current == color {
                         Image(systemName: "checkmark")
-                            .fontWeight(.bold)
+                            .font(.system(size: 16, weight: .bold))
                             .foregroundStyle(Color(uiColor: color.contrast.ui))
                     }
                 }

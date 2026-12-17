@@ -60,7 +60,7 @@ private func shotCardDragDismissTest() {
     var hidden = 0
     card.onHidden = { hidden += 1 }
     let url = testHome.appendingPathComponent("shot-drag.png")
-    card.show(url, beside: NSRect(x: 900, y: 20, width: 64, height: 64), in: NSRect(x: 0, y: 0, width: 1000, height: 800))
+    card.show(url, beside: NSRect(x: offscreenX + 900, y: 20, width: 64, height: 64), in: NSRect(x: offscreenX, y: 0, width: 1000, height: 800))
     check(card.isVisible, "shot card appears for a new screenshot")
     card.state.dragStarted()
     card.state.hovered(false)
@@ -78,8 +78,8 @@ private func shotCardDragDismissTest() {
 
 private func shotCardReplacementTest() {
     let card = ShotCard()
-    let bubble = NSRect(x: 900, y: 20, width: 64, height: 64)
-    let screen = NSRect(x: 0, y: 0, width: 1000, height: 800)
+    let bubble = NSRect(x: offscreenX + 900, y: 20, width: 64, height: 64)
+    let screen = NSRect(x: offscreenX, y: 0, width: 1000, height: 800)
     let first = testHome.appendingPathComponent("shot-first.png")
     let second = testHome.appendingPathComponent("shot-second.png")
     var hidden = 0

@@ -1,6 +1,7 @@
 import Foundation
 
 isolateTestDefaults()
+keepTestsOffscreen()
 signal(SIGPIPE, SIG_IGN)
 let child = ProcessInfo.processInfo.environment["CLIPBUBBLE_CHILD"] != nil
 // Every test gets throwaway data: point Paths at a temp folder before anything touches it.
@@ -55,6 +56,7 @@ onboardingTests()
 do { try editorHandoffQuit() }
 catch { check(false, "handoff quit fixtures: \(error)") }
 
+check(strayWindows.isEmpty, "no test window reached a real display: \(strayWindows.sorted())")
 try? FileManager.default.removeItem(at: testHome)
 print("\(ran) checks, \(failures) failed")
 exit(failures == 0 ? 0 : 1)

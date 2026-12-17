@@ -923,6 +923,9 @@ struct DevicesPage: View {
             SettingsCard(title: "Linked Devices") {
                 if model.directPeers.isEmpty { note("No devices linked yet. Choose a nearby device or scan a QR code.").padding(.vertical, 6) }
                 ForEach(model.directPeers) { peer in linkedRow(peer) }
+                if !model.syncPaused, model.directPeers.contains(where: { !model.isDirectConnected($0) }) {
+                    note("Devices sync when both are on the same Wi-Fi.").padding(.vertical, 4)
+                }
                 Divider().padding(.vertical, 5)
                 Toggle("Pause sync", isOn: Binding(get: { model.syncPaused }, set: {
                     model.syncPaused = $0
@@ -937,7 +940,7 @@ struct DevicesPage: View {
                 Divider().padding(.vertical, 5)
                 HStack(alignment: .center, spacing: 10) {
                     SettingIcon(symbol: "qrcode", tint: .blue)
-                    note("Scan with your iPhone's Camera or ClipBubble app to link directly.")
+                    note("Scan with your iPhone's Camera or ClipBubble app. Syncs when both are on the same Wi-Fi.")
                     Spacer(minLength: 8)
                     Button(qr == nil ? "Show QR Code…" : "Done") { qr == nil ? showQR() : hideQR() }
                         .controlSize(.small)

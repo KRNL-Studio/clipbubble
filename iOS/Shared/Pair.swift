@@ -178,6 +178,7 @@ extension LinkState {
         case .unknownHost, .hostKeyChanged: return "The computer's identity changed. Link it again to trust it"
         case .unresolved where DirectPeers.isDirect(alias), .refused where DirectPeers.isDirect(alias):
             return "Can't reach the computer. Make sure ClipBubble is open there"
+        case .offline where DirectPeers.isDirect(alias): return "Offline. Syncs when both are on the same Wi-Fi"
         case .unresolved: return "Can't find the computer. Is this iPhone on the same Wi-Fi?"
         case .refused: return "The computer isn't accepting connections. Turn on Remote Login or SSH there"
         case .notInstalled: return "ClipBubble isn't installed on the computer"

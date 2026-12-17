@@ -54,6 +54,8 @@ struct Wave3Tests {
         require(Pairing.displayName(for: sshAlias) == "macbook.local", "SSH aliases retain their display fallback")
         require(LinkState.refused.phoneText(for: alias).contains("ClipBubble is open"), "Direct refusal points to ClipBubble")
         require(LinkState.refused.phoneText(for: sshAlias).contains("Remote Login or SSH"), "SSH refusal keeps SSH guidance")
+        require(LinkState.offline(.now).phoneText(for: alias).contains("same Wi-Fi"), "an offline Direct link says what it needs")
+        require(!LinkState.offline(.now).phoneText(for: sshAlias).contains("Wi-Fi"), "an SSH link can work from another network")
 
         linkTrouble(direct: alias, ssh: sshAlias, id: id)
 

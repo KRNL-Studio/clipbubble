@@ -112,6 +112,32 @@ private func directLoopbackTests() throws {
     }
     let qrCode = URLComponents(url: qr, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "c" }?.value
     check(qrCode.map { DirectPeer.validHex($0, length: 32) } == true, "the QR link contains a 128-bit lowercase token")
+    // Answers the call but never speaks: from the other side that's a computer on a network this one can't reach.
+    let silentPort = DirectTestValue<UInt16>()
+    let silentCalls = DirectTestValue<[NWConnection]>()
+    let silent = try NWListener(using: .tcp, on: .any)
+    silent.stateUpdateHandler = { [weak silent] state in
+        if case .ready = state, let number = silent?.port?.rawValue { silentPort.set(number) }
+    }
+    silent.newConnectionHandler = { silentCalls.set((silentCalls.value ?? []) + [$0]); $0.start(queue: .global()) }
+    silent.start(queue: DispatchQueue(label: "clipbubble.direct.test-silent"))
+    defer { silent.cancel(); silentCalls.value?.forEach { $0.cancel() } }
+    guard directWait("silent listener", { silentPort.value != nil }), let silentNumber = silentPort.value else {
+        return check(false, "the silent test listener becomes ready")
+    }
+    let unanswered = DirectTestValue<Result<DirectPeer, Error>>()
+    let silentQR = directQR(directQR(qr, key: "p", value: String(silentNumber)), key: "h", value: "127.0.0.1")
+    Task { // Takes the whole timeout, so it's checked at the end.
+        do {
+            unanswered.set(.success(try await DirectPairingClient.pairQR(
+                url: silentQR, localIdentity: clientIdentity, deviceId: clientId, name: "iPhone", os: "ios")))
+        } catch { unanswered.set(.failure(error)) }
+    }
+    let closed = directResult {
+        try await DirectPairingClient.pairQR(url: directQR(qr, key: "p", value: "1"), localIdentity: clientIdentity,
+                                             deviceId: clientId, name: "iPhone", os: "ios")
+    }
+    if case .failure(DirectPairError.unreachable) = closed {} else { check(false, "a computer that can't be reached says so") }
     let badPin = directQR(qr, key: "fp", value: String(repeating: "a", count: 64))
     let mismatch = directResult {
         try await DirectPairingClient.pairQR(url: badPin, localIdentity: clientIdentity, deviceId: clientId, name: "iPhone", os: "ios")
@@ -121,7 +147,7 @@ private func directLoopbackTests() throws {
         try await DirectPairingClient.pairQR(url: qr, localIdentity: clientIdentity, deviceId: clientId, name: "iPhone", os: "ios")
     }
     check(qrPeer?.addresses == ["127.0.0.1", "::1"] && qrPeer?.port == port && qrPeer?.fingerprint == serverIdentity.fingerprint,
-          "the correct QR pin still works after a wrong-pin dial and keeps its address list")
+          "the same QR code still works after failed tries that never reached it, and keeps its address list")
     let replay = directResult {
         try await DirectPairingClient.pairQR(url: qr, localIdentity: clientIdentity, deviceId: clientId, name: "iPhone", os: "ios")
     }
@@ -175,6 +201,27 @@ private func directLoopbackTests() throws {
     try directOutboundRemainder(local: clientIdentity, engine: engine)
     try directTwoEngines(server: server)
     try macDirectWiringTests(engine: engine, client: clientIdentity)
+    directWait("the silent computer", for: 20) { unanswered.value != nil }
+    if case .failure(DirectPairError.unreachable)? = unanswered.value {} else {
+        check(false, "running out of time before connecting counts as not reaching it, not as no answer")
+    }
+    // The first try is refused at once; the second gets no answer, so it's still going when the state is read.
+    // Saved here and not earlier: saved peers hide the ones the tests above keep in their own defaults.
+    var away = DirectPeer(id: UUID().uuidString.lowercased(), name: "Away", os: "linux", fingerprint: String(repeating: "b", count: 64),
+                          addresses: ["127.0.0.1"], port: 1, lastSeen: 0)
+    DirectPeers.save(away)
+    let link = HostLink(alias: DirectPeers.alias(for: away.id), engine: engine)
+    defer { engine.queue.sync { link.stop() }; DirectPeers.remove(id: away.id, engine: engine) }
+    engine.queue.sync { link.connect() }
+    check(engine.queue.sync { link.state } == .connecting, "a link's first try says Connecting")
+    check(directWait("the first try") { engine.queue.sync { link.state } == .refused }, "a refused try says why")
+    away.port = silentNumber
+    DirectPeers.save(away)
+    let calls = silentCalls.value?.count ?? 0
+    check(directWait("the second try") { (silentCalls.value?.count ?? 0) > calls }, "a link tries again by itself")
+    check(engine.queue.sync { link.state } == .refused, "what's wrong stays on screen while a link tries again")
+    engine.queue.sync { link.redial() }
+    check(directWait("Retry") { engine.queue.sync { link.state } == .connecting }, "asking for another try shows it")
 }
 
 private func macDirectWiringTests(engine: SyncEngine, client: DirectIdentity) throws {
@@ -409,8 +456,8 @@ private func directQR(_ url: URL, key: String, value: String) -> URL {
 }
 
 @discardableResult
-private func directWait(_ description: String, _ condition: () -> Bool) -> Bool {
-    let end = Date().addingTimeInterval(7)
+private func directWait(_ description: String, for seconds: Double = 7, _ condition: () -> Bool) -> Bool {
+    let end = Date().addingTimeInterval(seconds)
     while !condition(), Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
     let success = condition()
     if !success { print("Timed out waiting for \(description)") }

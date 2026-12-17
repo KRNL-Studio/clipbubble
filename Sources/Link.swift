@@ -635,17 +635,19 @@ final class HostLink {
             : #"sh -c 'for p in "$HOME/.local/bin/clipbubble" "$HOME/Applications/ClipBubble.app/Contents/MacOS/ClipBubble" /Applications/ClipBubble.app/Contents/MacOS/ClipBubble; do [ -x "$p" ] && exec "$p" --peer; done; echo CLIPBUBBLE_NOT_INSTALLED >&2; exit 127'"#
     }
 
-    func connect() {
+    /// `quietly` leaves the state as it is until this attempt gets somewhere. A computer that's out of reach takes the
+    /// whole timeout, so showing every retry would read "Connecting…" nearly all the time instead of what's wrong.
+    func connect(quietly: Bool = false) {
         guard !stopped, tunnel == nil, !alias.hasPrefix("-") else { return }
         retry?.cancel()
-        set(.connecting)
+        if !quietly { set(.connecting) }
         stderr = ""
         let t: Tunnel
         do {
             t = try Platform.dial(alias, remoteCommand,
                 stderr: { [weak self] d in self?.engine.queue.async { if (self?.stderr.count ?? 0) < 8192 { self?.stderr += String(decoding: d, as: UTF8.self) } } },
                 exited: { [weak self] in self?.engine.queue.async { self?.exited() } })
-        } catch { set(.offline(Date().addingTimeInterval(backoff))); scheduleRetry(); return }
+        } catch { set(.offline(Date().addingTimeInterval(backoff))); scheduleRetry(quietly: true); return }
         tunnel = t
         t.whenReady(on: engine.queue) { [weak self, weak t] in
             guard let self, let t, self.tunnel === t, !stopped else { return }
@@ -738,7 +740,7 @@ final class HostLink {
         if !next.transient { backoff = max(backoff, 60) }
         if wasLive { backoff = 1 }
         set(next)
-        scheduleRetry()
+        scheduleRetry(quietly: !wasLive)
     }
 
     private func logError(_ message: String) {
@@ -747,8 +749,8 @@ final class HostLink {
         SyncLog.write("\(alias): \(message)")
     }
 
-    private func scheduleRetry() {
-        let w = DispatchWorkItem { [weak self] in self?.connect() }
+    private func scheduleRetry(quietly: Bool) {
+        let w = DispatchWorkItem { [weak self] in self?.connect(quietly: quietly) }
         retry = w
         engine.queue.asyncAfter(deadline: .now() + backoff, execute: w)
         backoff = min(backoff * 2, Platform.retryCap)

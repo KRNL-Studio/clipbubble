@@ -145,14 +145,14 @@ struct DirectPairRequest {
 }
 
 enum DirectPairError: LocalizedError {
-    case invalidURL, invalidDevice, noEndpoint, missingCertificate, identityChanged
+    case invalidURL, invalidDevice, unreachable, missingCertificate, identityChanged
     case timedOut, invalidPreamble, unpaired, rejected(String), network(NWError)
 
     var errorDescription: String? {
         switch self {
         case .invalidURL: return "This isn't a valid ClipBubble Direct pairing code."
         case .invalidDevice: return "The Direct Sync device information is invalid."
-        case .noEndpoint: return "Can't find this device on the network."
+        case .unreachable: return "Can't reach the other device. Check that both are on the same Wi-Fi, then try again."
         case .missingCertificate: return "The other device did not present a Direct Sync certificate."
         case .identityChanged: return "The other device's Direct Sync identity changed."
         case .timedOut: return "The other device did not answer in time."
@@ -604,13 +604,23 @@ private final class DirectExchange: @unchecked Sendable {
 
     func cancel() { finish(.failure(CancellationError())) }
 
+    /// What to tell someone who's linking. Before the other device was reached, every failure means the same thing to
+    /// them: the two aren't on one network. Only after that can it be the other device not answering.
+    func pairError(_ error: Error) -> Error {
+        switch error {
+        case DirectPairError.network: return DirectPairError.unreachable
+        case DirectPairError.timedOut where selected == nil: return DirectPairError.unreachable
+        default: return error
+        }
+    }
+
     private func startFallback() {
         guard !finished, selected == nil else { return }
         fallbackTask?.cancel()
         let endpoints = fallback
         fallback.removeAll()
         for endpoint in endpoints { connect(endpoint) }
-        if connections.isEmpty { finish(.failure(lastFailure ?? .noEndpoint)) }
+        if connections.isEmpty { finish(.failure(lastFailure ?? .unreachable)) }
     }
 
     private func connect(_ endpoint: NWEndpoint) {
@@ -627,7 +637,7 @@ private final class DirectExchange: @unchecked Sendable {
             case .ready: ready(id)
             case .failed(let error), .waiting(let error):
                 failed(id, error: .network(error))
-            case .cancelled: failed(id, error: .noEndpoint)
+            case .cancelled: failed(id, error: .unreachable)
             default: break
             }
         }
@@ -859,7 +869,7 @@ enum DirectPairingClient {
     private static func perform(_ exchange: DirectExchange) async throws -> DirectExchange.Handshake {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                exchange.queue.async { exchange.start { continuation.resume(with: $0) } }
+                exchange.queue.async { exchange.start { continuation.resume(with: $0.mapError(exchange.pairError)) } }
             }
         } onCancel: {
             exchange.queue.async { exchange.cancel() }

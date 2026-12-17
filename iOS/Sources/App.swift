@@ -433,7 +433,7 @@ final class Model: ObservableObject {
             let old = Pairing.sshLinks(to: id, addresses: addresses, name: name ?? "", in: hosts, statuses: statuses)
             guard let replacing = canLink(id: id, name: name ?? "", old: old) else { return limitReached() }
             confirmQR(address: address, name: name) { [weak self] in
-                self?.pairDirectQR(url, addresses: addresses, replacing: replacing)
+                self?.pairDirectQR(url, name: name, addresses: addresses, replacing: replacing)
             }
         case .ssh:
             guard canLinkAnother else { return limitReached() }
@@ -441,7 +441,7 @@ final class Model: ObservableObject {
                 return Prompt.show("Link a computer", Pairing.Failure.badLink.localizedDescription)
             }
             confirmQR(address: link.hosts[0], name: link.name) { [weak self] in
-                self?.beginPairing {
+                self?.beginPairing(with: link.name) {
                     let (alias, name) = try await Pairing.pair(link)
                     return .ssh(alias: alias, name: name)
                 }
@@ -460,7 +460,7 @@ final class Model: ObservableObject {
         confirmingLink = true
         let claimedName = name.map { "The code says this computer is named \($0). " } ?? ""
         Prompt.show("Link the computer at \(address)?",
-                    claimedName + "Linking syncs new copies and the last 7 days of ClipBubble history between this iPhone and the computer. Only link a computer you're setting up right now.",
+                    claimedName + "Linking syncs new copies and the last 7 days of ClipBubble history between this iPhone and the computer, when both are on the same Wi-Fi. Only link a computer you're setting up right now.",
                     ok: "Link", cancel: "Cancel") { [weak self] yes in
             self?.confirmingLink = false
             if yes { onConfirm() }
@@ -471,8 +471,8 @@ final class Model: ObservableObject {
         guard !linking, !confirmingLink else { return }
         let old = Pairing.sshLinks(to: computer.id, addresses: [], name: computer.name, in: hosts, statuses: statuses)
         guard let replacing = canLink(id: computer.id, name: computer.name, old: old) else { return limitReached() }
-        verification = Verification(name: computer.name)
-        beginPairing { [weak self] in
+        beginPairing(with: computer.name) { [weak self] in
+            self?.verification = Verification(name: computer.name)
             let engine = SyncEngine.shared
             let peer = try await DirectPairingClient.pairNearby(
                 endpoint: computer.endpoint, expectedFPPrefix: computer.fingerprintPrefix,
@@ -487,8 +487,8 @@ final class Model: ObservableObject {
         }
     }
 
-    private func pairDirectQR(_ url: URL, addresses: [String], replacing: [String]) {
-        beginPairing {
+    private func pairDirectQR(_ url: URL, name: String?, addresses: [String], replacing: [String]) {
+        beginPairing(with: name) {
             let engine = SyncEngine.shared
             let peer = try await DirectPairingClient.pairQR(
                 url: url, localIdentity: DirectIdentity.shared(deviceId: engine.device),
@@ -500,7 +500,8 @@ final class Model: ObservableObject {
 
     func cancelPairing() { pairingTask?.cancel() }
 
-    private func beginPairing(_ pair: @escaping @MainActor () async throws -> PairedComputer) {
+    /// `pair` can run more than once: not reaching the computer doesn't use up its code, so Try Again needs no new one.
+    private func beginPairing(with name: String?, _ pair: @escaping @MainActor () async throws -> PairedComputer) {
         guard !linking else { return }
         pairingTask = Task {
             defer {
@@ -529,12 +530,17 @@ final class Model: ObservableObject {
                 confirm(alias)
             } catch is CancellationError {
                 return
-            } catch DirectPairError.network(_) {
-                if !Task.isCancelled {
-                    Prompt.show("Link a computer", "Can't reach the computer. Make sure ClipBubble is open there.")
-                }
             } catch {
-                if !Task.isCancelled { Prompt.show("Link a computer", error.localizedDescription) }
+                guard !Task.isCancelled else { return }
+                switch error {
+                case DirectPairError.unreachable, Pairing.Failure.unreachable:
+                    Prompt.show("Your iPhone can't reach \(name ?? "the computer")",
+                                "Check that both are on the same Wi\u{2011}Fi, then try again. If they already are, turn on Local Network for ClipBubble in the Settings app.",
+                                ok: "Try Again", cancel: "Cancel") { [weak self] again in
+                        if again { self?.beginPairing(with: name, pair) }
+                    }
+                default: Prompt.show("Link a computer", error.localizedDescription)
+                }
             }
         }
     }
@@ -766,7 +772,7 @@ struct Welcome: View {
                     point("arrow.down.circle.fill", Brand.sky, "Get ClipBubble for your computer",
                           "It's free for Mac, Windows and Linux at clipbubble.krnl.studio, and keeps 7 days of what you copy.")
                     point("link.circle.fill", Brand.lavender, "Link a nearby computer",
-                          "Open ClipBubble on your computer, then select it on your iPhone and confirm the matching code.")
+                          "With both on the same Wi-Fi, open ClipBubble on your computer, then select it on your iPhone and confirm the matching code.")
                     point("keyboard.fill", Brand.peach, "Reuse your history", "Save items from the share sheet, or use the ClipBubble keyboard to type text in supported fields and copy images and files for pasting.")
                 }
             }
@@ -1003,8 +1009,7 @@ struct Computers: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
                 Circle().fill(live > 0 ? Color.green : .orange).frame(width: 7, height: 7)
-                Text(live == hosts.count ? (live == 1 ? "Syncing with 1 computer" : "Syncing with \(live) computers")
-                     : "\(live) of \(hosts.count) computers online")
+                Text(summary)
                     .font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
             }
             .padding(.leading, 4)
@@ -1033,6 +1038,15 @@ struct Computers: View {
     }
 
     private var live: Int { hosts.filter { statuses[$0]?.ok == true }.count }
+
+    private var summary: String {
+        if live == hosts.count { return live == 1 ? "Syncing with 1 computer" : "Syncing with \(live) computers" }
+        // Nothing linked directly can be reached: most often this iPhone is on another network.
+        if live == 0, let offline = hosts.first(where: {
+            if DirectPeers.isDirect($0), case .offline? = statuses[$0] { true } else { false }
+        }), let state = statuses[offline] { return state.phoneText(for: offline) }
+        return "\(live) of \(hosts.count) computers online"
+    }
 }
 
 /// A computer that won't sync until you do something about it, said plainly above the cards.
@@ -1239,7 +1253,7 @@ struct SettingsView: View {
                         VStack(alignment: .leading, spacing: 3) {
                             Text("ClipBubble").font(.title3.weight(.heavy)).fontDesign(.rounded).foregroundStyle(Brand.ink)
                             Text(model.hosts.isEmpty ? "No computers linked yet"
-                                 : model.hosts.count == 1 ? "Syncing with 1 computer" : "Syncing with \(model.hosts.count) computers")
+                                 : model.hosts.count == 1 ? "1 computer linked" : "\(model.hosts.count) computers linked")
                                 .font(.subheadline.weight(.medium)).foregroundStyle(Brand.ink.opacity(0.7))
                         }
                         Spacer(minLength: 0)
@@ -1390,7 +1404,10 @@ struct LinkSheet: View {
                     Text("Nearby Computers")
                 } footer: {
                     if !model.linking {
-                        Text("Open ClipBubble on your Mac, Windows or Linux computer. Linking syncs new copies and the last 7 days of ClipBubble history between your devices.")
+                        VStack(alignment: .leading, spacing: 8) {
+                            Label("Syncs when both are on the same Wi-Fi", systemImage: "wifi").fontWeight(.semibold)
+                            Text("Open ClipBubble on your Mac, Windows or Linux computer. Linking syncs new copies and the last 7 days of ClipBubble history between your devices.")
+                        }
                     }
                 }
                 .listRowBackground(Brand.card)

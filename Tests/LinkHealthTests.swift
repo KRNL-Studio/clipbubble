@@ -43,7 +43,7 @@ func linkHealthTests() {
     check(ids { $0.sshPhones = ["iPhone"]; $0.remoteLogin = false } == ["remote-login"], "Remote Login off is the cause")
     check(ids { $0.sshPhones = ["iPhone"]; $0.phonePaired = 9_990 } == [], "a new iPhone gets a moment to connect")
     check(ids { $0.sshPhones = ["iPhone"]; $0.phonePaired = 9_900 } == ["phone-silent"], "then its silence is said")
-    check(ids { $0.directDown = true } == ["direct-listener"], "a dead listener is said")
+    check(ids { $0.directDown = "no Keychain" } == ["direct-listener"], "a dead listener is said")
 
     let hello = Hello(proto: 1, device: "d", name: "Dev", os: "linux", version: "1.0", clock: 0)
     func link(_ state: LinkState, held: Double = 0, alias: String = "sam@dev", paused: Bool = false) -> [String] {

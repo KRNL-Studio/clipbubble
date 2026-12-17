@@ -31,8 +31,8 @@ final class LinkHealth: ObservableObject {
         /// When an iPhone's key was last added, and when an iPhone last got through over SSH.
         var phonePaired = 0.0
         var phoneSeen = 0.0
-        /// Devices are linked directly, but nothing here is listening for them.
-        var directDown = false
+        /// Why nothing here is listening for directly linked devices.
+        var directDown: String?
         var links: [Link] = []
     }
 
@@ -60,9 +60,9 @@ final class LinkHealth: ObservableObject {
                                      detail: "Open ClipBubble on it, on the same Wi-Fi as this Mac. If that doesn't help: \(relink)", fix: .devices))
             }
         }
-        if f.directDown {
+        if let why = f.directDown {
             out.append(LinkIssue(id: "direct-listener", title: "Linked devices can't reach this Mac",
-                                 detail: "Direct Sync isn't listening. Quit ClipBubble and open it again.", fix: .devices))
+                                 detail: "Direct Sync couldn't start. Quit ClipBubble and open it again. (\(why))", fix: .devices))
         }
         for l in f.links {
             guard let (detail, fix) = trouble(l.state, alias: l.alias, held: f.now - l.since) else { continue }
@@ -119,7 +119,7 @@ final class LinkHealth: ObservableObject {
         f.ruleChanged = ssh.rule?.changed ?? 0
         f.phonePaired = defaults.double(forKey: "sync.phonePaired")
         f.phoneSeen = defaults.double(forKey: "sync.phoneSeen")
-        f.directDown = DirectRuntime.shared.failed && !DirectPeers.all.isEmpty
+        f.directDown = DirectPeers.all.isEmpty ? nil : DirectRuntime.shared.failure
         f.links = hosts.compactMap { alias in
             guard let state = engine.statuses[alias] else { return nil }
             // A retry passes through Connecting…, which says nothing about whether the trouble is over.

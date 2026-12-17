@@ -354,8 +354,8 @@ private func checkSaveThroughSymlinks(source: URL, image: CGImage, handoffRoot: 
 
 private func checkPolishedDragLifecycle(source: URL, output: OneShot.Output?, png: Data?) {
     let card = ShotCard()
-    let bubble = NSRect(x: 900, y: 20, width: 64, height: 64)
-    let screen = NSRect(x: 0, y: 0, width: 1000, height: 800)
+    let bubble = NSRect(x: offscreenX + 900, y: 20, width: 64, height: 64)
+    let screen = NSRect(x: offscreenX, y: 0, width: 1000, height: 800)
     var hidden = 0
     card.onHidden = { hidden += 1 }
     defer { card.hide(animated: false) }

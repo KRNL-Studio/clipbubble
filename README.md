@@ -113,7 +113,7 @@ The iPhone app lives in [`iOS/`](iOS). It shows the history from your computers,
 
 **Link a computer:** on the computer, open ClipBubble → Settings → Sync over SSH → **Link iPhone…**, and scan the code with the iPhone's Camera. On Linux without a desktop, run `clipbubble --pair` and scan the code it prints. The iPhone sends its key over your Wi-Fi, and the computer lets that key run ClipBubble and nothing else.
 - On Windows, the first link asks to turn on OpenSSH Server, which the iPhone connects to. Installing it can take a few minutes.
-- On Linux, the SSH server must be running (`sudo apt install openssh-server` on Ubuntu). If your firewall is on, let the iPhone through once with `sudo ufw allow 22,47821/tcp`.
+- On Linux, the SSH server must be running (`sudo apt install openssh-server` on Ubuntu). If your firewall is on, let the iPhone through once with `sudo ufw allow 22,47821,47822/tcp`.
 - The iPhone syncs while ClipBubble or its keyboard is open, because iOS doesn't let apps keep a connection in the background.
 
 **Install:** the app isn't on the App Store yet. To try it now, install [XcodeGen](https://github.com/yonaskolb/XcodeGen), run `xcodegen generate` in `iOS/`, open `ClipBubble.xcodeproj` in Xcode and run it on your iPhone.

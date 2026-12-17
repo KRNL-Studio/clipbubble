@@ -6,6 +6,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 from urllib.parse import parse_qs, urlparse
 
 from clipbubble import pairing, peers, qr
@@ -25,6 +26,17 @@ class QR(unittest.TestCase):
         lines = qr.terminal("HELLO").split("\n")
         self.assertEqual(len(lines), (21 + 8 + 1) // 2)
         self.assertTrue(all(line.startswith("\033[30;107m    ") for line in lines))
+
+
+class Firewall(unittest.TestCase):
+    def test_the_hint_opens_the_ports_each_link_uses(self):
+        with mock.patch.object(Path, "read_text", return_value="ENABLED=yes\n"):
+            self.assertIn("ufw allow 22,47821,47822/tcp", pairing.firewall_hint())
+            self.assertIn("ufw allow 47822/tcp", pairing.firewall_hint(direct=True))
+        with mock.patch.object(Path, "read_text", side_effect=OSError), \
+                mock.patch.object(pairing.subprocess, "run", return_value=mock.Mock(returncode=0)):
+            self.assertNotIn("ssh", pairing.firewall_hint(direct=True))
+            self.assertIn("--add-port=47821/tcp --add-port=47822/tcp", pairing.firewall_hint())
 
 
 class Pairing(unittest.TestCase):

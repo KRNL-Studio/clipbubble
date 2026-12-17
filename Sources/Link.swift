@@ -352,6 +352,10 @@ final class SyncEngine {
                 for d in db.devices() where d.id != h.device { s.send(.device(id: d.id, name: d.name, os: d.os)) }
             }
             s.link?.helloReceived(h)
+            // It came in through the SSH relay: proof that this computer's SSH lets the iPhone in (see LinkHealth).
+            if h.os == "ios", s.link == nil, s.directPeerID == nil {
+                Platform.defaults.set(Date().timeIntervalSince1970, forKey: "sync.phoneSeen")
+            }
             SyncLog.write("linked with \(h.name) (\(h.os) \(h.version))")
             publishStatus()
         case .summary(let stamps):

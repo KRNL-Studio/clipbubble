@@ -329,10 +329,28 @@ struct PhonePairing: View {
         }
         let s = PairingServer()
         s.onReady = { qr = PairingServer.qr($0); note = "Scan with the iPhone's Camera, or in ClipBubble on the iPhone. Same Wi-Fi as this Mac." }
-        s.onPaired = { name in qr = nil; server = nil; phones = AuthorizedKeys.phones(); note = "Linked \(name). It syncs whenever ClipBubble is open there." }
+        s.onPaired = { name in qr = nil; server = nil; phones = AuthorizedKeys.phones(); confirm(name) }
         s.onGaveUp = { qr = nil; server = nil; note = "Too many wrong codes. Choose Link iPhone (SSH)… for a new code." }
         server = s
         s.start()
+    }
+
+    /// Its key is added, but that says nothing about whether SSH lets it in. Only the phone connecting does.
+    private func confirm(_ name: String) {
+        note = "Added \(name). Waiting for it to connect…"
+        LinkHealth.shared.checkSSH()
+        let added = Platform.defaults.double(forKey: "sync.phonePaired")
+        Task { @MainActor in
+            for _ in 0..<Int(LinkHealth.phoneGrace) {
+                try? await Task.sleep(for: .seconds(1))
+                if Platform.defaults.double(forKey: "sync.phoneSeen") >= added {
+                    note = "Linked \(name), and it's syncing. It syncs whenever ClipBubble is open there."
+                    return LinkHealth.shared.refresh()
+                }
+            }
+            LinkHealth.shared.refresh()
+            note = "\(name) was added but couldn't connect. " + (LinkHealth.shared.issues.first { !$0.id.hasPrefix("link:") }?.detail ?? "Open ClipBubble on it, on the same Wi-Fi.")
+        }
     }
 
     private func stop() {
@@ -866,6 +884,7 @@ final class Screencapture {
 
 struct DevicesPage: View {
     @ObservedObject var model: Model
+    @ObservedObject private var health = LinkHealth.shared
     @EnvironmentObject private var nav: AppNav
     @State private var advanced = false
     @State private var pairing: NearbyPairing?
@@ -896,6 +915,11 @@ struct DevicesPage: View {
 
     var body: some View {
         SettingsPage(page: .devices) {
+            if !health.issues.isEmpty {
+                SettingsCard(title: "Needs Attention") {
+                    ForEach(health.issues) { issueRow($0) }
+                }
+            }
             SettingsCard(title: "Linked Devices") {
                 if model.directPeers.isEmpty { note("No devices linked yet. Choose a nearby device or scan a QR code.").padding(.vertical, 6) }
                 ForEach(model.directPeers) { peer in linkedRow(peer) }
@@ -937,12 +961,31 @@ struct DevicesPage: View {
         }
         .onReceive(nav.windowVisibility) { visible in
             DirectRuntime.shared.setDevicesVisible(visible)
-            if visible { model.refreshDirectPeers() } else { stopPairing() }
+            if visible { model.refreshDirectPeers(); LinkHealth.shared.checkSSH() } else { stopPairing() }
         }
         .onDisappear {
             DirectRuntime.shared.setDevicesVisible(false)
             stopPairing()
         }
+    }
+
+    private func issueRow(_ issue: LinkIssue) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            SettingIcon(symbol: "exclamationmark.triangle.fill", tint: .orange).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(issue.title).font(.system(size: 13, weight: .medium))
+                note(issue.detail)
+            }
+            Spacer(minLength: 8)
+            Button(issue.fix == .devices && !issue.id.hasPrefix("link:") ? "Show QR Code…" : issue.button) {
+                // Already on this page: go to the part of it that fixes the problem.
+                if issue.fix != .devices { health.fix(issue) { _ in } }
+                else if issue.id.hasPrefix("link:"), !issue.id.hasPrefix("link:" + DirectPeers.prefix) { advanced = true }
+                else if qr == nil { showQR() }
+            }
+            .controlSize(.small)
+        }
+        .padding(.vertical, 6)
     }
 
     private func linkedRow(_ peer: DirectPeer) -> some View {

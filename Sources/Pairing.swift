@@ -113,6 +113,7 @@ final class PairingServer {
                 try AuthorizedKeys.add(key: key, name: name)
                 reply = ["ok": true, "user": NSUserName(), "name": SyncEngine.shared.name, "hostKey": Self.hostKey() ?? ""]
                 SyncLog.write("paired with \(name)")
+                Platform.defaults.set(Date().timeIntervalSince1970, forKey: "sync.phonePaired")
                 stop()
                 DispatchQueue.main.async { self.onPaired(name) }
             } catch {
@@ -176,13 +177,18 @@ enum AuthorizedKeys {
         let parts = key.split(separator: " ")
         guard parts.count == 2, parts[0] == "ssh-ed25519", parts[1].allSatisfy({ $0.isLetter || $0.isNumber || "+/=".contains($0) }),
               let exe = Bundle.main.executablePath, !exe.contains("'") else { throw Failure.badKey }
-        let label = name.filter { $0.isLetter || $0.isNumber || $0 == " " || $0 == "-" }.prefix(40)
+        let label = label(name)
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         // Pairing the same phone again replaces its line, so a moved app gets a working path.
         var kept = try lines(of: file).filter { $0.range(of: Data(parts[1].utf8)) == nil }
         while kept.last?.isEmpty == true { kept.removeLast() }
         kept.append(Data("restrict,command=\"'\(exe)' --peer\" \(key) ClipBubble on \(label)".utf8))
         try write(kept, to: file)
+    }
+
+    /// The name as it's kept in the file.
+    static func label(_ name: String) -> String {
+        String(name.filter { $0.isLetter || $0.isNumber || $0 == " " || $0 == "-" }.prefix(40))
     }
 
     /// The phones linked to this computer, by the name each one gave and the key that identifies it.

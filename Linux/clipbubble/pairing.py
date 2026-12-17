@@ -23,6 +23,7 @@ LAUNCHER = Path.home() / ".local/bin/clipbubble"
 SSH_DIR = Path.home() / ".ssh"
 # A fixed port, so one firewall rule covers pairing. Any free port does if another app has it.
 PORT = 47821
+DIRECT_PORT = 47822   # direct.PORT, which needs the cryptography package to import
 # Interfaces a phone can't reach: containers, bridges and VMs on this machine.
 _VIRTUAL = re.compile(r"^(lo|docker|br-|veth|virbr|vmnet|vboxnet|podman|cni|flannel|lxc|lxd)")
 
@@ -179,12 +180,13 @@ def host_key():
         return None
 
 
-def firewall_hint():
-    """How to let the phone in, when a firewall that drops it by default is on. Its rules need root to read, so this
+def firewall_hint(direct=False):
+    """How to let another device in, over Direct Sync alone or over SSH too, when a firewall that drops it by default is on. Its rules need root to read, so this
     can't tell whether they already allow it."""
     try:
         if "ENABLED=yes" in Path("/etc/ufw/ufw.conf").read_text():
-            return f"If the iPhone can't connect, let it through your firewall once: sudo ufw allow 22,{PORT}/tcp"
+            ports = DIRECT_PORT if direct else f"22,{PORT},{DIRECT_PORT}"
+            return f"If it can't connect, let it through your firewall once: sudo ufw allow {ports}/tcp"
     except OSError:
         pass
     try:
@@ -192,8 +194,9 @@ def firewall_hint():
     except OSError:
         firewalld = False
     if firewalld:
-        return (f"If the iPhone can't connect, let it through your firewall once: sudo firewall-cmd --permanent "
-                f"--add-service=ssh --add-port={PORT}/tcp && sudo firewall-cmd --reload")
+        ssh = "" if direct else f"--add-service=ssh --add-port={PORT}/tcp "
+        return (f"If it can't connect, let it through your firewall once: sudo firewall-cmd --permanent "
+                f"{ssh}--add-port={DIRECT_PORT}/tcp && sudo firewall-cmd --reload")
     return None
 
 

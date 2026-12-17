@@ -106,6 +106,8 @@ final class Model: ObservableObject {
     @Published private(set) var revision = 0
     @Published var hosts: [String] = SyncEngine.enabledHosts
     @Published var statuses: [String: LinkState] = [:]
+    /// Computers that won't sync until you do something, for the banner in Recent.
+    @Published private(set) var troubles: [LinkTrouble] = []
     @Published var devices: [String: String] = [:]
     @Published var query = "" { didSet { reload() } }
     @Published private(set) var transfers: [String: Transfer] = [:]
@@ -128,11 +130,14 @@ final class Model: ObservableObject {
     }
 
     private enum PairedComputer {
-        case direct(DirectPeer)
+        /// With every address its code gave, and the old links it takes the place of.
+        case direct(DirectPeer, addresses: [String] = [], replacing: [String] = [])
         case ssh(alias: String, name: String)
     }
 
     private var confirmingLink = false
+    /// The computer just linked, until it syncs or doesn't.
+    @Published private var confirming: String?
     private var inForeground = false
     private var browser: DirectBrowser?
     private var demo = false
@@ -168,7 +173,7 @@ final class Model: ObservableObject {
         }
         let engine = SyncEngine.shared
         engine.onReceived = { [weak self] in self?.reloadSoon() }
-        engine.onStatus = { [weak self] in self?.statuses = engine.statuses; self?.reloadSoon() }
+        engine.onStatus = { [weak self] in self?.statuses = engine.statuses; self?.findTrouble(); self?.reloadSoon() }
         engine.onApplied = { [weak self] _, peer in self?.say("On \(peer)'s clipboard") }
         engine.onTransfers = { [weak self] in self?.transfers = $0 }
         engine.start()
@@ -228,8 +233,12 @@ final class Model: ObservableObject {
     func heartbeat(_ on: Bool) {
         beat?.invalidate()
         Platform.defaults.set(on ? Date().timeIntervalSince1970 : 0, forKey: "app.alive")
+        connectingSince = [:]
         guard on else { return }
-        beat = .scheduledTimer(withTimeInterval: 4, repeats: true) { _ in Platform.defaults.set(Date().timeIntervalSince1970, forKey: "app.alive") }
+        beat = .scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in
+            Platform.defaults.set(Date().timeIntervalSince1970, forKey: "app.alive")
+            Task { @MainActor in self?.findTrouble() }
+        }
     }
 
     /// A link coming up delivers a burst of items and status changes; they share one read of the history instead of
@@ -278,6 +287,7 @@ final class Model: ObservableObject {
 
     func remove(_ alias: String) {
         hosts.removeAll { $0 == alias }
+        defer { findTrouble() }
         if let id = DirectPeers.deviceId(from: alias) {
             Pairing.unlinkDirect(id: id)
             updateDiscovery()
@@ -303,6 +313,32 @@ final class Model: ObservableObject {
         guard showingLinkSheet else { paywall = .computers; return }
         showingLinkSheet = false
         Task { try? await Task.sleep(nanoseconds: 450_000_000); paywall = .computers }
+    }
+
+    /// Opens Link a computer to link one again. It takes the old link's place, so it's free.
+    func relink() { showingLinkSheet = true }
+
+    private var connectingSince: [String: Double] = [:]
+    private func findTrouble() {
+        let now = Date().timeIntervalSince1970
+        let found: [LinkTrouble] = hosts.compactMap { alias in
+            guard alias != confirming else { return nil }
+            var state = statuses[alias] ?? .connecting
+            if state == .connecting {
+                // Keep the warning while its link tries again, rather than blinking it away and back.
+                if let shown = troubles.first(where: { $0.alias == alias }) { return shown }
+                // A computer that's gone can take half a minute to time out. This long without an answer says it already.
+                let since = connectingSince[alias] ?? now
+                connectingSince[alias] = since
+                guard now - since >= 8 else { return nil }
+                state = .offline(Date())
+            } else {
+                connectingSince[alias] = nil
+            }
+            return LinkTrouble.find(alias: alias, name: HostRow(alias: alias, state: state).name, state: state,
+                                    lastLive: Platform.defaults.double(forKey: "sync.lastLive." + alias), now: now)
+        }
+        if found != troubles { withAnimation(.snappy) { troubles = found } }
     }
 
     func redialAll() { hosts.forEach { SyncEngine.shared.redial($0) } }
@@ -385,17 +421,22 @@ final class Model: ObservableObject {
     /// the computer you link gets everything you copy. Its address leads, since it can call itself anything.
     func open(_ url: URL) {
         guard let route = Pairing.QRRoute(url), !linking, !confirmingLink else { return }
-        guard canLinkAnother else { return limitReached() }
         switch route {
         case .direct:
             let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
-            guard let address = items?.first(where: { $0.name == "h" })?.value?.split(separator: ",").first else {
+            func item(_ name: String) -> String? { items?.first { $0.name == name }?.value }
+            let addresses = item("h")?.split(separator: ",").map(String.init) ?? []
+            guard let address = addresses.first else {
                 return Prompt.show("Link a computer", Pairing.Failure.badLink.localizedDescription)
             }
-            confirmQR(address: String(address), name: items?.first(where: { $0.name == "n" })?.value) { [weak self] in
-                self?.pairDirectQR(url)
+            let (id, name) = (item("id") ?? "", item("n"))
+            let old = Pairing.sshLinks(to: id, addresses: addresses, name: name ?? "", in: hosts, statuses: statuses)
+            guard let replacing = canLink(id: id, name: name ?? "", old: old) else { return limitReached() }
+            confirmQR(address: address, name: name) { [weak self] in
+                self?.pairDirectQR(url, addresses: addresses, replacing: replacing)
             }
         case .ssh:
+            guard canLinkAnother else { return limitReached() }
             guard let link = Pairing.Link(url) else {
                 return Prompt.show("Link a computer", Pairing.Failure.badLink.localizedDescription)
             }
@@ -406,6 +447,13 @@ final class Model: ObservableObject {
                 }
             }
         }
+    }
+
+    /// The old links this computer takes the place of, or nil when it would be one more than free ClipBubble links.
+    private func canLink(id: String, name: String, old: [String] = []) -> [String]? {
+        if canLinkAnother || hosts.contains(DirectPeers.alias(for: id)) { return old }
+        let replacing = old.isEmpty ? Pairing.replaces(name, in: hosts, statuses: statuses) : old
+        return hosts.count - replacing.count < Tier.freeComputers ? replacing : nil
     }
 
     private func confirmQR(address: String, name: String?, onConfirm: @escaping () -> Void) {
@@ -421,7 +469,8 @@ final class Model: ObservableObject {
 
     func pairNearby(_ computer: DiscoveredPeer) {
         guard !linking, !confirmingLink else { return }
-        guard canLinkAnother || hosts.contains(DirectPeers.alias(for: computer.id)) else { return limitReached() }
+        let old = Pairing.sshLinks(to: computer.id, addresses: [], name: computer.name, in: hosts, statuses: statuses)
+        guard let replacing = canLink(id: computer.id, name: computer.name, old: old) else { return limitReached() }
         verification = Verification(name: computer.name)
         beginPairing { [weak self] in
             let engine = SyncEngine.shared
@@ -434,18 +483,18 @@ final class Model: ObservableObject {
                 self.verification?.code = code
             }
             guard peer.id == computer.id else { throw DirectPairError.invalidDevice }
-            return .direct(peer)
+            return .direct(peer, replacing: replacing)
         }
     }
 
-    private func pairDirectQR(_ url: URL) {
+    private func pairDirectQR(_ url: URL, addresses: [String], replacing: [String]) {
         beginPairing {
             let engine = SyncEngine.shared
             let peer = try await DirectPairingClient.pairQR(
                 url: url, localIdentity: DirectIdentity.shared(deviceId: engine.device),
                 deviceId: engine.device, name: engine.name, os: Platform.os
             )
-            return .direct(peer)
+            return .direct(peer, addresses: addresses, replacing: replacing)
         }
     }
 
@@ -463,9 +512,11 @@ final class Model: ObservableObject {
                 try Task.checkCancellation()
                 let alias: String
                 switch computer {
-                case .direct(let peer):
+                case .direct(let peer, let addresses, let replacing):
                     DirectPeers.save(peer)
                     alias = DirectPeers.alias(for: peer.id)
+                    let old = Pairing.sshLinks(to: peer.id, addresses: addresses + peer.addresses, name: peer.name, in: hosts, statuses: statuses)
+                    Set(old + replacing).forEach(remove)
                     add(alias)
                 case .ssh(let host, let name):
                     alias = host
@@ -475,7 +526,7 @@ final class Model: ObservableObject {
                 }
                 SyncEngine.shared.redial(alias)
                 showingLinkSheet = false
-                say("Linked with \(Pairing.displayName(for: alias))")
+                confirm(alias)
             } catch is CancellationError {
                 return
             } catch DirectPairError.network(_) {
@@ -488,8 +539,32 @@ final class Model: ObservableObject {
         }
     }
 
+    /// Trusting each other isn't syncing yet: says it's linked once it syncs, and why not if it doesn't.
+    private func confirm(_ alias: String) {
+        confirming = alias
+        Task {
+            var waited = 0.0
+            // A reason that won't clear by itself ends the wait; it stops counting while the app is away.
+            while waited < 15, hosts.contains(alias), statuses[alias]?.ok != true, statuses[alias]?.transient != false {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                if inForeground { waited += 0.25 }
+            }
+            guard confirming == alias else { return }
+            confirming = nil
+            findTrouble()
+            guard hosts.contains(alias) else { return }
+            let name = Pairing.displayName(for: alias), state = statuses[alias] ?? .connecting
+            if state.ok { return say("Linked with \(name)") }
+            Prompt.show("\(name) is added, but isn't syncing yet", LinkTrouble.explain(state, alias: alias))
+        }
+    }
+
     /// What the bottom line shows: linking for as long as it lasts, or what just happened.
-    var line: Line? { linking ? Line(text: "Linking…", look: .busy) : toast }
+    var line: Line? {
+        if linking { return Line(text: "Linking…", look: .busy) }
+        if let confirming { return Line(text: "Connecting to \(Pairing.displayName(for: confirming))…", look: .busy) }
+        return toast
+    }
 
     /// Shows a line for `seconds`, or until the next one replaces it.
     func say(_ s: String, _ look: Line.Look = .done, for seconds: Double = 2.5) {
@@ -570,6 +645,7 @@ struct HistoryView: View {
                 if model.hosts.isEmpty {
                     LinkHero { model.requestLink() }
                 } else {
+                    ForEach(model.troubles) { TroubleBanner(trouble: $0) { model.relink() } }
                     Computers(hosts: model.hosts, statuses: model.statuses) { model.requestLink() }
                 }
                 if !model.transfers.isEmpty {
@@ -632,8 +708,8 @@ struct HistoryView: View {
         .background(Brand.background)
         .animation(.snappy, value: model.clips.map(\.hash))
         .overlay {
-            // Before anything is linked, the card above already says what to do.
-            if model.clips.isEmpty && model.locked == 0 && !(model.hosts.isEmpty && model.query.isEmpty) {
+            // Before anything is linked, or while a link needs fixing, the card above already says what to do.
+            if model.clips.isEmpty && model.locked == 0 && !((model.hosts.isEmpty || !model.troubles.isEmpty) && model.query.isEmpty) {
                 ContentUnavailableView {
                     Label {
                         Text(model.query.isEmpty ? "Nothing copied yet" : "No matches")
@@ -957,6 +1033,33 @@ struct Computers: View {
     }
 
     private var live: Int { hosts.filter { statuses[$0]?.ok == true }.count }
+}
+
+/// A computer that won't sync until you do something about it, said plainly above the cards.
+struct TroubleBanner: View {
+    let trouble: LinkTrouble
+    let relink: () -> Void
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 14) {
+            IconTile(symbol: "exclamationmark.triangle.fill", color: Brand.peach, size: 40, filled: true).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(trouble.title).font(.headline).fontDesign(.rounded)
+                Text(trouble.detail).font(.subheadline).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Button {
+                    if trouble.relink { relink() } else { SyncEngine.shared.redial(trouble.alias) }
+                } label: {
+                    Text(trouble.relink ? "Link Again" : "Try Again").font(.subheadline.weight(.bold)).fontDesign(.rounded)
+                        .foregroundStyle(Brand.ink).padding(.horizontal, 14).padding(.vertical, 8)
+                        .background(Brand.sky, in: Capsule())
+                        .frame(minHeight: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(Pressable())
+            }
+            Spacer(minLength: 0)
+        }
+        .brandCard()
+    }
 }
 
 struct HostCard: View {

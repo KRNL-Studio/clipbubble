@@ -1,7 +1,9 @@
 name: Mac
 
 on:
+  # Branches are checked by their pull request.
   push:
+    branches: [main]
     paths: ['Sources/**', 'Tests/**', 'Linux/**', 'Windows/SyncTests/**', 'Windows/Sources/**', 'tests.sh', '.github/workflows/macos.yml']
   pull_request:
     paths: ['Sources/**', 'Tests/**', 'Linux/**', 'Windows/SyncTests/**', 'Windows/Sources/**', 'tests.sh', '.github/workflows/macos.yml']
@@ -9,6 +11,11 @@ on:
 
 permissions:
   contents: read
+
+# A newer push to a pull request replaces the run in progress.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   test:

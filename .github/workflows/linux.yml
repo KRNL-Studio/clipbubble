@@ -1,7 +1,9 @@
 name: Linux
 
 on:
+  # Branches are checked by their pull request.
   push:
+    branches: [main]
     paths: ['Linux/**', 'Tests/fixtures/**', '.github/workflows/linux.yml']
   pull_request:
     paths: ['Linux/**', 'Tests/fixtures/**', '.github/workflows/linux.yml']
@@ -12,6 +14,11 @@ on:
 # Read-only by default. Only the release job below can write, and only when a release is published.
 permissions:
   contents: read
+
+# A newer push to a pull request replaces the run in progress.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   build:

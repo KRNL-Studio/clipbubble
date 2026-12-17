@@ -467,6 +467,7 @@ struct AppRootView: View {
 
 struct Sidebar: View {
     @ObservedObject var model: Model
+    @ObservedObject private var health = LinkHealth.shared
     @ObservedObject var nav: AppNav
     @ObservedObject private var updater = Updater.shared
 
@@ -480,6 +481,9 @@ struct Sidebar: View {
                                 HStack {
                                     Text(page.title)
                                     Spacer()
+                                    if page == .devices, let issue = health.issues.first {
+                                        Circle().fill(Color.orange).frame(width: 7, height: 7).accessibilityLabel(issue.title)
+                                    }
                                     if page == .general, updateAvailable { Circle().fill(Color.accentColor).frame(width: 7, height: 7) }
                                 }
                             } icon: {

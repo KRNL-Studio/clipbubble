@@ -115,6 +115,9 @@ def run_pair_direct():
     def show(link):
         print(qr.terminal(link))
         print("Scan in ClipBubble or open this link on the other device.")
+        hint = pairing.firewall_hint(direct=True)
+        if hint:
+            print(hint)
         print(link, flush=True)
 
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:

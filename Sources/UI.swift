@@ -566,6 +566,7 @@ final class MenuAction: NSObject {
 
 struct BubbleFace: View {
     @ObservedObject var model: Model
+    @ObservedObject private var health = LinkHealth.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var ringScale: CGFloat = 1
     @State private var ringOpacity = 0.0
@@ -598,6 +599,9 @@ struct BubbleFace: View {
             if model.syncPaused && !SyncEngine.enabledHosts.isEmpty {
                 Image(systemName: "pause.circle.fill").font(.system(size: 13)).foregroundStyle(.white, Color.orange)
                     .offset(x: -4, y: 4).help("Sync is paused")
+            } else if let issue = health.issues.first {
+                Image(systemName: "exclamationmark.circle.fill").font(.system(size: 13)).foregroundStyle(.white, Color.orange)
+                    .offset(x: -4, y: 4).help(issue.title).accessibilityLabel(issue.title)
             }
         }
         .animation(reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.25, dampingFraction: 0.7), value: model.unseen)
@@ -816,6 +820,7 @@ struct Tile: View {
 
 struct PanelView: View {
     @ObservedObject var model: Model
+    @ObservedObject private var health = LinkHealth.shared
     @ObservedObject private var updater = Updater.shared
     @FocusState private var searchFocused: Bool
     @Namespace private var highlight
@@ -861,6 +866,11 @@ struct PanelView: View {
             .animation(Motion.snappy, value: model.previewing)
             .frame(maxHeight: .infinity)
 
+            if let issue = health.issues.first {
+                linkBanner(issue, more: health.issues.count - 1)
+                    .padding(.horizontal, 12).padding(.bottom, 8)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
             if let toast = model.polishToast {
                 polishToast(source: toast.source, thumbnail: toast.thumbnail)
                     .padding(.horizontal, 12).padding(.bottom, 8)
@@ -870,6 +880,22 @@ struct PanelView: View {
             footer
         }
         .animation(Motion.snappy, value: model.polishToast?.source)
+        .animation(Motion.snappy, value: health.issues)
+    }
+
+    /// A link only you can fix. The Devices page has the whole story.
+    private func linkBanner(_ issue: LinkIssue, more: Int) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange).accessibilityHidden(true)
+            Text(issue.title + (more > 0 ? " (and \(more) more)" : ""))
+                .font(.system(size: 12, weight: .medium)).lineLimit(1).truncationMode(.middle)
+            Spacer(minLength: 0)
+            Button("Details") { model.openApp(.devices) }.controlSize(.small)
+        }
+        .help(issue.detail)
+        .padding(.horizontal, 10).padding(.vertical, 6)
+        .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: Glass.inner, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: Glass.inner, style: .continuous).strokeBorder(Color.orange.opacity(0.35)))
     }
 
     /// The filter chips. Only the chip highlight animates: the list swaps at once, so a filter never feels slow.
@@ -1446,9 +1472,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.model.refreshDirectPeers()
             direct.updateDiscovery()
             if self?.model.refreshDeviceNames() == true { self?.model.historyChanged() }
+            LinkHealth.shared.refresh()
             SyncStatus.write(sync.statuses, paused: self?.model.syncPaused ?? false, openAtLogin: LoginItem.describe())
         }
         sync.onTransfers = { [weak self] in self?.transfersChanged($0) }
+        // Notifications belong to an app bundle; a bare binary (the tests) has none.
+        if Bundle.main.bundleIdentifier != nil {
+            let alerts = LinkAlerts { [weak self] in self?.openAppWindow(.devices) }
+            LinkHealth.shared.notify = { alerts.post($0) }
+        }
+        LinkHealth.shared.start()
     }
 
     /// A copy from another device goes on this clipboard. The bubble shows only if it got there.

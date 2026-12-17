@@ -55,6 +55,8 @@ struct Wave3Tests {
         require(LinkState.refused.phoneText(for: alias).contains("ClipBubble is open"), "Direct refusal points to ClipBubble")
         require(LinkState.refused.phoneText(for: sshAlias).contains("Remote Login or SSH"), "SSH refusal keeps SSH guidance")
 
+        linkTrouble(direct: alias, ssh: sshAlias, id: id)
+
         Platform.defaults.set([alias, sshAlias], forKey: "sync.hosts")
         Pairing.unlinkDirect(id: id)
         require(DirectPeers.peer(id: id) == nil, "unlink removes the trusted Direct peer")
@@ -192,5 +194,37 @@ struct Wave3Tests {
             ssh.disconnect()
             require(closed.wait(timeout: .now() + 5) == .success, "session closes before reconnect")
         }
+    }
+
+    /// What the iPhone warns about, and which old link a direct one takes the place of.
+    static func linkTrouble(direct: String, ssh: String, id: String) {
+        let now = 1_000_000.0
+        func find(_ state: LinkState, _ alias: String, lastLive: Double = 0) -> LinkTrouble? {
+            LinkTrouble.find(alias: alias, name: "MacBook", state: state, lastLive: lastLive, now: now)
+        }
+        func hello(_ device: String) -> LinkState {
+            .live(Hello(proto: Sync.proto, device: device, name: "MacBook", os: "macos", version: "test", clock: 0))
+        }
+        require(find(hello(id), ssh) == nil && find(.connecting, ssh) == nil, "a working or connecting link has no warning")
+        let refused = find(.needsKeyAuth(""), ssh, lastLive: now - 60)
+        require(refused?.relink == true && refused?.detail.contains("SSH settings") == true, "a refused login says why and offers to link again")
+        require(find(.offline(Date()), ssh, lastLive: now - 3600) == nil, "a computer asleep for an hour isn't a warning")
+        require(find(.offline(Date()), ssh, lastLive: now - 2 * 86400)?.detail.contains("Last synced") == true, "one gone for days is")
+        require(find(.refused, direct)?.detail.contains("hasn't synced yet") == true, "one that never synced is")
+
+        let hosts = [direct, ssh]
+        func old(_ addresses: [String], _ name: String = "Other", _ statuses: [String: LinkState] = [:]) -> [String] {
+            Pairing.sshLinks(to: id, addresses: addresses, name: name, in: hosts, statuses: statuses)
+        }
+        Addresses.save(["macbook.local", "192.168.1.84"], for: ssh)
+        defer { Addresses.forget(ssh) }
+        require(old(["MacBook.local"]) == [ssh], "the same .local name is the same computer")
+        require(old(["192.168.1.84"]).isEmpty, "an address alone isn't, since it can move")
+        require(old(["192.168.1.84"], "MacBook") == [ssh], "an address and the name are")
+        require(old([], "MacBook").isEmpty, "a name alone isn't")
+        require(old([], "x", [ssh: hello(id)]) == [ssh], "a live link knows its computer")
+        require(old(["macbook.local"], "x", [ssh: hello("another")]).isEmpty, "and that it's a different one")
+        require(Pairing.replaces("MacBook", in: hosts, statuses: [:]) == [ssh], "the free link can be replaced by name")
+        require(Pairing.replaces("MacBook", in: hosts, statuses: [ssh: hello("another")]).isEmpty, "but not while it works")
     }
 }

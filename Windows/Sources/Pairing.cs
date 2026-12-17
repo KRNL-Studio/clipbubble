@@ -340,15 +340,16 @@ if ($LASTEXITCODE -ne 0) {{ exit 1 }}";
         try
         {
             using var p = Process.Start(info)!;
-            p.StandardOutput.ReadToEnd();
+            var rule = p.StandardOutput.ReadToEnd();
             p.WaitForExit();
-            return p.ExitCode == 0;
+            // A rule from before Direct Sync opens only the pairing port.
+            return p.ExitCode == 0 && rule.Contains(DirectServer.DefaultPort.ToString());
         }
         catch (Win32Exception) { return false; }
     }
 
     /// Turns on OpenSSH Server, which the phone's SSH connection reaches, and lets the phone through the firewall
-    /// for it and for pairing. Windows asks first. Installing the server can take a few minutes.
+    /// for it, for pairing and for Direct Sync. Windows asks first. Installing the server can take a few minutes.
     public static void SetUp()
     {
         var script = $@"$ErrorActionPreference = 'Stop'
@@ -359,9 +360,8 @@ Start-Service sshd
 if (-not (Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue)) {{
   New-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -DisplayName 'OpenSSH Server (sshd)' -Direction Inbound -Protocol TCP -LocalPort 22 -Action Allow | Out-Null
 }}
-if (-not (Get-NetFirewallRule -DisplayName '{FirewallRule}' -ErrorAction SilentlyContinue)) {{
-  New-NetFirewallRule -DisplayName '{FirewallRule}' -Direction Inbound -Protocol TCP -LocalPort {FixedPort} -Action Allow | Out-Null
-}}";
+Remove-NetFirewallRule -DisplayName '{FirewallRule}' -ErrorAction SilentlyContinue
+New-NetFirewallRule -DisplayName '{FirewallRule}' -Direction Inbound -Protocol TCP -LocalPort {FixedPort},{DirectServer.DefaultPort} -Action Allow | Out-Null";
         if (RunElevated(script) != 0 || !SshServerOn())
             throw new PairingException("Couldn't turn on OpenSSH Server. Turn it on in Settings → System → Optional features, then try again.");
     }

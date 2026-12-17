@@ -61,6 +61,7 @@ final class MacSyncListeners {
             direct = server
         } catch {
             SyncLog.write("Direct Sync unavailable: \(error.localizedDescription)")
+            DispatchQueue.main.async { DirectRuntime.shared.failure = error.localizedDescription; LinkHealth.shared.refresh() }
             direct = nil
         }
     }
@@ -72,6 +73,8 @@ final class DirectRuntime {
     weak var server: DirectServer?
     var onPairRequest: (DirectPairRequest, @escaping (Bool) -> Void) -> Void = { _, decide in decide(false) }
     var onNearbyChange: ([DiscoveredPeer]) -> Void = { _ in }
+    /// Why Direct Sync couldn't start, which keeps linked devices from reaching this Mac.
+    var failure: String?
     private var browser: DirectBrowser?
     private var devicesVisible = false
 

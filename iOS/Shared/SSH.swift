@@ -249,6 +249,8 @@ enum Addresses {
     static func save(_ hosts: [String], for alias: String) { Platform.defaults.set(hosts, forKey: key(alias)) }
     static func forget(_ alias: String) { Platform.defaults.removeObject(forKey: key(alias)) }
 
+    static func all(for alias: String) -> [String] { Platform.defaults.stringArray(forKey: key(alias)) ?? [] }
+
     static func next(for alias: String, fallback: String) -> String {
         Platform.defaults.stringArray(forKey: key(alias))?.first ?? fallback
     }

@@ -23,7 +23,8 @@ final class Pro: ObservableObject {
     @Published private(set) var product: Product?
     @Published private(set) var busy = false
 
-    /// A TestFlight build, where everything is on and nothing is for sale.
+    /// A TestFlight build, where everything is on. The purchase still works there, and is free, so App Review and
+    /// testers can try it.
     var beta: Bool { source == .beta }
 
     private var updates: Task<Void, Never>?
@@ -61,7 +62,7 @@ final class Pro: ObservableObject {
     var price: String { product?.displayPrice ?? "$4.99" }
 
     func load() async {
-        guard product == nil, !beta else { return }
+        guard product == nil else { return }
         product = try? await Product.products(for: [Self.productID]).first
     }
 
@@ -122,10 +123,10 @@ final class Pro: ObservableObject {
             return "Restore cancelled"
         } catch {
             await refresh()
-            return unlocked ? "Pro restored" : "The App Store isn't reachable. Try again in a moment."
+            return unlocked && !beta ? "Pro restored" : "The App Store isn't reachable. Try again in a moment."
         }
         await refresh()
-        return unlocked ? "Pro restored" : "No Pro purchase on this Apple Account"
+        return unlocked && !beta ? "Pro restored" : "No Pro purchase on this Apple Account"
     }
 
     private func set(_ owned: Bool, source why: Tier.Source? = nil) {
@@ -188,7 +189,7 @@ struct Paywall: View {
         }
         .task { await pro.load() }
         .sensoryFeedback(.success, trigger: pro.unlocked) { !$0 && $1 }
-        .onChange(of: pro.unlocked) { if pro.unlocked { model.say("Pro unlocked. Thank you!") } }
+        .onChange(of: pro.source) { if pro.source == .purchase { model.say("Pro unlocked. Thank you!") } }
     }
 
     private var header: some View {
@@ -225,13 +226,22 @@ struct Paywall: View {
         VStack(spacing: 8) {
             if pro.unlocked {
                 Button { dismiss() } label: { Text("Done").frame(maxWidth: .infinity) }.buttonStyle(GlowButton())
-            } else {
-                Button {
-                    Task {
-                        note = await pro.buy()
-                        if pro.unlocked { dismiss() }
+            }
+            if pro.beta {
+                // Pro is already on, so buying only tries the purchase out.
+                Button { buy() } label: {
+                    HStack(spacing: 8) {
+                        if pro.busy { ProgressView() }
+                        Text("Test the purchase (\(pro.price))")
                     }
-                } label: {
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .font(.subheadline.weight(.semibold)).foregroundStyle(Brand.tint)
+                .disabled(pro.busy)
+                Text("TestFlight never charges you.").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                restoreButton
+            } else if !pro.unlocked {
+                Button { buy() } label: {
                     HStack(spacing: 8) {
                         if pro.busy { ProgressView().tint(Brand.ink) }
                         Text("Unlock Pro for \(pro.price)")
@@ -241,10 +251,7 @@ struct Paywall: View {
                 .buttonStyle(GlowButton())
                 .disabled(pro.busy)
                 Text("One-time purchase").font(.caption.weight(.medium)).foregroundStyle(.secondary)
-                Button("Restore Purchase") { Task { note = await pro.restore() } }
-                    .font(.subheadline.weight(.semibold)).foregroundStyle(Brand.tint)
-                    .frame(minHeight: 44)
-                    .disabled(pro.busy)
+                restoreButton
             }
             if let note {
                 Text(note).font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
@@ -252,6 +259,20 @@ struct Paywall: View {
         }
         .padding(.horizontal, 24).padding(.top, 12).padding(.bottom, 4)
         .background(Brand.background)
+    }
+
+    private var restoreButton: some View {
+        Button("Restore Purchase") { Task { note = await pro.restore() } }
+            .font(.subheadline.weight(.semibold)).foregroundStyle(Brand.tint)
+            .frame(minHeight: 44)
+            .disabled(pro.busy)
+    }
+
+    private func buy() {
+        Task {
+            note = await pro.buy()
+            if pro.source == .purchase { dismiss() }
+        }
     }
 
     private func feature(_ symbol: String, _ color: Color, _ title: String, _ detail: String) -> some View {

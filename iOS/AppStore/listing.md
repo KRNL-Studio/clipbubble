@@ -67,7 +67,7 @@ Without a computer:
 
 Install and open ClipBubble from https://clipbubble.krnl.studio on a nearby computer. In ClipBubble on the iPhone, go to Settings → Link a computer and allow Local Network. In Nearby Computers, tap Link beside the computer's name. Compare the six-digit code on both devices, then click Allow on the computer. You can also scan a pairing QR code from the computer.
 
-ClipBubble Pro is a non-consumable in-app purchase. Free links one computer and shows the last 24 hours; Pro links every computer and shows all 7 days. Polish is free for everyone. TestFlight builds are always Pro.
+ClipBubble Pro is a non-consumable in-app purchase. Free links one computer and shows the last 24 hours; Pro links every computer and shows all 7 days. Polish is free for everyone. To find the purchase: Settings → ClipBubble Pro → Unlock Pro. TestFlight builds already have Pro on, and the same screen shows Test the purchase instead, which runs the same purchase.
 
 Local Network is used to find nearby computers and sync with linked computers. Full Access is used only to read the local history and sync with linked computers. Photos read access is used only by the Polish Latest Screenshot shortcut to find the newest screenshot; Photos add access is used only when you save a polished image.
 

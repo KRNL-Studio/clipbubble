@@ -94,10 +94,10 @@ struct DirectIdentity {
         return (identity, Credential(privateKey: privateKey as Data, certificate: der))
     }
 
-    private static func keychainQuery(deviceId: String, dataProtection: Bool) -> [String: Any] {
+    private static func keychainQuery(deviceId: String, dataProtection: Bool, slot: Int = 1) -> [String: Any] {
         var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: "studio.krnl.clipbubble.direct-identity.v2",
+            kSecAttrService as String: "studio.krnl.clipbubble.direct-identity.v2" + (slot > 1 ? ".\(slot)" : ""),
             kSecAttrAccount as String: deviceId,
             kSecUseDataProtectionKeychain as String: dataProtection
         ]
@@ -115,7 +115,16 @@ struct DirectIdentity {
             #if os(macOS)
             // Developer ID/ad-hoc builds without a provisioned App ID use the login Keychain.
             return try withoutLegacyKeychainInteraction {
-                try loadOrCreate(deviceId: deviceId, dataProtection: false)
+                // The login Keychain keeps an item from a copy of ClipBubble signed differently than the one that made
+                // it. That identity is lost to this copy, so it makes its own beside it, and linked devices say to link
+                // again. A locked Keychain refuses too, but only for now.
+                for slot in 1..<5 {
+                    do { return try loadOrCreate(deviceId: deviceId, dataProtection: false, slot: slot) }
+                    catch IdentityError.keychain(errSecAuthFailed) where legacyKeychainUnlocked() {
+                        SyncLog.write("Direct Sync identity \(slot) belongs to another copy of ClipBubble")
+                    }
+                }
+                throw IdentityError.keychain(errSecAuthFailed)
             }
             #else
             throw IdentityError.keychain(errSecMissingEntitlement)
@@ -123,8 +132,8 @@ struct DirectIdentity {
         }
     }
 
-    private static func loadOrCreate(deviceId: String, dataProtection: Bool) throws -> DirectIdentity {
-        let query = keychainQuery(deviceId: deviceId, dataProtection: dataProtection)
+    private static func loadOrCreate(deviceId: String, dataProtection: Bool, slot: Int = 1) throws -> DirectIdentity {
+        let query = keychainQuery(deviceId: deviceId, dataProtection: dataProtection, slot: slot)
         var lookup = query
         lookup[kSecReturnData as String] = true
         lookup[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUISkip
@@ -176,6 +185,15 @@ struct DirectIdentity {
             defer { _ = setInteraction(true) }
             return try action()
         }
+    }
+
+    private static func legacyKeychainUnlocked() -> Bool {
+        guard let framework = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY) else { return false }
+        defer { dlclose(framework) }
+        guard let symbol = dlsym(framework, "SecKeychainGetStatus") else { return false }
+        let get = unsafeBitCast(symbol, to: (@convention(c) (OpaquePointer?, UnsafeMutablePointer<UInt32>) -> OSStatus).self)
+        var status: UInt32 = 0
+        return get(nil, &status) == errSecSuccess && status & 1 != 0   // kSecUnlockStateStatus
     }
 
     static func removeTestIdentity(deviceId: String) -> Bool {

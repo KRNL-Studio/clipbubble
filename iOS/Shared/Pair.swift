@@ -174,7 +174,7 @@ enum Pairing {
 extension LinkState {
     func phoneText(for alias: String) -> String {
         switch self {
-        case .needsKeyAuth: return "Not allowed in. Link this iPhone again from the computer"
+        case .needsKeyAuth: return "The computer turned this iPhone away. Link it again"
         case .unknownHost, .hostKeyChanged: return "The computer's identity changed. Link it again to trust it"
         case .unresolved where DirectPeers.isDirect(alias), .refused where DirectPeers.isDirect(alias):
             return "Can't reach the computer. Make sure ClipBubble is open there"

@@ -25,7 +25,9 @@ ditto -c -k --keepParent $APP $OUT/ClipBubble.zip
 ln -s /Applications $OUT/stage/Applications
 hdiutil create -quiet -volname ClipBubble -srcfolder $OUT/stage -ov -format UDZO $OUT/ClipBubble.dmg
 if [[ -n $ID ]]; then
-  codesign --force --timestamp -s "$ID" $OUT/ClipBubble.dmg
+  # The same certificate as the app, by fingerprint: two can share a name.
+  codesign -d --extract-certificates=$OUT/stage/cert $APP
+  codesign --force --timestamp -s "$(shasum $OUT/stage/cert0 | cut -d' ' -f1)" $OUT/ClipBubble.dmg
   notarize $OUT/ClipBubble.dmg $OUT/ClipBubble.dmg
 fi
 rm -rf $OUT/stage

@@ -4,8 +4,13 @@
 set -e
 cd "$(dirname "$0")"
 APP=${1:-ClipBubble.app}
-IDENTITIES=$(security find-identity -v -p codesigning)
-ID=$(sed -n 's/.*"\(Developer ID Application: .*\)"/\1/p' <<< "$IDENTITIES" | head -1)
+# Certificates can share a name, so this signs by fingerprint. The login keychain comes first: another one may belong to
+# another app, or be locked.
+LOGIN=$(security login-keychain | sed 's/^ *"\(.*\)"$/\1/')
+IDENTITIES=$(security find-identity -v -p codesigning "$LOGIN"; security find-identity -v -p codesigning)
+# Prints "<fingerprint> <name>" of the first certificate of this kind.
+identity() { sed -n "s/^ *[0-9]*) \([0-9A-F]*\) \"\($1: .*\)\"/\1 \2/p" <<< "$IDENTITIES" | head -1 }
+ID=$(identity "Developer ID Application")
 SIGN_OPTIONS=()
 if [[ -n $ID ]]; then
   SIGN_OPTIONS+=(--options runtime)
@@ -18,7 +23,7 @@ if [[ -v CLIPBUBBLE_TIMESTAMP ]]; then
     exit 1
   fi
 elif [[ -z $ID ]]; then
-  ID=$(sed -n 's/.*"\(Apple Development: .*\)"/\1/p' <<< "$IDENTITIES" | head -1)
+  ID=$(identity "Apple Development")
 fi
 rm -rf $APP && mkdir -p $APP/Contents/MacOS $APP/Contents/Resources
 cp Info.plist $APP/Contents/
@@ -39,8 +44,8 @@ else
   swiftc -O -swift-version 5 -target $(uname -m)-apple-macos14 Sources/*.swift -o $BIN
 fi
 if [[ -n $ID ]]; then
-  codesign --force "${SIGN_OPTIONS[@]}" -s "$ID" "$APP"
-  echo "Signed with $ID"
+  codesign --force "${SIGN_OPTIONS[@]}" -s "${ID%% *}" "$APP"
+  echo "Signed with ${ID#* } (${ID%% *})"
 else
   codesign --force -s - $APP
   echo "Signed ad hoc (-). macOS may ask for ClipBubble's permissions again for this build."

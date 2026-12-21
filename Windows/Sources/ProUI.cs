@@ -89,20 +89,20 @@ sealed class LicenseKeyEntry : Grid
     }
 }
 
-/// Stands in for history free doesn't show: "12 older items — Pro shows your whole week". Opens the upgrade page.
+/// Stands in for history free doesn't show: "12 older items". Opens the upgrade page.
 sealed class LockedRow : Border
 {
     readonly Model model;
-    readonly TextBlock title = UI.Label("", 12, UI.Primary, FontWeights.Medium);
+    readonly TextBlock title = UI.Label("", 12, UI.Ink, FontWeights.Medium);
 
     public LockedRow(Model model)
     {
         this.model = model;
-        Margin = new Thickness(10, 6, 10, 8);
-        Padding = new Thickness(10, 8, 10, 8);
+        Margin = new Thickness(2, 3, 2, 4);
+        Padding = new Thickness(9, 4, 9, 4);
         CornerRadius = new CornerRadius(10);
-        Background = UI.White(0.06);
-        BorderBrush = UI.White(0.08);
+        Background = UI.Wash;
+        BorderBrush = Brushes.Transparent;
         BorderThickness = new Thickness(1);
         Cursor = Cursors.Hand;
         var g = new Grid();
@@ -117,24 +117,24 @@ sealed class LockedRow : Border
         g.Children.Add(tile);
         var texts = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
         texts.Children.Add(title);
-        texts.Children.Add(UI.Label("Free shows the last 24 hours. Nothing older is deleted.", 10.5, UI.Secondary));
+        texts.Children.Add(UI.Label("Pro shows all 7 days.", 11, UI.Muted));
         Grid.SetColumn(texts, 1);
         g.Children.Add(texts);
         var unlock = new Border
         {
-            Background = UI.Paper, CornerRadius = new CornerRadius(9), Padding = new Thickness(9, 2, 9, 3), Margin = new Thickness(8, 0, 0, 0),
-            VerticalAlignment = VerticalAlignment.Center, Child = UI.Label("Unlock", 11, UI.Ink, FontWeights.SemiBold),
+            Background = UI.Ink, CornerRadius = new CornerRadius(9), Padding = new Thickness(9, 2, 9, 3), Margin = new Thickness(8, 0, 0, 0),
+            VerticalAlignment = VerticalAlignment.Center, Child = UI.Label("See Pro", 11, UI.Paper, FontWeights.SemiBold),
         };
         Grid.SetColumn(unlock, 2);
         g.Children.Add(unlock);
         Child = g;
-        MouseEnter += (_, _) => Background = UI.White(0.1);
-        MouseLeave += (_, _) => Background = UI.White(0.06);
+        MouseEnter += (_, _) => Background = new SolidColorBrush(Color.FromRgb(217, 215, 207));
+        MouseLeave += (_, _) => Background = UI.Wash;
         MouseLeftButtonUp += (_, _) => model.Upgrade = "history";
         Update();
     }
 
-    public static string Title(int count) => (count == 1 ? "1 older item" : $"{count} older items") + " — Pro shows your whole week";
+    public static string Title(int count) => count == 1 ? "1 older item" : $"{count} older items";
 
     public void Update()
     {

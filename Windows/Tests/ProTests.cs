@@ -275,7 +275,8 @@ static partial class Program
                     db.InsertIfMissing(ClipKind.Text, text, "Notepad", "t:" + text, DateTime.Now.AddHours(-hours));
                 db.InsertIfMissing(ClipKind.Text, "too old", "Notepad", "t:old", DateTime.Now.AddDays(-8));
                 Check(db.CountOlder(24) == 3, "past the 7 days kept isn't counted: " + db.CountOlder(24));
-                Check(db.CountOlder(24, query: "d") == 1 && db.CountOlder(24, kind: ClipKind.Image) == 0, "with the same filters as the list");
+                Check(db.CountOlder(24, query: "c") == 1 && db.CountOlder(24, kind: ClipKind.Image) == 0, "with the same filters as the list");
+                Check(db.CountOlder(24, query: "Notepad") == 3, "source names match the same way as in search");
             }
             Tier.Set(false);
             var model = new Model();
@@ -285,8 +286,8 @@ static partial class Program
             var panel = new PanelView(model, () => new SettingsView(model, TestApp.Value));
             var row = Descendants(panel).OfType<LockedRow>().Single();
             Check(row.Visibility == Visibility.Visible, "the row shows");
-            Check(Descendants(row).OfType<System.Windows.Controls.TextBlock>().Any(t => t.Text == "3 older items — Pro shows your whole week"), "and says how many");
-            Check(LockedRow.Title(1) == "1 older item — Pro shows your whole week", LockedRow.Title(1));
+            Check(Descendants(row).OfType<System.Windows.Controls.TextBlock>().Any(t => t.Text == "3 older items"), "and says how many");
+            Check(LockedRow.Title(1) == "1 older item", LockedRow.Title(1));
             Click(row);
             Check(model.Upgrade == "history", "it opens Pro");
             var page = Descendants(panel).OfType<UpgradeView>().Single();

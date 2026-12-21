@@ -650,12 +650,12 @@ static partial class Program
             List<string> Words() => Descendants(settings).OfType<System.Windows.Controls.TextBlock>().Select(t => t.Text).ToList();
             Check(!App.HideBubble, "off by default");
             Check(Words().IndexOf("Hide tile until needed") is >= 0 and var at && at < Words().IndexOf("Copied text"), "first in Settings");
-            Check(!Words().Contains("Show or hide bubble"), "no shortcut row while it's off");
+            Check(!Words().Contains("Show or hide tile"), "no shortcut row while it's off");
             Click(Switches(settings).First());
             Check(App.HideBubble, "switched on");
             Prefs.Reload();
             Check(App.HideBubble, "still on when read back from disk, as after a restart");
-            Check(Words().Contains("Show or hide bubble") && Words().Contains("Ctrl+Alt+B"), "the shortcut row appears");
+            Check(Words().Contains("Show or hide tile") && Words().Contains("Ctrl+Alt+B"), "the shortcut row appears");
             Click(Switches(settings).First());
             Check(!App.HideBubble, "switched off");
         }),
@@ -1109,7 +1109,7 @@ static partial class Program
             var clip = db.Clips().Single();
             var row = new Row(clip, 0, isSelected: false, new Model());
             var texts = Descendants(row).OfType<System.Windows.Controls.TextBlock>().Select(t => t.Text).ToList();
-            Check(texts.Contains("line 0") && texts.Any(t => t.EndsWith("+ lines")), "the row reads only the start: " + string.Join(" | ", texts));
+            Check(texts.Contains("line 0") && row.ToolTip is string detail && detail.EndsWith("+ lines"), "the row reads only the start: " + string.Join(" | ", texts));
             var preview = new PreviewPane(clip);
             var shown = Descendants(preview).OfType<System.Windows.Controls.TextBox>().Single().Text;
             Check(shown.Length < 100_100 && shown.EndsWith("but it pastes in full"), $"the preview shows the start ({shown.Length} characters)");

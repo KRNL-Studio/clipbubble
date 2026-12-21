@@ -54,7 +54,7 @@ private final class Rig {
         view = bubble.contentView as! BubbleView
         d.pointer = { [unowned self] in pointer }
         d.clipboardCount = { [board] in board.changeCount }
-        d.putOnClipboard = { [board] c in
+        d.putOnClipboard = testWriter { [board] c in
             board.clearContents()
             switch c.kind {
             case "text": board.setString(c.text, forType: .string)
@@ -202,7 +202,7 @@ func bubbleTests() {
     check(r.board.string(forType: .string) == "first", "with the copy on the clipboard")
     check(until { !bubble.isVisible }, "and it hides again")
     let write = r.d.putOnClipboard
-    r.d.putOnClipboard = { _ in nil }
+    r.d.putOnClipboard = testWriter { _ in nil }
     SyncEngine.shared.apply(r.row("first"))
     r.settle()
     r.d.putOnClipboard = write
@@ -460,7 +460,7 @@ private func pickTests(_ r: Rig) {
     // Still on the other device: start getting it, and stay put.
     var wrote = false
     let write = r.d.putOnClipboard
-    r.d.putOnClipboard = { wrote = true; return write($0) }
+    r.d.putOnClipboard = { wrote = true; write($0, $1, $2) }
     r.db.insert(Entry(hash: "f:still-there", time: Date().timeIntervalSince1970, kind: "file", text: "far.bin", source: "Finder", origin: "other-mac",
                       blobs: [Blob(name: "far.bin", size: 2, sha: "")]), origin: "other-mac")
     let far = r.db.clip(hash: "f:still-there")!

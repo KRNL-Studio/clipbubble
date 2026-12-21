@@ -44,6 +44,7 @@ shortcutTests()
 do { try editorHandoffIsolation() }
 catch { check(false, "handoff fixtures: \(error)") }
 oneShotTests()
+boardTests()
 bubbleTests()
 polishTests()
 polishRenderFixtureTests()

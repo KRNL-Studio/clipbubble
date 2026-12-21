@@ -1,7 +1,5 @@
 import AppKit
 import SwiftUI
-import UniformTypeIdentifiers
-import os
 
 // The card that slides out beside the bubble when you take a screenshot: drag it, polish it, or copy it.
 // It leaves on its own after a few seconds, but never while the pointer is on it.
@@ -39,12 +37,16 @@ final class ShotCardState: ObservableObject {
         }
     }
 
-    func dragWriter(for url: URL) -> NSPasteboardWriting {
-        guard let polished else { return url as NSURL }
+    func drag(for url: URL) -> AttachmentDrag {
+        guard let polished else { return AttachmentDrag(screenshot: url) }
         let name = PolishRenderer.polishedFilename(base: url.deletingPathExtension().lastPathComponent)
         let file = polishedDragFile ?? PolishedDragFile(png: polished.png, name: name)
         polishedDragFile = file
-        return PolishedDragWriter(file: file)
+        return AttachmentDrag {
+            // A failed handoff must never fall back to the unedited original.
+            if let url = try? file.load() { return [.file(url, png: polished.png)] }
+            return [.pixels(polished.png)]
+        }
     }
 
     var polish: () -> Void = {}
@@ -58,62 +60,21 @@ final class ShotCardState: ObservableObject {
 }
 
 /// A drag retains the export and its cache even if the card closes or shows a new screenshot.
-private final class PolishedDragWriter: NSObject, NSPasteboardWriting {
-    private static let image = NSPasteboard.PasteboardType(UTType.image.identifier)
-    private let file: PolishedDragFile
-
-    init(file: PolishedDragFile) {
-        self.file = file
-    }
-
-    func writableTypes(for pasteboard: NSPasteboard) -> [NSPasteboard.PasteboardType] {
-        [.png, Self.image, .fileURL]
-    }
-
-    func writingOptions(forType type: NSPasteboard.PasteboardType, pasteboard: NSPasteboard) -> NSPasteboard.WritingOptions {
-        .promised
-    }
-
-    func pasteboardPropertyList(forType type: NSPasteboard.PasteboardType) -> Any? {
-        switch type {
-        case .png, Self.image: return file.png
-        case .fileURL:
-            // A file-URL-only receiver needs a synchronous answer. The handoff I/O still runs on the worker.
-            return file.fileURL()?.pasteboardPropertyList(forType: type)
-        default: return nil
-        }
-    }
-}
-
-private final class PolishedDragFile: @unchecked Sendable {
-    private static let queue: OperationQueue = {
-        let queue = OperationQueue()
-        queue.name = "clipbubble.polish-drag"
-        queue.qualityOfService = .userInitiated
-        queue.maxConcurrentOperationCount = 1
-        return queue
-    }()
-
+private final class PolishedDragFile {
+    private let lock = NSLock()
     let png: Data
     private let name: String
-    private var cached: URL? // Accessed on queue.
+    private var cached: URL?
 
     init(png: Data, name: String) {
         self.png = png
         self.name = name
     }
 
-    func fileURL() -> NSURL? {
-        let result = OSAllocatedUnfairLock(initialState: nil as URL?)
-        let operation = BlockOperation {
-            let url = try? self.load()
-            result.withLock { $0 = url }
-        }
-        Self.queue.addOperations([operation], waitUntilFinished: true)
-        return result.withLock { $0 as NSURL? }
-    }
-
-    private func load() throws -> URL {
+    func load() throws -> URL {
+        dispatchPrecondition(condition: .notOnQueue(.main))
+        lock.lock()
+        defer { lock.unlock() }
         let fm = FileManager.default
         if let cached, let written = (try? fm.attributesOfItem(atPath: cached.path))?[.modificationDate] as? Date,
            Date().timeIntervalSince(written) < 50 * 60 { return cached }
@@ -138,7 +99,7 @@ final class ShotCard {
     var onPolish: (URL, @escaping (OneShot.Output?) -> Void) -> Bool = { _, _ in false }
     var onEdit: (URL) -> Void = { _ in }
     var onRedact: (URL) -> Void = { _ in }
-    var onCopy: (URL) -> Bool = { _ in false }
+    var onCopy: (URL, @escaping (Bool) -> Void) -> Void = { _, done in done(false) }
     var onHidden: () -> Void = {}
 
     var isVisible: Bool { panel.isVisible }
@@ -164,13 +125,14 @@ final class ShotCard {
         state.copy = { [weak self] in
             guard let self, let url = self.state.url else { return }
             self.copyFeedbackWork?.cancel()
-            if self.onCopy(url) {
-                self.state.copyFeedback = .copied
-                self.schedule(after: 1)
-            } else {
-                self.state.copyFeedback = .failed
-                self.schedule(after: 6)
-                self.copyFeedbackWork = .onMain(after: 1.5) { [weak self] in self?.state.copyFeedback = nil }
+            let generation = self.generation
+            self.onCopy(url) { [weak self] copied in
+                guard let self, generation == self.generation else { return }
+                self.state.copyFeedback = copied ? .copied : .failed
+                self.schedule(after: copied ? 1 : 6)
+                if !copied {
+                    self.copyFeedbackWork = .onMain(after: 1.5) { [weak self] in self?.state.copyFeedback = nil }
+                }
             }
         }
         state.close = { [weak self] in self?.hide() }
@@ -368,15 +330,15 @@ private struct CardButtonStyle: ButtonStyle {
 /// The AppKit session reports whether the receiver accepted the file.
 struct ShotDragView: NSViewRepresentable {
     private let url: URL
-    private let writer: NSPasteboardWriting
+    let request: AttachmentDrag
     private let thumbnail: NSImage?
-    private let onStart: () -> Void
-    private let onEnd: (_ dropped: Bool) -> Void
+    let onStart: () -> Void
+    let onEnd: (_ dropped: Bool) -> Void
 
     init?(state: ShotCardState) {
         guard let url = state.url else { return nil }
         self.url = url
-        writer = state.dragWriter(for: url)
+        request = state.drag(for: url)
         thumbnail = state.polishedThumbnail
         onStart = state.dragStarted
         onEnd = state.dragEnded
@@ -386,9 +348,8 @@ struct ShotDragView: NSViewRepresentable {
 
     func updateNSView(_ view: Source, context: Context) { view.drag = self }
 
-    final class Source: NSView, NSDraggingSource {
+    final class Source: NSView {
         var drag: ShotDragView
-        private var activeDragEnd: ((_ dropped: Bool) -> Void)?
 
         init(drag: ShotDragView) {
             self.drag = drag
@@ -403,41 +364,10 @@ struct ShotDragView: NSViewRepresentable {
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
         override func mouseDown(with event: NSEvent) {}
 
-        func startDrag() -> NSDraggingItem? {
-            guard activeDragEnd == nil else { return nil }
-            // SwiftUI may update this view before AppKit finishes the drag.
-            activeDragEnd = drag.onEnd
-            drag.onStart()
-            return NSDraggingItem(pasteboardWriter: drag.writer)
-        }
-
         override func mouseDragged(with event: NSEvent) {
-            guard let item = startDrag() else { return }
-            let url = drag.url
-            let preview = drag.thumbnail ?? Thumbs.cached(url.path, 640)
-                ?? NSImage(contentsOf: url) ?? NSWorkspace.shared.icon(forFile: url.path)
-            let side: CGFloat = 110
-            let ratio = preview.size.height > 0 ? preview.size.width / preview.size.height : 1
-            let size = ratio >= 1 ? NSSize(width: side, height: max(44, side / ratio))
-                : NSSize(width: max(44, side * ratio), height: side)
-            let p = convert(event.locationInWindow, from: nil)
-            item.setDraggingFrame(NSRect(x: p.x - size.width / 2, y: p.y - size.height / 2, width: size.width, height: size.height),
-                                  contents: preview)
-            beginDraggingSession(with: [item], event: event, source: self)
-        }
-
-        func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
-            context == .outsideApplication ? .copy : []
-        }
-
-        func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
-            endDrag(operation: operation)
-        }
-
-        func endDrag(operation: NSDragOperation) {
-            let finish = activeDragEnd
-            activeDragEnd = nil
-            finish?(!operation.isEmpty)
+            AttachmentSession.shared.begin(drag.request, event: event,
+                                           preview: drag.thumbnail ?? AttachmentDrag.preview(drag.url.path),
+                                           started: drag.onStart, ended: drag.onEnd)
         }
     }
 }

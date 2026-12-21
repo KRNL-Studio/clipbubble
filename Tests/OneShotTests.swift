@@ -61,7 +61,9 @@ private func checkOneShot() throws {
     editor.pasteboard = editorBoard
     func editorPNG(style: PolishStyle) -> Data? {
         editor.doc.style = style
+        let before = editorBoard.changeCount
         editor.copy()
+        guard waitForOneShot({ editorBoard.changeCount != before }) else { return nil }
         return editorBoard.data(forType: .png)
     }
 
@@ -70,7 +72,7 @@ private func checkOneShot() throws {
         writes += 1
         return Board.writePNG(data, to: board, polished: true)
     }
-    app.putOnClipboard = { _ in check(false, "one-shot must not copy the original file"); return nil }
+    app.putOnClipboard = testWriter { _ in check(false, "one-shot must not copy the original file"); return nil }
     var captures = 0
     let capture = Capture(board: board) { [weak app] copied in
         DispatchQueue.main.async {
@@ -118,9 +120,11 @@ private func checkOneShot() throws {
     PolishPreset.last = PolishPreset.builtIn[0].style
     check(PolishPreset.last.isPlain, "the starting style can be set to None")
     app.screenshotAdded(source, at: Date())
-    check(app.shotCard.isVisible, "a new screenshot still shows its card")
-    check(draggedFile(app.shotCard.state.dragWriter(for: source)) == source, "the card drags the original file before polishing")
+    check(waitForOneShot { app.shotCard.isVisible }, "a new screenshot still shows its card after identification")
+    check(draggedFile(app.shotCard.state.drag(for: source)) == source, "the card drags the original file before polishing")
     check(app.shotCard.state.copyLabel == "Copy", "the card labels its Copy button before polishing")
+    let beforeCardPolish = Set(NSApp.windows.map(ObjectIdentifier.init))
+    check(!NSApp.windows.contains { $0 is EditorWindow && $0.isVisible }, "the screenshot card did not open the editor")
     app.shotCard.state.polish()
     app.shotCard.state.polish()
     check(app.shotCard.state.polishStatus == .rendering, "the card shows its render state")
@@ -130,26 +134,27 @@ private func checkOneShot() throws {
     check(matchesStartingStyle(board.data(forType: .png), clean), "the card uses Clean for a plain style")
     check(app.shotCard.isVisible && app.shotCard.state.url == source && app.shotCard.state.polishedThumbnail != nil,
           "the card keeps the original URL and displays the polished thumbnail")
-    check(Set(NSApp.windows.map(ObjectIdentifier.init)) == before, "the card's Polish action opens no window")
+    check(Set(NSApp.windows.map(ObjectIdentifier.init)).subtracting(beforeCardPolish).isEmpty,
+          "the card's Polish action opens no window")
     check(app.shotCard.state.copyLabel == "Copy original", "the card distinguishes Copy original after polishing")
-    let polishedItem = app.shotCard.state.dragWriter(for: source)
-    let secondItem = app.shotCard.state.dragWriter(for: source)
+    let polishedItem = app.shotCard.state.drag(for: source)
+    let secondItem = app.shotCard.state.drag(for: source)
     let output = app.shotCard.state.polished
     let polishedPNG = board.data(forType: .png)
-    checkPolishedDragLifecycle(source: source, output: output, png: polishedPNG)
+    checkPolishedDragLifecycle(source: folder.appendingPathComponent("life.png"), output: output, png: polishedPNG)
     func dragFileCount() -> Int {
         let paths = (try? fm.subpathsOfDirectory(atPath: PolishHandoffs.root.path)) ?? []
         return paths.filter { $0.hasSuffix("/original polished.png") }.count
     }
     check(dragFileCount() == 0, "starting two drags creates no handoffs")
-    check(draggedPNG(polishedItem) == polishedPNG && dragFileCount() == 0,
-          "the in-memory PNG loads without writing a handoff")
+    check(draggedPNG(polishedItem) == polishedPNG && dragFileCount() == 1,
+          "the drag prepares the PNG and the file together before entering the drag loop")
 
     let copyPolished = app.putPolishedOnClipboard
     app.putPolishedOnClipboard = { _ in false }
     app.shotCard.state.polish()
     check(waitForOneShot { app.shotCard.state.polishStatus == .failed }, "the card reports a failed retry")
-    check(draggedFile(app.shotCard.state.dragWriter(for: source)) == source, "the card drags the original file after polishing fails")
+    check(draggedFile(app.shotCard.state.drag(for: source)) == source, "the card drags the original file after polishing fails")
     check(app.shotCard.state.polishedThumbnail == nil && app.shotCard.state.copyLabel == "Copy",
           "a failed retry restores the original thumbnail and Copy label")
     app.shotCard.hide(animated: false)
@@ -157,7 +162,7 @@ private func checkOneShot() throws {
 
     let polishedFile = draggedFile(polishedItem)
     check(polishedFile.flatMap { try? Data(contentsOf: $0) } == polishedPNG && dragFileCount() == 1,
-          "requesting the PNG as a file writes a handoff lazily after the card closes")
+          "requesting the PNG as a file still works after the card closes")
     check(polishedFile != source && polishedFile?.pathExtension == "png" &&
           polishedFile.flatMap { try? Data(contentsOf: $0) } == polishedPNG,
           "a URL-only receiver gets the full polished PNG")
@@ -277,10 +282,10 @@ private func checkOneShot() throws {
         }
         try Data().write(to: launch, options: .withoutOverwriting)
         defer { try? fm.removeItem(at: launch) }
-        blocked = draggedFile(state.dragWriter(for: source))
+        blocked = draggedFile(state.drag(for: source))
     }
     check(blocked == nil, "a blocked handoff directory produces no drag file")
-    let retried = draggedFile(state.dragWriter(for: source))
+    let retried = draggedFile(state.drag(for: source))
     check(retried != nil && retried.flatMap { try? Data(contentsOf: $0) } == polishedPNG,
           "a new drag retries after a temporary handoff write failure")
 }
@@ -299,7 +304,7 @@ private func checkLongPolishedNames(source: URL, image: CGImage, output: OneShot
         let state = ShotCardState()
         state.url = url
         state.polished = output
-        let item = state.dragWriter(for: url)
+        let item = state.drag(for: url)
         let dragged = draggedFile(item)
         check(dragged?.lastPathComponent == name
               && dragged.flatMap { try? Data(contentsOf: $0) } == output?.png,
@@ -307,7 +312,7 @@ private func checkLongPolishedNames(source: URL, image: CGImage, output: OneShot
 
         let model = PolishModel(url: url, image: image)
         model.doc.style = PolishPreset.builtIn[0].style
-        check(model.exportFile()?.lastPathComponent == name, "editor handoff also fits a \(base.utf8.count)-byte base")
+        check(editorDragFile(model)?.lastPathComponent == name, "editor handoff also fits a \(base.utf8.count)-byte base")
         var saves: [URL] = []
         model.onSaved = { saves.append($0) }
         model.save()
@@ -367,18 +372,19 @@ private func checkPolishedDragLifecycle(source: URL, output: OneShot.Output?, pn
         return
     }
     let drag = ShotDragView.Source(drag: view)
-    let item = drag.startDrag()?.item as? NSPasteboardWriting
-    check(png != nil && item.flatMap(draggedPNG) == png, "the AppKit drag source advertises the polished clipboard PNG")
+    let snapshot = drag.drag
+    snapshot.onStart()
+    check(png != nil && draggedPNG(snapshot.request) == png, "the AppKit drag source advertises the polished clipboard PNG")
     card.state.hovered(false)
     check(card.isVisible && hidden == 0, "the polished card stays visible during the AppKit drag")
-    drag.endDrag(operation: [])
+    snapshot.onEnd(false)
     check(card.isVisible && hidden == 0, "a canceled polished drag keeps the card visible")
 
-    _ = drag.startDrag()
+    snapshot.onStart()
     let replacement = source.deletingLastPathComponent().appendingPathComponent("replacement.png")
     card.show(replacement, beside: bubble, in: screen)
     if let view = ShotDragView(state: card.state) { drag.drag = view }
-    drag.endDrag(operation: .copy)
+    snapshot.onEnd(true)
     check(card.isVisible && hidden == 0 && card.state.url == replacement,
           "an accepted polished drag can't dismiss a replacement card")
 
@@ -389,19 +395,34 @@ private func checkPolishedDragLifecycle(source: URL, output: OneShot.Output?, pn
     check(card.isVisible && hidden == 0 && card.state.url == source,
           "an older fade can't dismiss a replacement polished card")
     if let view = ShotDragView(state: card.state) { drag.drag = view }
-    _ = drag.startDrag()
-    drag.endDrag(operation: .copy)
+    drag.drag.onStart()
+    drag.drag.onEnd(true)
     check(!card.isVisible && hidden == 1, "an accepted polished AppKit drag dismisses the card before returning")
 }
 
-private func draggedPNG(_ item: NSPasteboardWriting) -> Data? {
+/// Exercise the same asynchronous renderer and file that AppKit will receive.
+func editorDragFile(_ model: PolishModel) -> URL? {
+    guard let drag = model.dragExport() else { return nil }
+    return draggedFile(drag)
+}
+
+private func loadedWriter(_ request: AttachmentDrag) -> NSPasteboardWriting? {
+    var result: [AttachmentDrag.Payload]?
+    request.load { result = $0 }
+    guard waitForOneShot({ result != nil }) else { check(false, "drag preparation completed"); return nil }
+    return result?.first?.writer()
+}
+
+private func draggedPNG(_ drag: AttachmentDrag) -> Data? {
+    guard let item = loadedWriter(drag) else { return nil }
     let board = NSPasteboard.withUniqueName()
     defer { board.releaseGlobally() }
     guard board.writeObjects([item]) else { return nil }
     return board.data(forType: .png)
 }
 
-private func draggedFile(_ item: NSPasteboardWriting) -> URL? {
+private func draggedFile(_ drag: AttachmentDrag) -> URL? {
+    guard let item = loadedWriter(drag) else { return nil }
     let board = NSPasteboard.withUniqueName()
     defer { board.releaseGlobally() }
     guard board.writeObjects([item]),

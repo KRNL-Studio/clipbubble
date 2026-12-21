@@ -13,7 +13,11 @@ enum Platform {
     }
 
     static func apply(_ c: Clip) {
-        DispatchQueue.main.async { if Board.write(c) { Capture.ignoreChange(NSPasteboard.general.changeCount, hash: c.hash) } }
+        DispatchQueue.main.async {
+            Board.delivery.submit(c, asFile: false) { receipt in
+                if case let .copied(change) = receipt { Capture.ignoreChange(change, hash: c.hash) }
+            }
+        }
     }
 
     static func listen(_ engine: SyncEngine) -> AnyObject? {

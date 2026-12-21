@@ -83,10 +83,10 @@ func windowTests() {
     browser.reload()
     check(selected != nil && browser.selected == selected, "History keeps a selection on a later page when refreshed")
 
-    model.pickClip = { _, _ in false }
+    model.pickClip = { _, _, _, done in done(false) }
     browser.copySelected()
     check(browser.copyFeedback == false, "History reports a failed clipboard write")
-    model.pickClip = { _, _ in true }
+    model.pickClip = { _, _, _, done in done(true) }
     browser.copySelected()
     check(browser.copyFeedback == true, "History reports a successful clipboard write")
 

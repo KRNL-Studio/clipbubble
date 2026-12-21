@@ -28,7 +28,8 @@
 - **Prepare a screenshot on Mac or iPhone.** Open **Redact** to pick individual words, faces or images. Draw over anything else. **Polish** also handles crops, arrows, steps, text and backgrounds. On Mac, <kbd>⌘E</kbd> copies a styled PNG immediately, using Clean if the starting style is None. Choose **Edit** or press <kbd>⇧⌘E</kbd> to change the image before copying.
 - **Open the full window.** Use Finder, Spotlight, the Dock or the panel’s settings button. ClipBubble runs in the background at login.
 - **You choose what shows up.** Settings → **Capture** has a switch for each kind. Off means it isn't saved and is hidden everywhere, your agents included.
-- **Paste without hunting.** Press <kbd>⌃⌥V</kbd> anywhere, type to search, and press <kbd>↩</kbd>: it pastes straight into the app you were in. Or drag any item out into Slack, Figma or a browser upload.
+- **Drag straight into a chat.** On Mac, hover over the floating tile and drag a screenshot from Recent into WhatsApp or another app. You can also drag from Quick Search, History or the screenshot card. The source file stays in place.
+- **Paste an earlier copy.** Press <kbd>⌃⌥V</kbd> anywhere, type to search and press <kbd>↩</kbd> to paste into the app you were in. Option-click copies a single image as pixels for <kbd>⌘V</kbd>. For the original file, right-click and choose **Copy as File**. Groups of files stay together.
 - **Built-in MCP server.** Claude Code, Codex, Cursor and Claude Desktop can read your clipboard history (and actually see the images), put things on your clipboard, and change the tile artwork.
 - **Local history.** Clips stay in a SQLite database on each device. ClipBubble skips copies marked as secret and removes history after seven days. Files delivered to `Downloads/ClipBubble` stay there until you delete them. See the [privacy policy](PRIVACY.md) for sync, update and license checks.
 

@@ -59,8 +59,9 @@ final class Model: ObservableObject {
     @Published var recordingShortcut = false { didSet { bubbleModeChanged() } }
     @Published var shortcutNote: String?
     let db = DB()
-    var pickClip: (Clip, _ paste: Bool) -> Bool = { _, _ in false }
+    var pickClip: (Clip, Bool, Bool, @escaping (Bool) -> Void) -> Void = { _, _, _, done in done(false) }
     var hoverChanged: () -> Void = {}
+    var clipDragChanged: (Bool) -> Void = { _ in }
     var prefsChanged: (String) -> Void = { _ in }
     var screenshotThumbnailChanged: (_ applyRequested: Bool) -> Void = { _ in }
     var bubbleModeChanged: () -> Void = {}
@@ -112,8 +113,9 @@ final class Model: ObservableObject {
         refreshDirectPeers()
     }
 
-    @discardableResult
-    func pick(_ clip: Clip, _ paste: Bool) -> Bool { pickClip(clip, paste) }
+    func pick(_ clip: Clip, _ paste: Bool, asFile: Bool = false, done: @escaping (Bool) -> Void = { _ in }) {
+        pickClip(clip, paste, asFile, done)
+    }
 
     func reload() {
         let kind = ["text", "image", "file"].contains(filter) ? filter : nil
@@ -788,11 +790,14 @@ struct Row: View, Equatable {
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
         .accessibilityAction { model.pick(clip, true) }
         .accessibilityAction(named: "Copy") { model.pick(clip, false) }
-        .onDrag { dragItem }
+        .attachmentDrag(clip, model: model)
         .contextMenu {
             if !clip.remote {
                 Button("Paste") { model.pick(clip, true) }
                 Button("Copy") { model.pick(clip, false) }
+                if clip.singleImage != nil {
+                    Button("Copy as File") { model.pick(clip, false, asFile: true) }
+                }
                 if clip.polishPath != nil {
                     Button("Redact…") { model.redact(clip) }
                     Button("Polish") { model.polish(clip) }
@@ -844,14 +849,6 @@ struct Row: View, Equatable {
             if lines > 1 { parts.append(clip.text.count > head.count ? "\(lines)+ lines" : "\(lines) lines") }
         }
         return parts.joined(separator: " · ")
-    }
-
-    private var dragItem: NSItemProvider {
-        if let p = clip.imagePath ?? clip.paths.first {
-            // A file that's gone drags nothing rather than an empty string.
-            return NSItemProvider(contentsOf: URL(fileURLWithPath: p)) ?? NSItemProvider()
-        }
-        return NSItemProvider(object: clip.text as NSString)
     }
 }
 
@@ -1326,16 +1323,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var panelGeneration = 0
     private var panelAnchor = CGPoint(x: 1, y: 0)
     private var dragging = false
+    private var draggingClip = false
     private var resumePanel = false
     private var askedForAccessibility = false
-    /// Puts a clip on the clipboard and returns the change it made, or nil if it couldn't.
-    /// Tests swap it so they never touch the real clipboard.
-    var putOnClipboard: (Clip) -> Int? = { clip in
-        let board = NSPasteboard.general
-        let type: NSPasteboard.PasteboardType = clip.kind == "text" ? .string : clip.kind == "image" ? .png : .fileURL
-        guard Board.write(clip), board.availableType(from: [type]) != nil else { return nil }
-        return board.changeCount
-    }
+    var putOnClipboard: Board.Writer = Board.delivery.submit
+    private var pickSerial = 0
+    private static let pickQueue = DispatchQueue(label: "clipbubble.history-picks", qos: .userInitiated)
+    private static let pickDB = DB() // initialized and used on pickQueue only
     var displays: () -> [Display] = { Display.real }
     var pointer: () -> NSPoint = { NSEvent.mouseLocation }
 
@@ -1464,8 +1458,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         peekSurface.addSubview(peekHost)
         peek.contentView = peekSurface
 
-        model.pickClip = { [weak self] c, paste in self?.pick(c, paste: paste) ?? false }
+        model.pickClip = { [weak self] c, paste, asFile, done in
+            self?.pick(c, paste: paste, asFile: asFile, done: done)
+        }
         model.hoverChanged = { [weak self] in self?.updatePeek() }
+        model.clipDragChanged = { [weak self] active in
+            guard let self else { return }
+            self.draggingClip = active
+            self.updatePeek()
+        }
         model.bubbleModeChanged = { [weak self] in self?.bubbleModeChanged() }
         model.openApp = { [weak self] page in self?.openAppWindow(page) }
         model.historyChanged = { [weak self] in
@@ -1484,9 +1485,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.openRedactionEditor = { [weak self] in self?.editInPolish($0, redact: true) }
         shotCard.onRedact = model.openRedactionEditor
         shotCard.onEdit = { [weak self] in self?.editInPolish($0) }
-        shotCard.onCopy = { [weak self] url in
-            guard let self, let c = self.model.db.clip(hash: "f:" + sha(url.path)) else { return false }
-            return self.model.pick(c, false)
+        shotCard.onCopy = { [weak self] url, done in
+            guard let self, let c = self.model.db.clip(hash: "f:" + sha(url.path)) else { done(false); return }
+            self.model.pick(c, false, done: done)
         }
         shotCard.onHidden = { [weak self] in self?.restBubble() }
     }
@@ -1624,9 +1625,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// A copy from another device goes on this clipboard. The bubble shows only if it got there.
     private func applySynced(_ c: Clip) {
-        guard let change = putOnClipboard(c) else { return }
-        Capture.ignoreChange(change, hash: c.hash)
-        reveal()
+        putOnClipboard(c, false) { [weak self] receipt in
+            guard case let .copied(change) = receipt else { return }
+            Capture.ignoreChange(change, hash: c.hash)
+            self?.reveal()
+        }
     }
 
     private func refreshFolderServices(retrying folder: OnboardingFolder? = nil) {
@@ -1680,10 +1683,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard Prefs.on("screenshots") else { return }
         let watcher = screenshots
         let baseline = clipboardBaseline()
-        guard !polishedPaths.isEmpty else {
-            announceScreenshot(url, at: date, file: nil, baseline: baseline)
-            return
-        }
         let read = fileIdentity
         Self.shotQueue.async { [weak self] in
             let file = read(url)
@@ -1702,16 +1701,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func announceScreenshot(_ url: URL, at date: Date, file: PolishedFile?, baseline: Int) {
-        let identity = file ?? fileIdentity(url)
-        if let identity, announcedScreenshots.contains(identity) { return }
+        if let file, announcedScreenshots.contains(file) { return }
         guard let hash = recordScreenshot(url, at: date, file: file) else { return }
-        if let identity { announcedScreenshots.insert(identity) }
-        // A copy to the clipboard is announced when capture saves it, unless copied files aren't saved.
+        if let file { announcedScreenshots.insert(file) }
+        // The history row is the source file. Do not recapture its pixel copy as another row.
         if UserDefaults.standard.bool(forKey: "copyScreenshots"), let c = model.db.clip(hash: hash),
            clipboardBaseline() == baseline {
-            if let count = putOnClipboard(c) { shotWrite = (count, baseline) }
-            if !Prefs.on("files") { captured() }
-        } else { captured() }
+            putOnClipboard(c, false) { [weak self] receipt in
+                guard case let .copied(count) = receipt else { return }
+                Capture.ignoreChange(count, hash: hash)
+                self?.shotWrite = (count, baseline)
+            }
+        }
+        captured()
         offerPolish(url)
     }
 
@@ -1792,42 +1794,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: Picking
 
     /// Puts the clip on the clipboard and, unless copying only, pastes it into the app underneath.
-    @discardableResult
-    private func pick(_ c: Clip, paste: Bool) -> Bool {
-        // Still on another device: fetch it, as Get does.
-        if c.remote { SyncEngine.shared.get(c.hash); return false }
-        // Picked from beside the bubble, the bubble says it worked; the window and the card have their own word for it.
+    private func pick(_ c: Clip, paste: Bool, asFile: Bool = false, done: @escaping (Bool) -> Void = { _ in }) {
+        if c.remote { SyncEngine.shared.get(c.hash); done(false); return }
         let fromBubble = (panel.isVisible || peek.isVisible) && bubble.isVisible
-        let change = putOnClipboard(c)
-        if let change {
-            // It's already in history, so it moves up and keeps its source. Captured again, a file would become a second item.
-            Capture.ignoreChange(change, hash: c.hash)
-            model.db.bump(hash: c.hash, to: Date().timeIntervalSince1970)
-        }
+        let pastes = paste && (UserDefaults.standard.object(forKey: "autoPaste") as? Bool ?? true)
+        let target = pastes ? NSWorkspace.shared.frontmostApplication : nil
+        let deadline = DispatchTime.now() + 1.5
+        pickSerial &+= 1
+        let serial = pickSerial
         hidePanel()
         hidePeek()
-        // Its image or files are gone: say so rather than paste whatever was copied before.
-        guard change != nil else { NSSound.beep(); return false }
-        refreshLists()
-        let pastes = paste && UserDefaults.standard.object(forKey: "autoPaste") as? Bool ?? true
-        if fromBubble { confirmPick(pasted: pastes && AXIsProcessTrusted()) }
-        guard pastes else { return true }
-        guard AXIsProcessTrusted() else {
-            if !askedForAccessibility {
-                askedForAccessibility = true
-                AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+        putOnClipboard(c, asFile || target?.bundleIdentifier == "com.apple.finder") { [weak self] receipt in
+            guard let self, case let .copied(change) = receipt else {
+                if receipt == .failed { NSSound.beep() }
+                done(false)
+                return
             }
-            return true
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-            let src = CGEventSource(stateID: .combinedSessionState)
-            for down in [true, false] {
-                let e = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: down)
-                e?.flags = .maskCommand
-                e?.post(tap: .cghidEventTap)
+            Capture.ignoreChange(change, hash: c.hash)
+            // SQLite can wait seconds for a competing writer. Moving a history
+            // row up must never delay the paste or block the next drag.
+            let time = Date().timeIntervalSince1970
+            Self.pickQueue.async { [weak self, hash = c.hash] in
+                Self.pickDB.bump(hash: hash, to: time)
+                DispatchQueue.main.async { self?.refreshLists() }
+            }
+            done(true)
+            guard let target, AXIsProcessTrusted() else {
+                if fromBubble { self.confirmPick(pasted: false) }
+                if pastes && !self.askedForAccessibility && !AXIsProcessTrusted() {
+                    self.askedForAccessibility = true
+                    AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+                }
+                return
+            }
+            // Leave time for the non-activating panel to return focus. A later copy,
+            // another pick or a switch of apps must never paste into the new target.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                guard let self, self.pickSerial == serial, self.clipboardCount() == change else { return }
+                guard .now() < deadline, !target.isTerminated,
+                      NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processIdentifier,
+                      !self.panel.isVisible else {
+                    if fromBubble { self.confirmPick(pasted: false) }
+                    return
+                }
+                let src = CGEventSource(stateID: .combinedSessionState)
+                for down in [true, false] {
+                    let e = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: down)
+                    e?.flags = .maskCommand
+                    e?.postToPid(target.processIdentifier)
+                }
+                if fromBubble { self.confirmPick(pasted: true) }
             }
         }
-        return true
     }
 
     /// A short confirmation beside the tile, without moving the target.
@@ -2173,6 +2191,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func updatePeek() {
         peekWork?.cancel()
+        guard !draggingClip else { return }
         let want = model.previewOnHover && (model.bubbleHover || model.peekHover) && !panelOpen && !shotCard.isVisible && !dragging
         if want && peek.isVisible && !peekHiding { return }
         let w = DispatchWorkItem { [weak self] in want ? self?.showPeek() : self?.hidePeek(animated: true) }

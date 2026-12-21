@@ -76,7 +76,7 @@ private func editorRedactionsOutsideCrop(_ dir: URL) {
           "Find and Hide reports matches even when all are outside the crop")
 
     model.resetCrop()
-    let exported = model.exportFile().flatMap(PolishRenderer.load).map { NSBitmapImageRep(cgImage: $0) }
+    let exported = editorDragFile(model).flatMap(PolishRenderer.load).map { NSBitmapImageRep(cgImage: $0) }
     check(exported?.pixelsWide == 800 && (exported?.colorAt(x: 60, y: 60)?.redComponent ?? 1) < 0.2
           && (exported?.colorAt(x: 460, y: 60)?.redComponent ?? 1) < 0.2
           && (exported?.colorAt(x: 260, y: 60)?.redComponent ?? 0) > 0.9,
@@ -120,6 +120,17 @@ private func editorExports(_ dir: URL) throws {
     let oldInk = model.ink
     model.ink = ink
     defer { model.ink = oldInk }
+    model.copyAndClose()
+    pasteboard.clearContents()
+    pasteboard.setString("Newer copy", forType: .string)
+    check(editorUntil { model.toast?.text.hasPrefix("Copy cancelled") == true } &&
+          pasteboard.string(forType: .string) == "Newer copy", "an editor render cannot overwrite a newer copy")
+    model.toast = nil
+    model.copy()
+    let beforeCancel = pasteboard.changeCount
+    model.cancelExports()
+    editorPump(0.2)
+    check(pasteboard.changeCount == beforeCancel, "closing the editor cancels any pending copy")
     let beforeCopy = pasteboard.changeCount
     var shared: URL?
     model.autoRedact()
@@ -131,8 +142,8 @@ private func editorExports(_ dir: URL) throws {
     check(saves.isEmpty, "Save waits for Find and Hide")
     check(pasteboard.changeCount == beforeCopy, "Copy waits for Find and Hide")
     check(shared == nil, "Share waits for Find and Hide")
-    check(model.exportFile() == nil, "a file handoff waits for Find and Hide")
-    check(editorUntil { model.busy == nil && !saves.isEmpty && shared != nil }, "queued Save and Share complete")
+    check(editorDragFile(model) == nil, "a file handoff waits for Find and Hide")
+    check(editorUntil { model.busy == nil && !saves.isEmpty && shared != nil && pasteboard.changeCount != beforeCopy }, "queued Save and Share complete")
     if let saved = saves.last, let image = PolishRenderer.load(saved) {
         check(model.doc.marks.contains(where: \.auto)
               && !Redactor.text(in: image).contains("hidden@example.com"), "queued Save includes the detected redaction")
@@ -160,10 +171,10 @@ private func editorExports(_ dir: URL) throws {
 
     model.tool = .crop
     model.cropDraft = CGRect(x: 40, y: 185, width: 240, height: 90)
-    let first = model.exportFile()
+    let first = editorDragFile(model)
     let exported = first.flatMap(PolishRenderer.load)
     check(model.tool == .select && exported?.width == 240 && exported?.height == 90, "a handoff applies the draft crop")
-    let second = model.exportFile()
+    let second = editorDragFile(model)
     check(first != nil && second != nil && first != second, "each handoff has a unique URL")
     let modes = [first, second].compactMap { $0 }.compactMap {
         (try? FileManager.default.attributesOfItem(atPath: $0.path))?[.posixPermissions] as? Int
@@ -172,17 +183,17 @@ private func editorExports(_ dir: URL) throws {
     if let first, let second {
         try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-3601)],
                                               ofItemAtPath: first.deletingLastPathComponent().path)
-        check(model.exportFile() != nil && !FileManager.default.fileExists(atPath: first.path)
+        check(editorDragFile(model) != nil && !FileManager.default.fileExists(atPath: first.path)
               && FileManager.default.fileExists(atPath: second.path), "handoffs older than an hour are removed")
     }
 
     model.doc.crop = CGRect(x: 0, y: 0, width: 800, height: 320)
     model.doc.marks = []
     try editorPNG(editorImage(.blue)).write(to: url)
-    let png = model.exportFile().flatMap(PolishRenderer.load).map { NSBitmapImageRep(cgImage: $0) }
+    let png = editorDragFile(model).flatMap(PolishRenderer.load).map { NSBitmapImageRep(cgImage: $0) }
     check(png?.colorAt(x: 4, y: 4)?.redComponent ?? 0 > 0.9, "export keeps the source shown in the editor after replacement")
     try FileManager.default.removeItem(at: url)
-    check(model.exportFile() != nil, "export still works after source deletion")
+    check(editorDragFile(model) != nil, "export still works after source deletion")
     var closed = false
     model.onClose = { closed = true }
     let change = pasteboard.changeCount
@@ -366,7 +377,7 @@ private func invalidCropExportChecks(_ model: PolishModel, _ window: EditorWindo
     let attempts: [(String, () -> Void)] = [
         ("⌘C", { editorKey("c", kVK_ANSI_C, in: window, mods: .command) }),
         ("Save", { model.save() }),
-        ("Drag", { dragged = model.exportFile() != nil }),
+        ("Drag", { dragged = editorDragFile(model) != nil }),
         ("Share", { model.share { _ in shared = true } }),
         ("Return", { editorKey("\r", kVK_Return, in: window) }),
         ("Copy and Close", { model.copyAndClose() }),
@@ -736,7 +747,7 @@ private func editorCardChecks(_ dir: URL) throws {
 
     let url = dir.appendingPathComponent("capture.png")
     try editorPNG(editorImage()).write(to: url)
-    app.putOnClipboard = { [weak app] _ in
+    app.putOnClipboard = testWriter { [weak app] _ in
         DispatchQueue.main.async { app?.clipboardChanged(copied: true) }
         return 1
     }
@@ -759,10 +770,10 @@ private func editorCardChecks(_ dir: URL) throws {
     editorPump(0.3)
     check(app.model.db.clip(hash: "f:" + sha(named.path))?.source == "Screenshot" && app.shotCard.isVisible,
           "a real screenshot named polished enters history and shows a card")
-    app.putOnClipboard = { _ in nil }
+    app.putOnClipboard = testWriter { _ in nil }
     app.shotCard.state.copy()
     check(app.shotCard.state.copyLabel == "Copy failed", "the screenshot card reports a failed copy")
-    app.putOnClipboard = { _ in 1 }
+    app.putOnClipboard = testWriter { _ in 1 }
     app.shotCard.state.copy()
     check(app.shotCard.state.copyLabel == "Copied", "the screenshot card confirms a successful retry")
 
@@ -770,7 +781,7 @@ private func editorCardChecks(_ dir: URL) throws {
     try editorPNG(editorImage()).write(to: saved)
     PolishWindow.onSaved(saved)
     let hops = app.model.pulseTicks
-    app.putOnClipboard = { _ in check(false, "watcher never copies an editor-saved file"); return nil }
+    app.putOnClipboard = testWriter { _ in check(false, "watcher never copies an editor-saved file"); return nil }
     app.screenshotAdded(saved, at: Date())
     editorPump(0.15)
     check(app.model.db.clip(hash: "f:" + sha(saved.path))?.source == "Polished" && app.model.pulseTicks == hops,
@@ -797,7 +808,7 @@ private func editorCardChecks(_ dir: URL) throws {
 
     try editorPNG(editorImage(.blue)).write(to: saved, options: .atomic)
     var replacementCopied = false
-    app.putOnClipboard = { c in replacementCopied = c.text == saved.path; return 1 }
+    app.putOnClipboard = testWriter { c in replacementCopied = c.text == saved.path; return 1 }
     app.screenshotAdded(saved, at: Date())
     check(editorUntil { replacementCopied && app.model.db.clip(hash: "f:" + sha(saved.path))?.source == "Screenshot" }
           && app.shotCard.state.url == saved, "a replacement screenshot at an editor-saved path is accepted")
@@ -832,7 +843,7 @@ private func editorScreenshotLookupChecks(_ app: AppDelegate, _ dir: URL) throws
     app.syncScreenshots()
     app.clipboardCount = { board.changeCount }
     var copiedShots: [String] = []
-    app.putOnClipboard = { clip in
+    app.putOnClipboard = testWriter { clip in
         copiedShots.append(clip.text)
         board.clearContents()
         return board.setString(clip.text, forType: .string) ? board.changeCount : nil

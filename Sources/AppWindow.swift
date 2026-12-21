@@ -682,10 +682,12 @@ final class HistoryBrowser: ObservableObject {
     @discardableResult
     func copySelected() -> Bool {
         guard let clip = selected, !clip.remote else { return false }
-        let feedback = model.pick(clip, false)
         clearCopyFeedback()
-        copyFeedback = feedback
-        copyFeedbackReset = .onMain(after: 1.2) { [weak self] in self?.clearCopyFeedback() }
+        model.pick(clip, false) { [weak self] feedback in
+            guard let self, self.selection == clip.id else { return }
+            self.copyFeedback = feedback
+            self.copyFeedbackReset = .onMain(after: 1.2) { [weak self] in self?.clearCopyFeedback() }
+        }
         return true
     }
 
@@ -835,7 +837,7 @@ struct HistoryPage: View {
                                     if c.remote { model.pick(c, false) } else { browser.selection = c.id; browser.copySelected() }
                                 }
                                 .simultaneousGesture(TapGesture().onEnded { browser.selection = c.id })
-                                .onDrag { dragItem(c) }
+                                .attachmentDrag(c, model: model)
                                 .contextMenu {
                                     HistoryActions(clip: c, device: model.devices[c.origin], linked: model.linked,
                                                    model: model, browser: browser)
@@ -870,11 +872,6 @@ struct HistoryPage: View {
     /// The same sum LazyVGrid does for adaptive columns: as many minimum-width cards as fit, gaps included.
     static func columns(for width: CGFloat) -> Int {
         max(1, Int((width - inset * 2 + gap) / (cardMin + gap)))
-    }
-
-    private func dragItem(_ c: Clip) -> NSItemProvider {
-        if let p = c.imagePath ?? c.paths.first { return NSItemProvider(contentsOf: URL(fileURLWithPath: p)) ?? NSItemProvider() }
-        return NSItemProvider(object: c.text as NSString)
     }
 }
 
@@ -1018,6 +1015,9 @@ struct HistoryActions: View {
             Button("Get from \(device ?? "other device")") { SyncEngine.shared.get(clip.hash) }
         } else {
             Button("Copy") { model.pick(clip, false) }
+            if clip.singleImage != nil {
+                Button("Copy as File") { model.pick(clip, false, asFile: true) }
+            }
             if clip.polishPath != nil {
                 Button("Redact…") { model.redact(clip) }
                 Button("Polish") { model.polish(clip) }

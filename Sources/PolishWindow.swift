@@ -369,55 +369,100 @@ final class PolishModel: ObservableObject {
     /// The last finished PNG, so Copy then Save (or Drag) of the same picture encodes it once.
     private var lastExport: (doc: PolishDoc, scale: CGFloat, data: Data)?
 
-    private func png() -> Data? {
-        guard !findingRedactions else { return nil }
+    private struct Export {
+        let doc: PolishDoc
+        let source: CGImage
+        let scale: CGFloat
+        let cached: Data?
+
+        func png() -> Data? {
+            cached ?? PolishRenderer.render(doc, source: source, scale: scale, reuseRedactions: false)
+                .flatMap(PolishRenderer.png)
+        }
+    }
+
+    private func snapshot() -> Export? {
+        guard !findingRedactions, canUseCropDraft() else { return nil }
         if tool == .crop { tool = .select }
         rememberStyle()
         let scale = exportScale
-        if let last = lastExport, last.doc == doc, last.scale == scale { return last.data }
-        // A one-off render: don't pin a full-size redacted copy of the screenshot in the shared cache afterwards.
-        let data = PolishRenderer.render(doc, source: source, scale: scale, reuseRedactions: false).flatMap(PolishRenderer.png)
-        lastExport = data.map { (doc, scale, $0) }
-        return data
+        let cached = lastExport.flatMap { $0.doc == doc && $0.scale == scale ? $0.data : nil }
+        return Export(doc: doc, source: source, scale: scale, cached: cached)
     }
+
+    private static let copyQueue = DispatchQueue(label: "clipbubble.editor-copy", qos: .userInitiated)
+    private var copyTicket = 0
+    private var copyWork: DispatchWorkItem?
 
     /// Lets go of everything big that can be made again, when the window closes.
     func releaseCaches() {
         thumbnailWork?.cancel()
         thumbnailWork = nil
         lastExport = nil
-        queuedExports.removeAll()
+        cancelExports()
     }
 
-    private func exportWhenReady(_ action: @escaping (PolishModel, Data) -> Void) {
+    private func whenReady(_ action: @escaping (PolishModel, Export) -> Void) {
         let run: (PolishModel) -> Void = { model in
             // Find and Hide can finish after the draft has changed.
-            guard model.canUseCropDraft() else { return }
-            guard let data = model.png() else {
-                model.say("Couldn't make the image", "exclamationmark.triangle")
-                return
-            }
-            action(model, data)
+            if let export = model.snapshot() { action(model, export) }
         }
         if findingRedactions {
             if canUseCropDraft() { queuedExports.append(run) }
         } else { run(self) }
     }
 
-    private func copy(closeAfter: Bool) {
-        exportWhenReady { model, data in
-            let pb = model.pasteboard
-            pb.clearContents()
-            guard pb.setData(data, forType: .png) else {
-                model.say("Couldn't copy the image", "exclamationmark.triangle")
+    private func exportWhenReady(_ action: @escaping (PolishModel, Data) -> Void) {
+        whenReady { model, export in
+            guard let data = export.png() else {
+                model.say("Couldn't make the image", "exclamationmark.triangle")
                 return
             }
-            model.copied = true
-            model.say("Copied", "checkmark")
-            if closeAfter {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak model] in model?.close() }
+            model.lastExport = (export.doc, export.scale, data)
+            action(model, data)
+        }
+    }
+
+    private func copy(closeAfter: Bool) {
+        copyTicket &+= 1
+        copyWork?.cancel()
+        copied = false
+        let ticket = copyTicket, baseline = pasteboard.changeCount
+        whenReady { model, export in
+            guard ticket == model.copyTicket else { return }
+            let work = DispatchWorkItem { [weak model] in
+                let data = autoreleasepool { export.png() }
+                DispatchQueue.main.async {
+                    guard let model, model.copyTicket == ticket else { return }
+                    model.copyWork = nil
+                    // Never put an older, potentially unredacted draft on a
+                    // newer clipboard, or close a document edited in the meantime.
+                    guard !model.findingRedactions, model.doc == export.doc,
+                          model.pasteboard.changeCount == baseline else {
+                        model.say("Copy cancelled. The image or clipboard changed.", "exclamationmark.triangle")
+                        return
+                    }
+                    guard let data, Board.writePNG(data, to: model.pasteboard) else {
+                        model.say("Couldn't copy the image", "exclamationmark.triangle")
+                        return
+                    }
+                    model.lastExport = (export.doc, export.scale, data)
+                    model.copied = true
+                    model.say("Copied", "checkmark")
+                    if closeAfter {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak model] in
+                            guard let model, ticket == model.copyTicket, model.doc == export.doc,
+                                  !model.findingRedactions, model.tool != .crop else { return }
+                            model.close()
+                        }
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { [weak model] in
+                        if model?.copyTicket == ticket { model?.copied = false }
+                    }
+                }
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { [weak model] in model?.copied = false }
+            model.copyWork = work
+            Self.copyQueue.async(execute: work)
         }
     }
 
@@ -453,14 +498,16 @@ final class PolishModel: ObservableObject {
         }
     }
 
-    /// Drag must produce its item immediately. The drag control is disabled during detection.
-    func exportFile() -> URL? {
-        guard canUseCropDraft(), !findingRedactions else { return nil }
-        guard let data = png() else {
-            say("Couldn't make the image", "exclamationmark.triangle")
-            return nil
+    /// Snapshot the current edits once. Rendering, PNG encoding and the temporary
+    /// file write all happen off the drag tracking loop, even on a cache miss.
+    func dragExport() -> AttachmentDrag? {
+        guard let export = snapshot() else { return nil }
+        let name = PolishRenderer.polishedFilename(base: self.name)
+        return AttachmentDrag {
+            guard let data = export.png() else { return [] }
+            guard let url = try? PolishHandoffs.write(data, name: name) else { return [.pixels(data)] }
+            return [.file(url, png: data)]
         }
-        return handoff(data)
     }
 
     func share(_ show: @escaping (URL) -> Void) {
@@ -478,7 +525,13 @@ final class PolishModel: ObservableObject {
         }
     }
 
-    func cancelExports() { queuedExports.removeAll() }
+    func cancelExports() {
+        queuedExports.removeAll()
+        copyTicket &+= 1
+        copyWork?.cancel()
+        copyWork = nil
+        copied = false
+    }
 
     func close() { onClose() }
 
@@ -1712,10 +1765,12 @@ private struct DragOut: View {
             .frame(width: 28, height: 28)
             .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.primary.opacity(hover ? 0.08 : 0)))
             .onHover { hover = $0 }
-            .onDrag {
-                guard let url = model.exportFile() else { return NSItemProvider() }
-                return NSItemProvider(contentsOf: url) ?? NSItemProvider()
-            }
+            .gesture(DragGesture(minimumDistance: 4).onChanged { _ in
+                guard let event = NSApp.currentEvent, event.type == .leftMouseDragged,
+                      let drag = model.dragExport() else { return }
+                // Never use a source thumbnail for an edited (possibly redacted) export.
+                AttachmentSession.shared.begin(drag, event: event, preview: AttachmentDrag.preview(nil))
+            })
             .disabled(model.findingRedactions)
             .opacity(model.findingRedactions ? 0.45 : 1)
             .help(model.findingRedactions ? "Drag available after Find and Hide finishes" : "Drag the finished image anywhere")

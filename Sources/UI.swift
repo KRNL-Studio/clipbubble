@@ -74,6 +74,7 @@ final class Model: ObservableObject {
     var bubbleModeChanged: () -> Void = {}
     var openApp: (AppPage) -> Void = { _ in }
     var historyChanged: () -> Void = {}
+    @Published private(set) var matches: [String: PictureMatch] = [:]
     var polish: (Clip) -> Void = { _ in }
     var openPolishEditor: (URL) -> Void = { _ in }
     var openRedactionEditor: (URL) -> Void = { _ in }
@@ -141,9 +142,32 @@ final class Model: ObservableObject {
         let source = ["iphone": "iPhone", "shots": "Screenshot", "downloads": "Downloads"][filter]
         clips = db.clips(kind: kind, source: source, query: query, sinceHours: Tier.sinceHours)
         locked = Tier.sinceHours.map { db.count(kind: kind, source: source, query: query, olderThanHours: $0) } ?? 0
+        let found = Self.matches(query, in: clips, db: db)
+        if matches != found { matches = found }
         if clips.contains(where: { !$0.origin.isEmpty }) { refreshDeviceNames() }
         if !clips.contains(where: { $0.id == selection }) { selection = clips.first?.id }
         Thumbs.prewarm(clips.prefix(40))
+    }
+
+    /// What a search found in pictures, by hash. One that matches by name or app needs no explaining.
+    static func matches(_ query: String, in clips: [Clip], db: DB) -> [String: PictureMatch] {
+        guard !query.isEmpty else { return [:] }
+        let pictures = clips.filter {
+            $0.imagePath != nil && !$0.text.localizedCaseInsensitiveContains(query) && !$0.source.localizedCaseInsensitiveContains(query)
+        }
+        guard !pictures.isEmpty else { return [:] }
+        return db.words(in: pictures.map(\.hash)).compactMapValues { PictureMatch($0, query: query) }
+    }
+
+    /// Puts the text in a picture on the clipboard, as a copy of its own.
+    func copyText(in clip: Clip) {
+        PictureText.text(of: clip) { [weak self] text in
+            guard let self else { return }
+            guard let text else { self.tell("No text in that picture"); return }
+            let hash = "t:" + sha(text)
+            self.db.upsert(kind: "text", text: text, file: nil, source: "Picture text", hash: hash)
+            if let copy = self.db.clip(hash: hash) { self.pick(copy, false) }
+        }
     }
 
     @discardableResult
@@ -196,16 +220,100 @@ final class Model: ObservableObject {
         filter = Self.filters[(i + delta + Self.filters.count) % Self.filters.count].tag
     }
 
+    // MARK: Deleting
+
+    /// Gone from every list, but only really deleted once it's too late for Undo. Newest last.
+    @Published private(set) var leaving: [Leaving] = []
+    struct Leaving { let clip: Clip, at: Double }
+    /// Something went wrong that the lists alone don't show.
+    @Published var notice: String?
+    static var undoTime: TimeInterval = 5
+    private var leavingWork: DispatchWorkItem?
+    private var noticeWork: DispatchWorkItem?
+    // Deleting waits for whoever else is writing, and cleans up files. None of that may hold up the app.
+    private static let deletes = DispatchQueue(label: "clipbubble.deletes", qos: .userInitiated)
+    private static let deletesDB = DB() // initialized and used on `deletes` only
+
     func delete(_ c: Clip) {
         let i = clips.firstIndex { $0.id == c.id } ?? 0
-        db.delete(id: c.id)
+        let at = max(Date().timeIntervalSince1970, c.created.timeIntervalSince1970)
+        DB.leaving.add(c.id, at: at)
         withAnimation(Motion.reduced ? nil : Motion.snappy) {
+            leaving.append(Leaving(clip: c, at: at))
             clips.removeAll { $0.id == c.id }
             if selection == c.id { selection = clips.isEmpty ? nil : clips[min(i, clips.count - 1)].id }
         }
+        waitToDelete()
         reloadRecent()
         historyChanged()
     }
+
+    /// Brings back the last one deleted. Nil when there's nothing to bring back.
+    @discardableResult
+    func undoDelete() -> Clip? {
+        guard let last = leaving.last else { return nil }
+        DB.leaving.remove([last.clip.id])
+        withAnimation(Motion.reduced ? nil : Motion.snappy) {
+            leaving.removeLast()
+            reload()
+            if clips.contains(where: { $0.id == last.clip.id }) { selection = last.clip.id }
+        }
+        waitToDelete()
+        reloadRecent()
+        historyChanged()
+        return last.clip
+    }
+
+    private func waitToDelete() {
+        leavingWork?.cancel()
+        leavingWork = leaving.isEmpty ? nil : .onMain(after: Self.undoTime) { [weak self] in self?.finishDeleting() }
+    }
+
+    /// Too late for Undo, or the app is quitting, which has to wait for it.
+    func finishDeleting(wait: Bool = false) {
+        leavingWork?.cancel()
+        let rows = leaving
+        guard !rows.isEmpty else { return }
+        withAnimation(Motion.reduced ? nil : Motion.snappy) { leaving = [] }
+        let work = { [weak self] in
+            let left = rows.filter { !Self.deletesDB.delete(ids: [$0.clip.id], at: $0.at) }
+            DB.leaving.remove(rows.map(\.clip.id))
+            guard !left.isEmpty else { return }
+            DispatchQueue.main.async { self?.deleteFailed(left.count == 1 ? "Couldn’t delete that. Try again." : "Couldn’t delete \(left.count) items. Try again.") }
+        }
+        if wait { Self.deletes.sync(execute: work) } else { Self.deletes.async(execute: work) }
+    }
+
+    /// Everything, here and on linked devices.
+    func clearHistory() {
+        leavingWork?.cancel()
+        let rows = leaving.map(\.clip.id)
+        leaving = []
+        clips = []
+        recent = []
+        locked = 0
+        Self.deletes.async { [weak self] in
+            let cleared = Self.deletesDB.deleteAll()
+            DB.leaving.remove(rows)
+            DispatchQueue.main.async {
+                guard cleared else { self?.deleteFailed("Couldn’t clear history. Try again."); return }
+                self?.refresh()
+            }
+        }
+    }
+
+    private func deleteFailed(_ why: String) {
+        refresh()
+        tell(why)
+    }
+
+    private func tell(_ what: String) {
+        notice = what
+        noticeWork?.cancel()
+        noticeWork = .onMain(after: 5) { [weak self] in self?.notice = nil }
+    }
+
+    private func refresh() { reload(); reloadRecent(); historyChanged() }
 }
 
 // MARK: - Shortcuts
@@ -267,13 +375,21 @@ enum Thumbs {
     static func cached(_ path: String, _ px: Int) -> NSImage? { cache.object(forKey: key(path, px)) }
     static func size(of path: String) -> CGSize? { dims[path] }
 
+    /// What's on screen goes ahead of what might be scrolled to.
+    private static var queued: [NSString: Operation] = [:]   // main thread only
+
     /// Call on the main thread; `done` runs there too.
-    static func load(_ path: String, _ px: Int, done: @escaping (NSImage?) -> Void) {
+    static func load(_ path: String, _ px: Int, ahead: Bool = false, done: @escaping (NSImage?) -> Void) {
         if let hit = cached(path, px) { done(hit); return }
         let k = key(path, px)
-        if waiting[k] != nil { waiting[k]!.append(done); return }
+        if waiting[k] != nil {
+            waiting[k]!.append(done)
+            if !ahead { queued[k]?.queuePriority = .high }
+            return
+        }
         waiting[k] = [done]
-        decode(path, px, attempt: 0) { img, size in
+        decode(path, px, priority: ahead ? .low : .high, attempt: 0) { img, size in
+            queued[k] = nil
             if let size {
                 // Pixel sizes are tiny, but a week of screenshots is unbounded: start over rather than grow forever.
                 if dims.count > 4000 { dims.removeAll(keepingCapacity: true) }
@@ -283,8 +399,9 @@ enum Thumbs {
         }
     }
 
-    private static func decode(_ path: String, _ px: Int, attempt: Int, done: @escaping (NSImage?, CGSize?) -> Void) {
-        queue.addOperation {
+    private static func decode(_ path: String, _ px: Int, priority: Operation.QueuePriority, attempt: Int,
+                               done: @escaping (NSImage?, CGSize?) -> Void) {
+        let work = BlockOperation {
             let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil)
             let props = src.flatMap { CGImageSourceCopyPropertiesAtIndex($0, 0, nil) as? [CFString: Any] }
             // Decoded here, so drawing on the main thread never has to.
@@ -294,7 +411,7 @@ enum Thumbs {
             let img = cg.map { NSImage(cgImage: $0, size: .zero) }
             if img == nil, attempt == 0, FileManager.default.fileExists(atPath: path) {
                 // A brand-new screenshot may still be flushing bytes to disk; retry once shortly after.
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { decode(path, px, attempt: 1, done: done) }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { decode(path, px, priority: priority, attempt: 1, done: done) }
                 return
             }
             if let img, let cg { cache.setObject(img, forKey: key(path, px), cost: cg.bytesPerRow * cg.height) }
@@ -302,10 +419,13 @@ enum Thumbs {
             let size = w.flatMap { w in h.map { CGSize(width: w, height: $0) } }
             DispatchQueue.main.async { done(img, size) }
         }
+        work.queuePriority = priority
+        queued[key(path, px)] = work
+        queue.addOperation(work)
     }
 
     static func prewarm<S: Sequence>(_ clips: S) where S.Element == Clip {
-        for c in clips where !c.remote { if let p = c.imagePath, cached(p, 64) == nil { load(p, 64) { _ in } } }
+        for c in clips where !c.remote { if let p = c.imagePath, cached(p, 64) == nil { load(p, 64, ahead: true) { _ in } } }
     }
 }
 
@@ -697,6 +817,7 @@ struct Row: View, Equatable {
     let age: String
     let transfer: Transfer?
     let polishStatus: OneShotStatus?
+    var match: PictureMatch?
     let model: Model        // not observed, so a row redraws only when its own inputs change
     /// Shared by the panel's rows, so the selection highlight slides from one to the next.
     var highlight: Namespace.ID?
@@ -705,7 +826,8 @@ struct Row: View, Equatable {
 
     static func == (a: Row, b: Row) -> Bool {
         a.clip == b.clip && a.index == b.index && a.selected == b.selected && a.age == b.age
-            && a.transfer == b.transfer && a.polishStatus == b.polishStatus && a.highlight == b.highlight && a.look == b.look
+            && a.transfer == b.transfer && a.polishStatus == b.polishStatus && a.match == b.match
+            && a.highlight == b.highlight && a.look == b.look
     }
 
     private var peek: Bool { index < 0 }
@@ -725,7 +847,11 @@ struct Row: View, Equatable {
 
     @ViewBuilder private var name: some View {
         let size = KRNLTokens.FontSize.accessoryRow
-        if let link = clip.rowLink {
+        if let match {
+            let hit = Text(verbatim: match.hit).font(.label(size))
+            Text("\(Text(verbatim: match.before))\(hit)\(Text(verbatim: match.after))")
+                .font(.read(size)).foregroundColor(secondary).lineLimit(1).truncationMode(.tail)
+        } else if let link = clip.rowLink {
             // A single line shares one truncation point, even if the host is wider than the row.
             let host = Text(verbatim: link.host).font(.label(size))
             let path = Text(verbatim: link.path).font(.read(size)).foregroundColor(secondary)
@@ -834,6 +960,7 @@ struct Row: View, Equatable {
         }
         .contentShape(Rectangle())
         .onHover { h in withAnimation(Motion.touch) { hover = h } }
+        .warmsDrag(clip, hover)
         .onAppear {
             if !peek, !clip.remote, let path = clip.imagePath,
                clip.source == "Screenshot" || clip.source == "Polished" {
@@ -861,6 +988,7 @@ struct Row: View, Equatable {
                     Button("Polish") { model.polish(clip) }
                     Button("Edit in Polish…") { model.editInPolish(clip) }
                 }
+                if clip.imagePath != nil { Button("Copy Text") { model.copyText(in: clip) } }
                 if let p = clip.imagePath ?? clip.paths.first {
                     Button("Open") { NSWorkspace.shared.open(URL(fileURLWithPath: p)) }
                     Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: p)]) }
@@ -960,6 +1088,50 @@ struct Tile: View {
     }
 }
 
+/// ⌘Z, wherever Z is on this keyboard.
+func isUndo(_ e: NSEvent) -> Bool {
+    e.modifierFlags.intersection([.command, .control, .option, .shift]) == .command
+        && e.charactersIgnoringModifiers?.lowercased() == "z"
+}
+
+/// Floats over a list for as long as what was just deleted can come back, or says why something didn't work.
+struct DeletedToast: View {
+    @ObservedObject var model: Model
+    let look: ClipAppearance
+    var undo: () -> Void
+
+    var body: some View {
+        Group {
+            if let notice = model.notice {
+                pill { Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 11)); Text(notice).padding(.trailing, 6) }
+            } else if !model.leaving.isEmpty {
+                pill {
+                    Text(model.leaving.count == 1 ? "Deleted" : "\(model.leaving.count) deleted").monospacedDigit()
+                    Button(action: undo) {
+                        HStack(spacing: 7) { Text("Undo"); ShortcutKey(text: "⌘Z") }
+                            .padding(.leading, 9).padding(.trailing, 5).frame(height: 26)
+                    }
+                    .buttonStyle(HoverButtonStyle(shape: RoundedRectangle(cornerRadius: 7, style: .continuous), rest: 0.1))
+                    .accessibilityLabel("Undo delete")
+                }
+            }
+        }
+        .padding(.bottom, 10)
+        .animation(Motion.reduced ? nil : Motion.snappy, value: model.leaving.count)
+        .animation(Motion.reduced ? nil : Motion.snappy, value: model.notice)
+    }
+
+    private func pill<C: View>(@ViewBuilder _ content: () -> C) -> some View {
+        HStack(spacing: 10) { content() }
+            .font(.label(12.5)).foregroundStyle(look.selectedText)
+            .padding(.leading, 13).padding(.trailing, 5).frame(height: 36)
+            .background(look.selection, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .environment(\.colorScheme, look.selectedScheme)
+            .shadow(color: .black.opacity(0.22), radius: 10, y: 4)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+    }
+}
+
 // MARK: - Panel
 
 struct PanelView: View {
@@ -1047,6 +1219,7 @@ struct PanelView: View {
             }
             .animation(Motion.snappy, value: model.previewing)
             .frame(maxHeight: .infinity)
+            .overlay(alignment: .bottom) { DeletedToast(model: model, look: look) { model.undoDelete() } }
             .foregroundStyle(look.text)
             .tint(look.tint)
             .background(look.page)
@@ -1134,7 +1307,8 @@ struct PanelView: View {
                     LazyVStack(spacing: 0) {
                         ForEach(Array(model.clips.enumerated()), id: \.element.id) { i, c in
                             Row(clip: c, index: i, selected: c.id == model.selection, age: ago(c.created),
-                                transfer: model.transfers[c.hash], polishStatus: model.polishStatus(for: c), model: model,
+                                transfer: model.transfers[c.hash], polishStatus: model.polishStatus(for: c),
+                                match: model.matches[c.hash], model: model,
                                 highlight: highlight, look: look)
                                 .equatable().id(c.id)
                                 .transition(.opacity)
@@ -1195,6 +1369,7 @@ struct PanelView: View {
                 shortcut("Polish and copy", "⌘E")
                 shortcut("Edit in Polish", "⇧⌘E")
                 shortcut("Delete", "⌘⌫")
+                shortcut("Undo delete", "⌘Z")
             }
             .padding(.horizontal, 15).padding(.vertical, 9)
         }
@@ -1301,7 +1476,14 @@ struct PeekView: View {
                     }
                 }
                 .accessibilityHidden(true)
-                Text("RECENT").font(.fact(11)).tracking(0.7)
+                Text(model.leaving.isEmpty ? "RECENT" : "DELETED").font(.fact(11)).tracking(0.7)
+                if !model.leaving.isEmpty {
+                    Button { model.undoDelete() } label: {
+                        Text("Undo").font(.label(12)).padding(.horizontal, 7).frame(height: PanelMetrics.hit)
+                    }
+                    .buttonStyle(HoverButtonStyle(shape: RoundedRectangle(cornerRadius: 6), rest: 0.1))
+                    .accessibilityLabel("Undo delete")
+                }
                 Spacer()
                 Button { model.openApp(.history) } label: {
                     HStack(spacing: 5) {
@@ -1386,7 +1568,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // Keep screenshot notifications in arrival order.
     private static let shotQueue = DispatchQueue(label: "clipbubble.screenshotIdentity", qos: .userInitiated)
     private var localClickMonitor: Any?
-    private var capture: Capture!
+    private var capture: Capture?
     private var screenshots: FolderWatcher?
     private var screencapture: Screencapture?
     private var downloads: FolderWatcher?
@@ -1406,11 +1588,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var dragging = false
     private var draggingClip = false
     private var resumePanel = false
+    private var refreshWork: DispatchWorkItem?
+    private var refreshAgain = false
     private var askedForAccessibility = false
     var putOnClipboard: Board.Writer = Board.delivery.submit
     private var pickSerial = 0
     private static let pickQueue = DispatchQueue(label: "clipbubble.history-picks", qos: .userInitiated)
     private static let pickDB = DB() // initialized and used on pickQueue only
+    /// Expiring old items and looking through folders: a lot of reading that nobody is waiting for.
+    private static let upkeep = DispatchQueue(label: "clipbubble.upkeep", qos: .utility)
     var displays: () -> [Display] = { Display.real }
     var pointer: () -> NSPoint = { NSEvent.mouseLocation }
 
@@ -1455,6 +1641,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ n: Notification) {
+        capture?.finish()
+        model.finishDeleting(wait: true)
         screencapture?.restore()
         PolishHandoffs.clear()
     }
@@ -1482,7 +1670,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func setUpWindows(keyable: Bool = true) {
         UserDefaults.standard.register(defaults: ["copyScreenshots": true, "corner": "br", "polishCard": true,
                                                    Screencapture.replacementKey: true])
-        model.db.prune()
+        // The lists leave out what's expired by themselves, so opening doesn't wait for this.
+        Self.upkeep.async { DB().prune() }
         model.reload()
         model.reloadRecent()
         MainMenu.install(full: false)
@@ -1640,15 +1829,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { _ in
             MainActor.assumeIsolated(refreshScreenshots)
-        }
+        }.tolerance = 5
         DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in self?.backfillWatchedFolders() }
         let maintainHistory: @MainActor @Sendable () -> Void = { [weak self] in
-            self?.model.db.prune()
+            Self.upkeep.async { DB().prune() }
             self?.backfillWatchedFolders()
+            PictureText.check()
         }
         Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { _ in
             MainActor.assumeIsolated(maintainHistory)
-        }
+        }.tolerance = 300
         let snapToDisplay: @MainActor @Sendable () -> Void = { [weak self] in self?.snap(animated: false) }
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
                                                object: nil, queue: .main) { _ in
@@ -1667,6 +1857,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return self.handleKey(e)
         }
         registerHotKey()
+        // Not while everything else is starting.
+        PictureText.finished = { [weak self] in
+            guard let self else { return }
+            if self.panel.isVisible, !self.model.query.isEmpty { self.model.reload() }
+            self.appWindow.picturesRead()
+        }
+        PictureText.check(after: 15)
     }
 
     func connectSync() {
@@ -1686,7 +1883,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         sync.apply = { [weak self] c in DispatchQueue.main.async { self?.applySynced(c) } }
         sync.onReceived = { [weak self] in self?.refreshLists() }
-        sync.onNew = { [weak self] in self?.captured() }
+        sync.onNew = { [weak self] in self?.announce($0) }
         sync.onStatus = { [weak self] in
             self?.model.links = sync.statuses
             self?.model.linked = sync.linked
@@ -1838,29 +2035,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func importFiles(_ found: [(URL, Date)], source: String) {
         let watcher = source == "Screenshot" ? screenshots : nil
-        let apply: ([(URL, Date, PolishedFile?)]) -> Void = { [weak self] files in
-            guard let self else { return }
-            guard source != "Screenshot" || (self.screenshots === watcher && Prefs.on("screenshots")) else { return }
-            for (url, date, file) in files {
-                if source == "Screenshot" {
-                    _ = self.recordScreenshot(url, at: date, file: file)
+        // Resolving aliases and reading file metadata can block on a mounted volume, so that stays off the main thread
+        // too, and only happens when there's an editor save to tell apart.
+        let saves = source == "Screenshot" ? polishedPaths : [:], read = fileIdentity
+        Self.upkeep.async { [weak self] in
+            var new: [DB.Found] = [], replaced: [(URL, Date, PolishedFile)] = []
+            for (url, date) in found {
+                if !saves.isEmpty, let file = read(url), let save = saves[file.path] {
+                    // The editor's own save, unless a newer screenshot has taken its place.
+                    if save != file { replaced.append((url, date, file)) }
                 } else {
-                    self.model.db.insertIfMissing(kind: "file", text: url.path, source: source, hash: "f:" + sha(url.path), created: date)
+                    new.append(.init(kind: "file", text: url.path, source: source, hash: "f:" + sha(url.path), created: date))
                 }
             }
-            self.model.reload()
-            self.model.reloadRecent()
-            self.model.historyChanged()
-        }
-        guard source == "Screenshot", !polishedPaths.isEmpty else {
-            apply(found.map { ($0.0, $0.1, nil) })
-            return
-        }
-        // Resolving aliases and reading file metadata can block on a mounted volume.
-        let read = fileIdentity
-        DispatchQueue.global(qos: .utility).async {
-            let files = found.map { ($0.0, $0.1, read($0.0)) }
-            DispatchQueue.main.async { apply(files) }
+            DispatchQueue.main.async {
+                guard let self, source != "Screenshot" || (self.screenshots === watcher && Prefs.on("screenshots")) else { return }
+                for (url, date, file) in replaced { _ = self.recordScreenshot(url, at: date, file: file) }
+                Self.upkeep.async { [weak self] in
+                    // Nothing new is the usual answer, and then nothing needs to be drawn again.
+                    guard DB().addMissing(new) != 0 || !replaced.isEmpty else { return }
+                    DispatchQueue.main.async { self?.refreshLists(); PictureText.check() }
+                }
+            }
         }
     }
 
@@ -1955,6 +2151,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if panelHiding { return nil }
         if model.recordingShortcut { recordShortcut(e); return nil }
         let cmd = e.modifierFlags.contains(.command), opt = e.modifierFlags.contains(.option)
+        if isUndo(e), model.undoDelete() != nil { return nil }
         if cmd && Int(e.keyCode) == kVK_ANSI_Slash {
             model.showingShortcuts.toggle()
             return nil
@@ -2044,8 +2241,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         glide.move(to: target.origin) { [weak self] in self?.restBubble() }
     }
 
-    /// History changed, but there's nothing new to announce.
+    /// History changed, but there's nothing new to announce. The first of a run shows at once, the rest together: a
+    /// hundred files landing in Downloads don't redraw the lists a hundred times.
     private func refreshLists() {
+        guard refreshWork == nil else { refreshAgain = true; return }
+        refreshAgain = false
+        refreshWork = .onMain(after: 0.05) { [weak self] in
+            self?.refreshWork = nil
+            if self?.refreshAgain == true { self?.refreshLists() }
+        }
         model.reloadRecent()
         appWindow.historyChanged()
         if panel.isVisible { withAnimation(Motion.reduced ? nil : Motion.snappy) { model.reload() } }
@@ -2065,10 +2269,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if finished { refreshLists() }
     }
 
-    /// Capture highlights the border once, without moving the control.
     private func captured() {
         refreshLists()
-        if !panelOpen { model.unseen += 1 }
+        announce(1)
+    }
+
+    /// Something new highlights the border once, without moving the control.
+    private func announce(_ count: Int) {
+        PictureText.check()
+        if !panelOpen { model.unseen += count }
         pulse()
     }
 
@@ -2199,6 +2408,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Opens the panel anchored to the bubble's corner, growing toward the screen center.
     private func showPanel() {
+        capture?.flush()
         showBubble()
         hidePeek()
         shotCard.hide()
@@ -2274,6 +2484,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         if model.bubbleHover || model.peekHover {
+            capture?.flush()
             highlightTile(instant: true)
             guard !peek.isVisible || peekHiding else { return }
             // Coalesce an enter followed by a click or exit in the same event turn.

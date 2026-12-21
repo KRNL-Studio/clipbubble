@@ -240,6 +240,11 @@ final class AppWindow: NSObject, NSWindowDelegate {
         w.contentViewController = NSHostingController(rootView: AppRootView(model: model, nav: nav, history: history).environmentObject(nav))
     }
 
+    /// Pictures were read: a search that's on screen may find more now.
+    func picturesRead() {
+        if !history.query.isEmpty { historyChanged() }
+    }
+
     /// History changed somewhere: the History page follows while it's on screen.
     func historyChanged() {
         guard isVisible, nav.page == .history else { return }
@@ -259,6 +264,7 @@ final class AppWindow: NSObject, NSWindowDelegate {
             model.editInPolish(clip)
             return nil
         }
+        if isUndo(e), history.undoDelete() { return nil }
         if modifiers == .command, e.charactersIgnoringModifiers?.lowercased() == "f" {
             history.focusSearch.send()
             return nil
@@ -576,6 +582,8 @@ final class HistoryBrowser: ObservableObject {
     let model: Model
     @Published private(set) var clips: [Clip] = []
     @Published private(set) var count = 0
+    /// What the search found in pictures, by hash.
+    @Published private(set) var matches: [String: PictureMatch] = [:]
     /// Kept items older than the free tier shows, for the row that offers Pro.
     @Published private(set) var locked = 0
     @Published var query = "" { didSet { if query != oldValue { reload(resetPages: true) } } }
@@ -610,6 +618,7 @@ final class HistoryBrowser: ObservableObject {
         guard let total = matchingCount(), let rows = matchingClips(limit: limit) else { return }
         count = total
         clips = rows
+        matches = Model.matches(query, in: rows, db: model.db)
         locked = lockedCount() ?? 0
         if selection != nil, selected == nil { selection = nil }
         Thumbs.prewarm(clips.prefix(60))
@@ -620,6 +629,7 @@ final class HistoryBrowser: ObservableObject {
               let rows = matchingClips(limit: Self.pageSize, after: last), let total = matchingCount() else { return }
         count = total
         clips += rows
+        if !query.isEmpty { matches.merge(Model.matches(query, in: rows, db: model.db)) { $1 } }
     }
 
     private func matchingCount() -> Int? {
@@ -701,11 +711,20 @@ final class HistoryBrowser: ObservableObject {
     func delete(_ c: Clip) {
         let wasSelected = selection == c.id
         let index = clips.firstIndex { $0.id == c.id }
-        model.db.delete(id: c.id)
         if wasSelected { selection = nil }
-        model.reloadRecent()
-        reload()
+        model.delete(c)
+        // The window follows by itself while it's on screen.
+        if clips.contains(where: { $0.id == c.id }) { reload() }
         if wasSelected, let index, !clips.isEmpty { selection = clips[min(index, clips.count - 1)].id }
+    }
+
+    /// Whether there was a deleted card to bring back. It comes back selected, so it's easy to see which one it was.
+    @discardableResult
+    func undoDelete() -> Bool {
+        guard let clip = model.undoDelete() else { return false }
+        if !clips.contains(where: { $0.id == clip.id }) { reload() }
+        if clips.contains(where: { $0.id == clip.id }) { selection = clip.id }
+        return true
     }
 }
 
@@ -726,6 +745,7 @@ struct HistoryPage: View {
                 let width: CGFloat = bounds.size.width < 620 ? 251 : 274
                 HStack(spacing: 0) {
                     content.frame(width: max(1, bounds.size.width - (selected == nil ? 0 : width + 1)))
+                        .overlay(alignment: .bottom) { DeletedToast(model: model, look: look) { browser.undoDelete() } }
                     if let c = selected {
                         Rectangle().fill(look.line).frame(width: 1)
                         HistoryInspector(clip: c, device: model.devices[c.origin], linked: model.linked,
@@ -916,7 +936,7 @@ private struct HistoryLine: View {
         .overlay(alignment: .bottom) {
             if !selected && !hover { Rectangle().fill(look.line.opacity(0.66)).frame(height: 0.5).padding(.leading, 55).padding(.trailing, 12) }
         }
-        .contentShape(Rectangle()).onHover { hover = $0 }
+        .contentShape(Rectangle()).onHover { hover = $0 }.warmsDrag(clip, hover)
         .environment(\.colorScheme, selected ? look.selectedScheme : look.scheme)
         .accessibilityElement(children: .contain)
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
@@ -951,7 +971,7 @@ struct HistoryCard: View {
             .strokeBorder(selected ? look.text : (hover ? look.muted : look.line), lineWidth: selected ? 2 : 1))
         .animation(.easeOut(duration: 0.12), value: hover)
         .animation(.easeOut(duration: 0.15), value: selected)
-        .onHover { hover = $0 }
+        .onHover { hover = $0 }.warmsDrag(clip, hover)
         .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
@@ -1023,6 +1043,7 @@ struct HistoryActions: View {
                 Button("Polish") { model.polish(clip) }
                 Button("Edit in Polish…") { model.editInPolish(clip) }
             }
+            if clip.imagePath != nil { Button("Copy Text") { model.copyText(in: clip) } }
             if let p = clip.imagePath ?? clip.paths.first {
                 Button("Open") { NSWorkspace.shared.open(URL(fileURLWithPath: p)) }
                 Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: p)]) }

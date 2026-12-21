@@ -433,9 +433,9 @@ func syncBadgeTests() {
     RunLoop.main.run(until: Date().addingTimeInterval(0.1))   // earlier suites' news is still queued for the main thread
     var news = 0, refreshes = 0
     engine.apply = { _ in }
-    engine.onNew = { news += 1 }
+    engine.onNew = { news += $0 }
     engine.onReceived = { refreshes += 1 }
-    defer { engine.onNew = {}; engine.onReceived = {} }
+    defer { engine.onNew = { _ in }; engine.onReceived = {} }
 
     let peerHome = testHome.appendingPathComponent("badge-peer")
     try? FileManager.default.createDirectory(at: peerHome, withIntermediateDirectories: true)

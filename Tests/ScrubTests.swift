@@ -89,7 +89,7 @@ func scrubTests() {
     let going = add("going"), other = add("staying")
     let id = db.clip(hash: going)!.id, now = Date().timeIntervalSince1970
     DB.leaving.add(id, at: now)
-    check(db.clips().map(\.hash) == [other] && db.exists(hash: going), "a delete that can be undone only hides the row")
+    check(db.clips().map(\.hash) == [other] && !db.exists(hash: going) && db.clip(hash: going) != nil, "a delete that can be undone only hides the row")
     DB.leaving.remove([id])
     check(db.clips().count == 2, "undoing it brings the row back")
     DB.leaving.add(id, at: now)

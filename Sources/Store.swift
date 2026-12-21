@@ -283,9 +283,10 @@ final class DB {
     private static let pictures = "(kind = 'image' OR (kind = 'file' AND (" + imageExts.map { "text LIKE '%.\($0)'" }.joined(separator: " OR ") + ")))"
 
     /// The newest picture whose text hasn't been read yet.
-    func nextUnread() -> Clip? {
-        select("WHERE created >= ? AND remote = 0 AND " + Self.pictures + " AND hash NOT IN (SELECT hash FROM words)" + Prefs.hiddenSQL
-               + " ORDER BY created DESC LIMIT 1", [Date().timeIntervalSince1970 - Self.retention]).first
+    func nextUnread(skipping: [String] = []) -> Clip? {
+        select("WHERE created >= ? AND remote = 0 AND " + Self.pictures + " AND hash NOT IN (SELECT hash FROM words)"
+               + (skipping.isEmpty ? "" : " AND hash NOT IN (" + Array(repeating: "?", count: skipping.count).joined(separator: ",") + ")")
+               + Prefs.hiddenSQL + " ORDER BY created DESC LIMIT 1", [Date().timeIntervalSince1970 - Self.retention] + skipping).first
     }
 
     /// Keeps what a picture says, empty when it says nothing, unless the picture was deleted meanwhile.
@@ -346,7 +347,8 @@ final class DB {
             let q = "%" + query.replacingOccurrences(of: "\\", with: "\\\\")
                 .replacingOccurrences(of: "%", with: "\\%").replacingOccurrences(of: "_", with: "\\_") + "%"
             filter += " AND (text LIKE ? ESCAPE '\\' OR source LIKE ? ESCAPE '\\'"
-                + " OR hash IN (SELECT hash FROM words WHERE text LIKE ? ESCAPE '\\'))"
+                // Words that wrapped onto the next line in the picture are still next to each other.
+                + " OR hash IN (SELECT hash FROM words WHERE replace(replace(text, char(10), ' '), '  ', ' ') LIKE ? ESCAPE '\\'))"
             args += [q, q, q]
         }
         return (filter + leaving.sql + Prefs.hiddenSQL, args)
@@ -370,8 +372,9 @@ final class DB {
     /// One clip by id. Items in categories switched off in Settings stay hidden here too (agents use this).
     func clip(id: Int64) -> Clip? { select("WHERE id = ?" + Prefs.hiddenSQL, [id]).first }
 
+    /// Whether it's in history, not counting one that's being deleted.
     func exists(hash: String) -> Bool {
-        let s = prepare("SELECT 1 FROM clips WHERE hash = ?", [hash])
+        let s = prepare("SELECT 1 FROM clips WHERE hash = ?" + Self.leaving.sql, [hash])
         defer { sqlite3_finalize(s) }
         return sqlite3_step(s) == SQLITE_ROW
     }

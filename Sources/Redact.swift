@@ -388,8 +388,11 @@ enum Redactor {
     }
 
     /// All the text, in reading order. Slow: call it off the main thread.
-    static func text(in image: CGImage) -> String {
-        guard let obs = try? recognize(image, corrected: true) else { return "" }
+    static func text(in image: CGImage, corrected: Bool = true) -> String {
+        let request = textRequest(corrected: corrected)
+        request.automaticallyDetectsLanguage = true
+        guard (try? perform([request], in: image)) != nil else { return "" }
+        let obs = request.results ?? []
         let lines = obs.compactMap { o in o.topCandidates(1).first.map { (string: $0.string, box: o.boundingBox) } }
         return readingOrder(lines)
     }

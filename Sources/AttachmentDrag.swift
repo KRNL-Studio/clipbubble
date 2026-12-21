@@ -26,6 +26,9 @@ struct AttachmentDrag {
         }
     }
 
+    /// How long the pointer can move before the picture has to be under it.
+    static let patience: TimeInterval = 0.08
+
     let prepare: () -> [Payload]
     init(prepare: @escaping () -> [Payload]) { self.prepare = prepare }
 
@@ -36,7 +39,8 @@ struct AttachmentDrag {
             case .text(let s): return [.text(s)]
             case .image(let data): return [.pixels(data)]
             case .files(let urls):
-                let pixels = clip.singleImage.flatMap(Board.pngData)
+                // Almost everything takes the file. Pixels still being converted don't hold up the drag.
+                let pixels = clip.singleImage.flatMap { Board.pngData($0, within: Self.patience) }
                 return urls.map { .file($0, png: pixels) }
             }
         }
@@ -45,7 +49,7 @@ struct AttachmentDrag {
     init(screenshot: URL) {
         self.init {
             guard FileManager.default.fileExists(atPath: screenshot.path) else { return [] }
-            return [.file(screenshot, png: Board.pngData(screenshot.path))]
+            return [.file(screenshot, png: Board.pngData(screenshot.path, within: Self.patience))]
         }
     }
 
@@ -53,7 +57,7 @@ struct AttachmentDrag {
         let q = OperationQueue()
         q.name = "clipbubble.drag"
         q.qualityOfService = .userInitiated
-        q.maxConcurrentOperationCount = 2
+        q.maxConcurrentOperationCount = 6
         return q
     }()
 
@@ -148,6 +152,16 @@ final class AttachmentSession: NSObject, NSDraggingSource {
 }
 
 extension View {
+    /// A JPEG or HEIC takes a moment to become the PNG that image drop zones want. Resting on it is a good sign it's
+    /// about to be used, so have that ready; just passing over it isn't.
+    func warmsDrag(_ clip: Clip, _ hover: Bool) -> some View {
+        task(id: hover) {
+            guard hover, !clip.remote, let path = clip.singleImage, (path as NSString).pathExtension.lowercased() != "png" else { return }
+            do { try await Task.sleep(for: .milliseconds(140)) } catch { return }
+            DispatchQueue.global(qos: .userInitiated).async { Board.warm(path) }
+        }
+    }
+
     /// Keep the row's native buttons, double click, context menu and accessibility actions.
     func attachmentDrag(_ clip: Clip, model: Model) -> some View {
         simultaneousGesture(DragGesture(minimumDistance: 4).onChanged { _ in

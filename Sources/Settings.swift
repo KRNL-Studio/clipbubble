@@ -629,7 +629,7 @@ struct GeneralPage: View {
                     Button("Clear…") {
                         Dialogs.confirm("Clear all clipboard history?",
                                         "This removes every saved item and image, here and on your linked devices. It can't be undone.",
-                                        ok: "Clear") { model.db.deleteAll(); model.reload(); model.reloadRecent(); model.historyChanged() }
+                                        ok: "Clear") { model.clearHistory() }
                     }
                 }
             }
@@ -647,6 +647,7 @@ struct CapturePage: View {
     @EnvironmentObject private var nav: AppNav
     @StateObject private var access = Access()
     @State private var autoPaste = UserDefaults.standard.object(forKey: "autoPaste") as? Bool ?? true
+    @State private var readPictures = PictureText.on
 
     var body: some View {
         SettingsPage(page: .capture) {
@@ -656,6 +657,10 @@ struct CapturePage: View {
                     if i > 0 { RowDivider() }
                     ToggleRow(icon: c.icon, tint: .blue, title: c.title, detail: c.detail, isOn: model.pref(c.key))
                 }
+            }
+            SettingsCard(title: "Search") {
+                ToggleRow(icon: "text.viewfinder", tint: .blue, title: "Find pictures by the text in them",
+                          detail: "Reads screenshots and copied images on this Mac. Nothing is sent anywhere.", isOn: $readPictures)
             }
             SettingsCard(title: "Permissions",
                          footer: "macOS doesn't let apps change these themselves. Switching one on asks for access; if it was blocked, Fix opens the right page in System Settings.") {
@@ -669,6 +674,7 @@ struct CapturePage: View {
         }
         .onReceive(nav.windowVisibility) { $0 ? access.start() : access.stop() }
         .onDisappear { access.stop() }
+        .onChange(of: readPictures) { _, on in PictureText.set(on) }
         .onChange(of: autoPaste) { _, on in
             UserDefaults.standard.set(on, forKey: "autoPaste")
             if on && !AXIsProcessTrusted() {

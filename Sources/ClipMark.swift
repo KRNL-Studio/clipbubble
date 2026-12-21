@@ -60,6 +60,31 @@ enum PressArtwork {
     static func artwork(pixels: CGFloat) -> CGPath {
         pixels >= 72 ? screen : solid
     }
+
+    private static let lock = NSLock()
+    private static var prints: [Int: CGImage] = [:]
+
+    /// The ink alone. Filling two thousand overlapping dots takes longer than a frame, so each size is drawn once and
+    /// kept: the floating tile redraws whenever it's hovered, pressed or catches a copy.
+    static func ink(pixels: Int, light: Bool) -> CGImage? {
+        lock.withLock {
+            let key = pixels * 2 + (light ? 1 : 0)
+            if let hit = prints[key] { return hit }
+            guard pixels > 0, let space = CGColorSpace(name: CGColorSpace.sRGB),
+                  let context = CGContext(data: nil, width: pixels, height: pixels, bitsPerComponent: 8, bytesPerRow: 0,
+                                          space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+            let factor = CGFloat(pixels) / side
+            context.translateBy(x: 0, y: CGFloat(pixels))
+            context.scaleBy(x: factor, y: -factor)
+            context.addPath(artwork(pixels: CGFloat(pixels)))
+            context.setFillColor(light ? CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1)
+                                       : CGColor(srgbRed: 22 / 255, green: 20 / 255, blue: 17 / 255, alpha: 1))
+            context.fillPath()
+            let image = context.makeImage()
+            prints[key] = image
+            return image
+        }
+    }
 }
 
 struct ClipMark: View {
@@ -71,11 +96,10 @@ struct ClipMark: View {
     var body: some View {
         let substrate = tint ?? PressArtwork.orange
         let tile = RoundedRectangle(cornerRadius: size * 0.25, style: .continuous)
-        Canvas { context, bounds in
-            let factor = bounds.width / PressArtwork.side
-            context.scaleBy(x: factor, y: factor)
-            let ink = PressArtwork.artwork(pixels: size * scale)
-            context.fill(Path(ink), with: .color(lightInk ? .white : PressArtwork.black))
+        Group {
+            if let ink = PressArtwork.ink(pixels: Int((size * scale).rounded()), light: lightInk) {
+                Image(decorative: ink, scale: scale).resizable()
+            }
         }
         .frame(width: size, height: size)
         .background(substrate)

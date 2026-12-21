@@ -15,7 +15,7 @@ struct Ink: Codable, Equatable {
     var fill: Mark.Fill = .stroke
     var pill = false
     var doubleHead = false
-    var redaction: Mark.Redaction = .pixelate
+    var redaction: Mark.Redaction = .solid
 
     private static let key = "polish.ink"
     static var saved: Ink {
@@ -44,11 +44,21 @@ final class PolishModel: ObservableObject {
             guard tool != oldValue else { return }
             if oldValue == .crop { applyCrop() }
             if tool == .crop { cropDraft = doc.crop; selection = nil }
-            if tool.kind != nil || tool == .pick { pane = .markup }
-            if tool == .pick { selection = nil; loadElements() }
+            if tool == .pick || tool == .redact {
+                selection = nil
+                pane = .redact
+                if tool == .pick { loadElements() }
+            } else if tool.kind != nil {
+                selection = nil
+                pane = .markup
+            } else if tool == .crop { pane = .style }
         }
     }
-    @Published var selection: UUID? { didSet { if selection != nil { pane = .markup } } }
+    @Published var selection: UUID? {
+        didSet {
+            if let selected { pane = selected.kind == .redact ? .redact : .markup }
+        }
+    }
     @Published var cropDraft: CGRect
     @Published var zoom: CGFloat = 1 {
         didSet {
@@ -57,7 +67,12 @@ final class PolishModel: ObservableObject {
         }
     }
     @Published var pan: CGPoint = .zero
-    @Published var ink = Ink.saved { didSet { Ink.saved = ink } }
+    @Published var ink: Ink = {
+        var saved = Ink.saved
+        // Visual effects are an explicit choice in each new screenshot.
+        if !saved.redaction.isOpaque { saved.redaction = .solid }
+        return saved
+    }() { didSet { Ink.saved = ink } }
     @Published var pane: Pane = .style
     @Published var toast: Toast?
     @Published private var activity: Activity?
@@ -75,6 +90,10 @@ final class PolishModel: ObservableObject {
     @Published var redactKinds: Set<Redactor.Kind> = Set(Redactor.Kind.allCases)
     @Published var redactFaces = false
     /// What click to redact can cover, once Vision has looked. Nil until then.
+    @Published var scope = RedactScope.items {
+        didSet { elements = allElements.map(scope.targets) }
+    }
+    private var allElements: [RedactElement]?
     @Published private(set) var elements: [RedactElement]?
     @Published private(set) var findingElements = false
 
@@ -89,7 +108,7 @@ final class PolishModel: ObservableObject {
     private var thumbnailWork: DispatchWorkItem?
     private var thumbnailRequest = UUID()
 
-    enum Pane: String, CaseIterable { case style = "Style", markup = "Markup" }
+    enum Pane: String, CaseIterable { case style = "Style", markup = "Markup", redact = "Redact" }
 
     struct Toast: Equatable {
         var text: String
@@ -133,7 +152,7 @@ final class PolishModel: ObservableObject {
         case .text: m.size = (22 * unit * ink.size).rounded()
         case .step: m.size = (30 * unit * ink.size).rounded(); m.number = doc.nextStep
         case .measure: m.size = 22 * unit; m.width = max(unit * 2, 2)
-        case .redact: m.color = RGBA(hex: 0x1C1C1E)
+        case .redact: m.color = Mark.inkColor
         default: break
         }
         return m
@@ -339,6 +358,12 @@ final class PolishModel: ObservableObject {
 
     // MARK: Out
 
+    private var startedForRedaction = false
+
+    func rememberStyle() {
+        if !startedForRedaction || !doc.style.isPlain { PolishPreset.last = doc.style }
+    }
+
     var exportScale: CGFloat { PolishRenderer.exportScale(for: doc.style) }
 
     /// The last finished PNG, so Copy then Save (or Drag) of the same picture encodes it once.
@@ -347,7 +372,7 @@ final class PolishModel: ObservableObject {
     private func png() -> Data? {
         guard !findingRedactions else { return nil }
         if tool == .crop { tool = .select }
-        PolishPreset.last = doc.style
+        rememberStyle()
         let scale = exportScale
         if let last = lastExport, last.doc == doc, last.scale == scale { return last.data }
         // A one-off render: don't pin a full-size redacted copy of the screenshot in the shared cache afterwards.
@@ -459,7 +484,7 @@ final class PolishModel: ObservableObject {
 
     func say(_ text: String, _ symbol: String, for seconds: TimeInterval = 2) {
         let t = Toast(text: text, symbol: symbol)
-        withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) { toast = t }
+        withAnimation(Motion.snappy) { toast = t }
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
             guard self?.toast?.id == t.id else { return }
             withAnimation(.easeOut(duration: 0.25)) { self?.toast = nil }
@@ -491,8 +516,8 @@ final class PolishModel: ObservableObject {
                 }
                 for (_, r) in detected {
                     var m = Mark(.redact, [r.origin, CGPoint(x: r.maxX, y: r.maxY)])
-                    m.redaction = self.ink.redaction
-                    m.color = RGBA(hex: 0x1C1C1E)
+                    m.redaction = self.ink.redaction.isOpaque ? self.ink.redaction : .solid
+                    m.color = Mark.inkColor
                     m.auto = true
                     self.doc.marks.insert(m, at: 0)
                 }
@@ -519,10 +544,39 @@ final class PolishModel: ObservableObject {
         doc.marks.removeAll(where: \.auto)
     }
 
+    func showPane(_ page: Pane) {
+        if page == .redact {
+            if tool != .pick && tool != .redact && selected?.kind != .redact { tool = .pick }
+        } else if tool == .pick || tool == .redact || selected?.kind == .redact {
+            selection = nil
+            tool = .select
+        }
+        pane = page
+    }
+
+    func useInkForEffects() {
+        guard doc.effectCount > 0 else { return }
+        history.record(doc)
+        lastCoalesce = nil
+        doc.replaceEffectsWithInk()
+        ink.redaction = .solid
+    }
+
+    /// Direct redaction starts with the original dimensions, without changing the user's saved Polish style.
+    func beginRedacting(original: Bool = false) {
+        if original {
+            startedForRedaction = true
+            doc.style = .plain
+        }
+        selection = nil
+        tool = .pick
+        pane = .redact
+        loadElements()
+    }
+
     // MARK: Click to redact
 
-    static let pickHint = "Click a line to hide it. ⌥-click hides one word."
-    private static let pickHintSeen = "polish.pickHintSeen"
+    static let pickHint = "Click a line, face or image. ⌥-click selects one word."
 
     /// Looks for lines, words, faces and pictures in the background. The scan is kept, so it's once per screenshot.
     func loadElements() {
@@ -536,17 +590,11 @@ final class PolishModel: ObservableObject {
                 self.findingElements = false
                 guard let found else {
                     // Left unloaded, so coming back to the tool tries again.
-                    if self.tool == .pick { self.say("Couldn't read this image. Draw over it with Redact (B) instead.", "exclamationmark.triangle", for: 3) }
+                    if self.tool == .pick { self.say("Couldn’t scan this image. Choose Draw or press B.", "exclamationmark.triangle", for: 3) }
                     return
                 }
-                self.elements = found
-                guard self.tool == .pick else { return }
-                if found.isEmpty {
-                    self.say("Nothing to click on here. Draw a box with Redact (B) instead.", "eye.slash", for: 3)
-                } else if !UserDefaults.standard.bool(forKey: Self.pickHintSeen) {
-                    UserDefaults.standard.set(true, forKey: Self.pickHintSeen)
-                    self.say(Self.pickHint, "hand.point.up.left.and.text", for: 4)
-                }
+                self.allElements = found
+                self.elements = self.scope.targets(in: found)
             }
         }
     }
@@ -594,7 +642,7 @@ final class PolishModel: ObservableObject {
         lastCoalesce = nil
         var marks = doc.marks
         let removed = marks.filter { ids.contains($0.id) }.map(\.rect)
-        marks.removeAll { ids.contains($0.id) }
+        marks.removeAll { ids.contains($0.id) && (add.isEmpty || ink.redaction.isOpaque || !$0.redaction.isOpaque) }
         for r in add {
             // Ordinary redactions in the current style, so undo, export and the inspector treat them like any other.
             var m = newMark(.redact, at: r.origin)
@@ -610,7 +658,7 @@ final class PolishModel: ObservableObject {
         guard canUseCropDraft(), busy == nil else { return }
         if tool == .crop { tool = .select }
         activity = .reading
-        let src = source, doc = self.doc
+        let src = source, doc = self.doc.forTextRecognition
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let image = PolishRenderer.render(doc, source: src, reuseRedactions: false)
             let text = image.map { Redactor.text(in: $0) } ?? ""
@@ -767,8 +815,9 @@ final class PolishWindow: NSObject, NSWindowDelegate {
 
     /// Opens a screenshot in the editor, or brings forward the window it's already open in.
     @discardableResult
-    static func open(_ url: URL) -> Bool {
+    static func open(_ url: URL, redact: Bool = false) -> Bool {
         if let w = open.first(where: { $0.model.doc.source == url }) {
+            if redact { w.model.beginRedacting() }
             NSApp.activate(ignoringOtherApps: true)
             w.window.makeKeyAndOrderFront(nil)
             return true
@@ -776,6 +825,7 @@ final class PolishWindow: NSObject, NSWindowDelegate {
         guard let img = PolishRenderer.load(url) else { return false }
         PolishHandoffs.prepare()
         let w = PolishWindow(url: url, image: img)
+        if redact { w.model.beginRedacting(original: true) }
         open.append(w)
         w.show()
         return true
@@ -791,6 +841,7 @@ final class PolishWindow: NSObject, NSWindowDelegate {
         window.canvas = canvas
         window.title = "Polish — \(model.name)"
         window.titlebarAppearsTransparent = true
+        window.titlebarSeparatorStyle = .none
         window.titleVisibility = .hidden
         window.isReleasedWhenClosed = false
         window.delegate = self
@@ -814,11 +865,7 @@ final class PolishWindow: NSObject, NSWindowDelegate {
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(canvas)
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.18
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            window.animator().alphaValue = 1
-        }
+        window.fade.to(1, over: 0.18)
     }
 
     func windowWillClose(_ n: Notification) {
@@ -832,7 +879,7 @@ final class PolishWindow: NSObject, NSWindowDelegate {
         window.contentView = nil
         ColorPanelLink.shared.detach()
         model.releaseCaches()
-        PolishPreset.last = model.doc.style
+        model.rememberStyle()
         if PolishWindow.open.contains(where: { $0 === self }) {
             Presence.closed(window)
             PolishWindow.open.removeAll { $0 === self }
@@ -842,6 +889,7 @@ final class PolishWindow: NSObject, NSWindowDelegate {
 
 /// Sends tool keys to the canvas wherever focus is (except while typing), and handles the editor's shortcuts.
 final class EditorWindow: NSWindow {
+    lazy var fade = WindowFade(self)
     weak var canvas: PolishCanvas?
 
     private var typing: Bool { firstResponder is NSTextView }
@@ -924,30 +972,30 @@ struct PolishView: View {
     /// doesn't rebuild the whole window's view tree on every event.
     let model: PolishModel
     let canvas: PolishCanvas
-    @State private var appeared = false
+    @AppStorage(ClipAppearance.key) private var look = ClipAppearance.mixed
 
     var body: some View {
         VStack(spacing: 0) {
             PolishToolbar(model: model, canvas: canvas)
-            Divider()
             HStack(spacing: 0) {
                 ZStack(alignment: .bottom) {
                     CanvasHost(model: model, canvas: canvas)
-                        .background(Color(nsColor: .underPageBackgroundColor))
-                    ToastView(model: model)
-                        .padding(.bottom, 16)
+                        .background(look.hover)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    ToastView(model: model).padding(.bottom, 16)
                 }
-                Divider()
+                .padding(.leading, 10)
                 PolishInspector(model: model)
-                    .frame(width: 272)
+                    .frame(width: 284)
             }
-            Divider()
             PolishBottomBar(model: model)
         }
+        .font(.read(13))
+        .foregroundStyle(look.frameText)
+        .tint(look == .light ? K.focus : K.coral)
+        .background(look.frame)
+        .environment(\.colorScheme, look.frameScheme)
         .ignoresSafeArea(.container, edges: .top)
-        .scaleEffect(appeared ? 1 : 0.97)
-        .opacity(appeared ? 1 : 0)
-        .onAppear { withAnimation(.spring(response: 0.38, dampingFraction: 0.84)) { appeared = true } }
     }
 }
 
@@ -970,12 +1018,23 @@ private struct PolishToolbar: View {
                     }
                 }
             }
+            if model.tool != .crop {
+                Button { model.beginRedacting() } label: {
+                    Label("Redact", systemImage: "eye.slash").font(.label(13))
+                        .padding(.horizontal, 10).frame(height: 30)
+                        .foregroundStyle(model.pane == .redact ? K.ink : Color.primary)
+                        .background(model.pane == .redact ? K.apricot : Color.primary.opacity(0.1),
+                                    in: RoundedRectangle(cornerRadius: 7))
+                }.buttonStyle(.plain)
+                    .help("Click to redact  X\nDraw a cover  B")
+                    .accessibilityAddTraits(model.pane == .redact ? .isSelected : [])
+            }
             WindowDragArea().frame(maxWidth: .infinity, maxHeight: .infinity)
             if model.tool == .crop {
                 HStack(spacing: 10) {
                     Button("Reset") { model.resetCrop() }.controlSize(.small).help("Back to the whole screenshot")
                     Button("Cancel") { model.cancelCrop() }.controlSize(.small).help("Discard this crop  Esc")
-                    Button("Done") { model.finishCrop() }.controlSize(.small).buttonStyle(.borderedProminent).help("Apply the crop  Return")
+                    Button("Done") { model.finishCrop() }.controlSize(.small).buttonStyle(ClipButton(primary: true)).help("Apply the crop  Return")
                     Divider().frame(height: 18)
                 }
                 .transition(.move(edge: .trailing).combined(with: .opacity))
@@ -997,13 +1056,13 @@ private struct PolishToolbar: View {
         }
         .padding(.horizontal, 12)
         .frame(height: 52)
-        .background(.bar)
-        .animation(.snappy(duration: 0.22), value: model.tool == .crop)
+        .animation(Motion.snappy, value: model.tool == .crop)
     }
 }
 
 private struct ToolButton: View {
     let tool: PolishTool
+    @Environment(\.colorScheme) private var scheme
     let on: Bool
     let action: () -> Void
     @State private var hover = false
@@ -1013,15 +1072,17 @@ private struct ToolButton: View {
             Image(systemName: tool.symbol)
                 .font(.system(size: 13.5, weight: on ? .semibold : .regular))
                 .frame(width: 30, height: 28)
-                .foregroundStyle(on ? Color.white : Color.primary.opacity(0.82))
+                .foregroundStyle(on ? (scheme == .dark ? K.ink : K.sheet) : Color.primary.opacity(0.88))
                 .background(RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(on ? Color.accentColor : Color.primary.opacity(hover ? 0.08 : 0)))
+                    .fill(on ? (scheme == .dark ? K.sheet : K.ink) : Color.primary.opacity(hover ? 0.08 : 0)))
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .onHover { h in withAnimation(.easeOut(duration: 0.12)) { hover = h } }
+        .accessibilityLabel(tool.title)
+        .accessibilityAddTraits(on ? .isSelected : [])
         .help("\(tool.title)  \(tool.key.uppercased())")
-        .animation(.spring(response: 0.25, dampingFraction: 0.8), value: on)
+        .animation(Motion.snappy, value: on)
     }
 }
 
@@ -1044,6 +1105,7 @@ private struct IconButton: View {
         .disabled(disabled)
         .opacity(disabled ? 0.35 : 1)
         .onHover { hover = $0 }
+        .accessibilityLabel(help)
         .help(help)
     }
 }
@@ -1068,27 +1130,24 @@ private struct ToastView: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.92, anchor: .bottom)))
             }
         }
-        .animation(.spring(response: 0.32, dampingFraction: 0.82), value: model.busy)
-        .animation(.spring(response: 0.32, dampingFraction: 0.82), value: model.findingElements)
+        .animation(Motion.snappy, value: model.busy)
+        .animation(Motion.snappy, value: model.findingElements)
         .allowsHitTesting(false)
     }
 }
 
-/// One message, its symbol tinted by what happened and given a little bounce as it lands.
+/// One message with its symbol tinted by the result.
 private struct ToastPill: View {
     let toast: PolishModel.Toast
-    @State private var landed = false
 
     var body: some View {
         HStack(spacing: 7) {
             Image(systemName: toast.symbol)
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(toast.tint)
-                .symbolEffect(.bounce, value: landed)
             Text(toast.text)
         }
         .pill()
-        .onAppear { landed = true }
     }
 }
 
@@ -1097,7 +1156,8 @@ private extension View {
         font(.system(size: 12, weight: .medium))
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
-            .background(.regularMaterial, in: Capsule())
+            .background(K.key, in: RoundedRectangle(cornerRadius: 8))
+            .foregroundStyle(K.sheet)
             .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08)))
             .shadow(color: .black.opacity(0.18), radius: 12, y: 4)
     }
@@ -1107,25 +1167,40 @@ private extension View {
 
 private struct PolishInspector: View {
     @ObservedObject var model: PolishModel
+    @AppStorage(ClipAppearance.key) private var look = ClipAppearance.mixed
 
     var body: some View {
         VStack(spacing: 0) {
-            Picker("", selection: $model.pane) {
-                ForEach(PolishModel.Pane.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .padding(12)
-            Divider()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    if model.pane == .style { StylePane(model: model) } else { MarkupPane(model: model) }
+            HStack(spacing: 0) {
+                ForEach(PolishModel.Pane.allCases, id: \.self) { page in
+                    let selected = model.pane == page
+                    Button { model.showPane(page) } label: {
+                        Text(page.rawValue).font(.label(13)).frame(maxWidth: .infinity, minHeight: 35)
+                            .foregroundStyle(selected ? look.text : look.quiet)
+                            .background { if selected { JoinedTab(join: 9).fill(look.page) } }
+                            .contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
                 }
-                .frame(width: 244, alignment: .leading)
+            }.padding(.horizontal, 15)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    switch model.pane {
+                    case .style: StylePane(model: model)
+                    case .markup: MarkupPane(model: model)
+                    case .redact: RedactionPane(model: model)
+                    }
+                }
+                .frame(width: 236, alignment: .leading)
                 .padding(14)
             }
+            .id(model.pane)
+            .foregroundStyle(look.text)
+            .background(look.page, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .tint(look.tint)
+            .environment(\.colorScheme, look.scheme)
         }
-        .background(Color(nsColor: .windowBackgroundColor))
+        .padding(.horizontal, 10)
     }
 }
 
@@ -1134,7 +1209,7 @@ private struct Section<Content: View>: View {
     @ViewBuilder var content: Content
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
-            Text(title).font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
+            Text(title.uppercased()).font(.fact(10.5)).tracking(0.5).foregroundStyle(.secondary)
             content
         }
     }
@@ -1184,11 +1259,13 @@ private struct StylePane: View {
 
     var body: some View {
         Section(title: "Background") {
-            LazyVGrid(columns: Array(repeating: GridItem(.fixed(34), spacing: 8), count: 6), alignment: .leading, spacing: 8) {
+            LazyVGrid(columns: Array(repeating: GridItem(.fixed(34), spacing: 6), count: 6), alignment: .leading, spacing: 6) {
                 Swatch(on: isBackground(.none), help: "None") { Checker() }
                     .onTapGesture { model.edit("bg") { $0.style.background = .none } }
                 Swatch(on: isBackground(.blurred), help: "Blurred screenshot") {
-                    Image(decorative: model.preview, scale: 1).resizable().scaledToFill().blur(radius: 3).overlay(Color.black.opacity(0.12))
+                    // A control should never redisplay a private original, even as a thumbnail.
+                    LinearGradient(colors: [K.ink, K.focus, K.apricot], startPoint: .bottomLeading, endPoint: .topTrailing)
+                        .overlay(Image(systemName: "drop.halffull").font(.system(size: 13)).foregroundStyle(K.sheet))
                 }
                 .onTapGesture { model.edit("bg") { $0.style.background = .blurred } }
                 ForEach(Gradients.all.indices, id: \.self) { i in
@@ -1197,7 +1274,7 @@ private struct StylePane: View {
                     }
                     .onTapGesture { model.edit("bg") { $0.style.background = .gradient(i) } }
                 }
-                ForEach([RGBA.white, RGBA(hex: 0xF2F2F7), RGBA(hex: 0x1C1C1E), RGBA.black], id: \.self) { c in
+                ForEach([RGBA.white, Mark.paperColor, Mark.inkColor, RGBA.black], id: \.self) { c in
                     Swatch(on: isBackground(.solid(c)), help: "Solid") { Color(nsColor: c.ns) }
                         .onTapGesture { model.edit("bg") { $0.style.background = .solid(c) } }
                 }
@@ -1255,7 +1332,7 @@ private struct StylePane: View {
                     HStack {
                         Spacer()
                         Button("Cancel") { naming = false }
-                        Button("Save", action: save).buttonStyle(.borderedProminent).disabled(presetName.trimmingCharacters(in: .whitespaces).isEmpty)
+                        Button("Save", action: save).buttonStyle(ClipButton(primary: true)).disabled(presetName.trimmingCharacters(in: .whitespaces).isEmpty)
                     }
                 }
                 .padding(16)
@@ -1285,10 +1362,10 @@ private struct Swatch<Content: View>: View {
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.primary.opacity(0.12)))
             .padding(2.5)
-            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.accentColor, lineWidth: on ? 2 : 0))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.primary, lineWidth: on ? 2 : 0))
             .scaleEffect(hover ? 1.06 : 1)
-            .animation(.spring(response: 0.25, dampingFraction: 0.7), value: hover)
-            .animation(.spring(response: 0.25, dampingFraction: 0.8), value: on)
+            .animation(Motion.snappy, value: hover)
+            .animation(Motion.snappy, value: on)
             .onHover { hover = $0 }
             .contentShape(Rectangle())
             .help(help)
@@ -1322,8 +1399,8 @@ private struct Chip: View {
                 .minimumScaleFactor(0.8)
                 .frame(maxWidth: .infinity)
                 .frame(height: 24)
-                .foregroundStyle(on ? Color.white : Color.primary)
-                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(on ? Color.accentColor : Color.primary.opacity(0.06)))
+                .foregroundStyle(on ? Color(nsColor: .textBackgroundColor) : Color.primary)
+                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(on ? Color.primary : Color.primary.opacity(0.06)))
         }
         .buttonStyle(.plain)
         .animation(.easeOut(duration: 0.15), value: on)
@@ -1366,15 +1443,7 @@ private struct MarkupPane: View {
     private var kind: Mark.Kind? { model.selected?.kind ?? model.tool.kind }
 
     var body: some View {
-        if model.tool == .pick && model.selected == nil {
-            Section(title: "Click to redact") { EmptyView() }
-            redactionPicker
-            InspectorHint.pick
-            if let n = model.elements?.count, n > 0 {
-                InspectorHintLabel(text: Text("\(n) \(n == 1 ? "thing" : "things") you can hide on this screenshot").font(.system(size: 11)))
-            }
-            Divider()
-        } else if let kind {
+        if let kind {
             Section(title: model.selected != nil ? "Selected \(title(kind))" : "New \(title(kind))") { EmptyView() }
             if kind != .redact && kind != .highlight { colors }
             if [.arrow, .line, .rect, .ellipse, .pen].contains(kind) {
@@ -1421,10 +1490,6 @@ private struct MarkupPane: View {
                     set: { v in model.edit("number" + m.id.uuidString) { _ in }; model.update(m.id) { $0.number = max(1, v) } }), in: 1...99)
                     .font(.system(size: 12))
             }
-            if kind == .redact {
-                redactionPicker
-                InspectorHint.redact
-            }
             if kind == .highlight {
                 InspectorHint.spotlight
             }
@@ -1450,32 +1515,8 @@ private struct MarkupPane: View {
             InspectorHint.tools
             Divider()
         }
-        Section(title: "Hide sensitive info") {
-            ForEach(Redactor.Kind.allCases, id: \.self) { k in
-                Toggle(k.title, isOn: Binding(get: { model.redactKinds.contains(k) },
-                                              set: { if $0 { model.redactKinds.insert(k) } else { model.redactKinds.remove(k) } }))
-                    .font(.system(size: 12))
-            }
-            Toggle("Faces", isOn: $model.redactFaces).font(.system(size: 12))
-            HStack {
-                Button { model.autoRedact() } label: { Label("Find and Hide", systemImage: "eye.slash") }
-                    .disabled(model.busy != nil || (model.redactKinds.isEmpty && !model.redactFaces))
-                if model.doc.marks.contains(where: \.auto) {
-                    Button("Undo All") { model.removeAutoRedactions() }
-                }
-            }
-            .controlSize(.small)
-            InspectorHint.privacy
-        }
-    }
-
-    private var redactionPicker: some View {
-        Picker("", selection: Binding(
-            get: { model.selected?.redaction ?? model.ink.redaction },
-            set: { v in model.style("redaction", ink: { $0.redaction = v }, mark: { $0.redaction = v }) })) {
-            ForEach(Mark.Redaction.allCases, id: \.self) { Text($0.title).tag($0) }
-        }
-        .pickerStyle(.segmented).labelsHidden()
+        Button("Redact private information") { model.beginRedacting() }
+            .buttonStyle(ClipButton())
     }
 
     private func title(_ k: Mark.Kind) -> String {
@@ -1495,7 +1536,7 @@ private struct MarkupPane: View {
                     .frame(width: 18, height: 18)
                     .overlay(Circle().strokeBorder(Color.primary.opacity(0.15)))
                     .padding(2)
-                    .overlay(Circle().strokeBorder(Color.accentColor, lineWidth: current == c ? 2 : 0))
+                    .overlay(Circle().strokeBorder(Color.primary, lineWidth: current == c ? 2 : 0))
                     .contentShape(Circle())
                     .onTapGesture { model.style("color", ink: { $0.color = c }, mark: { $0.color = c }) }
             }
@@ -1525,7 +1566,7 @@ private struct ColorWell: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .scaleEffect(hover ? 1.08 : 1)
-        .animation(.spring(response: 0.25, dampingFraction: 0.7), value: hover)
+        .animation(Motion.snappy, value: hover)
         .onHover { hover = $0 }
         .contentShape(Rectangle())
         .onTapGesture { ColorPanelLink.shared.open(color, alpha: alpha, changed) }
@@ -1563,42 +1604,72 @@ final class ColorPanelLink: NSObject {
 
 private struct PolishBottomBar: View {
     @ObservedObject var model: PolishModel
+    @AppStorage(ClipAppearance.key) private var look = ClipAppearance.mixed
+
+    private var reviewLine: String {
+        let count = model.covers.count
+        if count == 0 { return "Choose what to hide" }
+        return count == 1 ? "1 area covered" : "\(count) areas covered"
+    }
 
     var body: some View {
         HStack(spacing: 12) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 10) {
-                    ForEach(model.presets) { p in
-                        PresetChip(preset: p, image: model.thumbs[p.name], on: model.doc.style == p.style,
-                                   removable: !PolishPreset.builtIn.contains { $0.name == p.name },
-                                   apply: { model.apply(p) }, remove: { model.removePreset(p) })
+            if model.pane == .redact {
+                let size = PolishLayout(doc: model.doc, scale: model.exportScale).canvas
+                HStack(spacing: 14) {
+                    Image(systemName: model.covers.isEmpty ? "viewfinder" : "eye.slash")
+                        .font(.system(size: 17)).foregroundStyle(look.quiet)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(reviewLine).font(.label(14))
+                        Text(verbatim: "PNG  /  \(PolishModel.pixels(size.width)) × \(PolishModel.pixels(size.height))").font(.fact(11)).foregroundStyle(look.quiet)
                     }
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
+                    Spacer(minLength: 0)
+                }.padding(.leading, 22).lineLimit(1)
+            } else {
+                presets
             }
             Divider().frame(height: 36)
-            HStack(spacing: 4) {
-                IconButton(symbol: "eye.slash", help: "Hide sensitive info  ⇧⌘R", disabled: model.busy != nil) { model.autoRedact() }
-                IconButton(symbol: "text.viewfinder", help: "Copy text in the image  ⇧⌘C", disabled: model.busy != nil) { model.copyText() }
-                DragOut(model: model)
-                ShareButton(model: model).frame(width: 28, height: 28).help("Share")
+            actions
+        }.frame(height: model.pane == .redact ? 66 : 74)
+    }
+
+    private var presets: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 10) {
+                ForEach(model.presets) { p in
+                    PresetChip(preset: p, image: model.thumbs[p.name], on: model.doc.style == p.style,
+                               removable: !PolishPreset.builtIn.contains { $0.name == p.name },
+                               apply: { model.apply(p) }, remove: { model.removePreset(p) })
+                }
             }
-            Button { model.save() } label: { Text("Save") }
-                .help("Save a copy  ⌘S")
-                .controlSize(.large)
-            Button { model.copy() } label: {
-                Label(model.copied ? "Copied" : "Copy", systemImage: model.copied ? "checkmark" : "doc.on.doc")
-                    .frame(minWidth: 74)
-                    .contentTransition(.symbolEffect(.replace))
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
-            .help("Copy the image  ⌘C · Return copies and closes")
-            .padding(.trailing, 14)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
         }
-        .frame(height: 74)
-        .background(.bar)
+    }
+
+    @ViewBuilder private var actions: some View {
+        HStack(spacing: 4) {
+            if model.doc.effectCount > 0 {
+                Button { model.showPane(.redact) } label: {
+                    Label("Effects", systemImage: "exclamationmark.triangle").font(.label(12))
+                }.buttonStyle(.plain).help("Blur or pixelation may leave details visible. Review covers.")
+            }
+            IconButton(symbol: "text.viewfinder", help: "Copy text in the image  ⇧⌘C", disabled: model.busy != nil) { model.copyText() }
+            DragOut(model: model)
+            ShareButton(model: model).frame(width: 28, height: 28).help("Share")
+        }
+        Button { model.save() } label: { Text("Save") }.buttonStyle(ClipButton())
+            .help("Save a copy  ⌘S")
+            .controlSize(.large)
+        Button { model.copy() } label: {
+            Label(model.copied ? "Copied" : "Copy", systemImage: model.copied ? "checkmark" : "doc.on.doc")
+                .frame(minWidth: 74)
+                .contentTransition(.symbolEffect(.replace))
+        }
+        .buttonStyle(ClipButton(primary: true))
+        .controlSize(.large)
+        .help("Copy the image  ⌘C · Return copies and closes")
+        .padding(.trailing, 14)
     }
 }
 
@@ -1618,12 +1689,11 @@ private struct PresetChip: View {
                 if let image { Image(nsImage: image).resizable().scaledToFit().padding(3) }
             }
             .frame(width: 66, height: 40)
-            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(on ? Color.accentColor : Color.primary.opacity(0.1), lineWidth: on ? 2 : 1))
-            Text(preset.name).font(.system(size: 10, weight: on ? .semibold : .regular)).foregroundStyle(on ? .primary : .secondary).lineLimit(1)
+            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(on ? Color.primary : Color.primary.opacity(hover ? 0.45 : 0.13), lineWidth: on ? 2 : 1))
+            Text(preset.name).font(on ? .label(10.5) : .read(10.5)).foregroundStyle(on ? .primary : .secondary).lineLimit(1)
         }
         .frame(width: 70)
-        .scaleEffect(hover ? 1.04 : 1)
-        .animation(.spring(response: 0.25, dampingFraction: 0.75), value: hover)
+        .animation(Motion.snappy, value: hover)
         .onHover { hover = $0 }
         .contentShape(Rectangle())
         .onTapGesture(perform: apply)

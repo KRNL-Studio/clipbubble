@@ -36,7 +36,7 @@ final class OneShot {
         guard !inFlight else { return false }
         inFlight = true
         let startingStyle = PolishPreset.last
-        let style = startingStyle.isPlain ? PolishPreset.gradient.style : startingStyle
+        let style = startingStyle.isPlain ? PolishPreset.clean.style : startingStyle
         let scale = PolishRenderer.exportScale(for: style)
         Self.queue.async { [weak self] in
             let result = OneShot.export(url, style: style, scale: scale)

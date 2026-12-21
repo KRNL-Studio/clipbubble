@@ -31,9 +31,13 @@ namespace System.Web.Script.Serialization
 
         public T Deserialize<T>(string json)
         {
-            if (typeof(T) == typeof(Dictionary<string, object?>))
-                return (T)(object)JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(json)!.ToDictionary(p => p.Key, p => Plain(p.Value));
-            return JsonSerializer.Deserialize<T>(json)!;
+            try
+            {
+                if (typeof(T) == typeof(Dictionary<string, object?>))
+                    return (T)(object)JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(json)?.ToDictionary(p => p.Key, p => Plain(p.Value))!;
+                return JsonSerializer.Deserialize<T>(json)!;
+            }
+            catch (JsonException e) { throw new ArgumentException("Invalid JSON", e); }
         }
 
         static object? Plain(JsonElement e) => e.ValueKind switch

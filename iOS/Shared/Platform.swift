@@ -11,10 +11,16 @@ enum Platform {
     /// Running as an XCTest host: keep storage and defaults isolated in a throwaway temp container and never sync.
     static let isRunningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
 
+    #if DEBUG && targetEnvironment(simulator)
+    static let reviewFixtures = UserDefaults.standard.bool(forKey: "reviewClips")
+    #else
+    static let reviewFixtures = false
+    #endif
+
     /// Disable live sync and Bonjour discovery in XCTest, `-demo YES`, `-noSync YES`, and iOS Simulator builds
     /// (unless `-allowSimulatorSync YES` is explicitly set) so simulator/test runs never pair with or sync to a real Mac.
     static let syncDisabled: Bool = {
-        if isRunningTests { return true }
+        if isRunningTests || reviewFixtures { return true }
         let args = UserDefaults.standard
         #if DEBUG
         if args.bool(forKey: "demo") || args.bool(forKey: "noSync") { return true }
@@ -29,7 +35,7 @@ enum Platform {
     static let dataDir: URL = {
         let fm = FileManager.default
         var dir: URL
-        if isRunningTests {
+        if isRunningTests || reviewFixtures {
             dir = fm.temporaryDirectory.appendingPathComponent("clipbubble-ios-tests-\(ProcessInfo.processInfo.processIdentifier)", isDirectory: true)
         } else {
             dir = (fm.containerURL(forSecurityApplicationGroupIdentifier: group)
@@ -42,7 +48,7 @@ enum Platform {
         return dir
     }()
     static let defaults: UserDefaults = {
-        if isRunningTests {
+        if isRunningTests || reviewFixtures {
             return UserDefaults(suiteName: "studio.krnl.clipbubble.tests.\(ProcessInfo.processInfo.processIdentifier)") ?? .standard
         }
         return UserDefaults(suiteName: group) ?? .standard

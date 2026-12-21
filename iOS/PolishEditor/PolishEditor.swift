@@ -3,58 +3,6 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-// MARK: - Self-Contained Polish Theme & Haptics
-// Compiled into both ClipBubble and ClipBubblePolish (which does not include Shared/Theme.swift).
-
-enum PolishTheme {
-    static let tint = dynamic(light: 0x2F7FD8, dark: 0x9CCBFF)
-    static let sky = color(hex: 0xA9D4FF)
-    static let periwinkle = color(hex: 0xC4D3FF)
-    static let lavender = color(hex: 0xD6C9FF)
-    static let mint = color(hex: 0xBDEBD6)
-    static let peach = color(hex: 0xFFD8C2)
-    static let butter = color(hex: 0xFFEDB3)
-    static let rose = color(hex: 0xFFC9CE)
-    static let cloud = color(hex: 0xE3E9F1)
-    static let ink = color(hex: 0x17212E)
-    static let bubble = color(hex: 0x8EC5FF)
-
-    static let background = dynamic(light: 0xF4F7FB, dark: 0x0B0E13)
-    static let canvas = dynamic(light: 0xEBF1F8, dark: 0x070A0E)
-    static let card = dynamic(light: 0xFFFFFF, dark: 0x161B23)
-    static let wash = dynamic(light: 0xE9F0F8, dark: 0x212935)
-    static let hairline = dynamic(light: 0xE2E9F1, dark: 0x262F3B)
-    static let danger = dynamic(light: 0xD93848, dark: 0xFF6B78)
-    static let success = dynamic(light: 0x1E9B63, dark: 0x5AD89B)
-
-    static let uiBackground = UIColor { traits in
-        traits.userInterfaceStyle == .dark ? uiColor(hex: 0x0B0E13) : uiColor(hex: 0xF4F7FB)
-    }
-
-    static let gradient = LinearGradient(
-        colors: [sky, periwinkle, lavender],
-        startPoint: .topLeading,
-        endPoint: .bottomTrailing
-    )
-
-    static let cardRadius: CGFloat = 20
-
-    static func color(hex: UInt32) -> Color { Color(uiColor: uiColor(hex: hex)) }
-
-    static func uiColor(hex: UInt32) -> UIColor {
-        UIColor(
-            red: CGFloat((hex >> 16) & 0xFF) / 255,
-            green: CGFloat((hex >> 8) & 0xFF) / 255,
-            blue: CGFloat(hex & 0xFF) / 255,
-            alpha: 1
-        )
-    }
-
-    static func dynamic(light: UInt32, dark: UInt32) -> Color {
-        Color(UIColor { $0.userInterfaceStyle == .dark ? uiColor(hex: dark) : uiColor(hex: light) })
-    }
-}
-
 @MainActor
 enum PolishHaptics {
     static func selection() {
@@ -87,68 +35,19 @@ enum PolishHaptics {
     }
 }
 
-struct PolishGlowButtonStyle: ButtonStyle {
-    var compact = false
-    @Environment(\.isEnabled) private var isEnabled
+struct PolishPressStyle: ButtonStyle {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .font((compact ? Font.subheadline : Font.body).weight(.bold))
-            .fontDesign(.rounded)
-            .foregroundStyle(PolishTheme.ink.opacity(isEnabled ? 1 : 0.45))
-            .padding(.horizontal, compact ? 15 : 20)
-            .padding(.vertical, compact ? 9 : 13)
-            .background(PolishTheme.sky.opacity(isEnabled ? 1 : 0.45), in: Capsule())
-            .shadow(
-                color: PolishTheme.sky.opacity(isEnabled ? (configuration.isPressed ? 0.16 : 0.42) : 0),
-                radius: compact ? 8 : 12,
-                y: compact ? 3 : 5
-            )
-            .scaleEffect(!reduceMotion && configuration.isPressed ? 0.96 : 1)
-            .animation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.72), value: configuration.isPressed)
-    }
-}
-
-struct PolishScaleButtonStyle: ButtonStyle {
-    var scale: CGFloat = 0.94
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(!reduceMotion && configuration.isPressed ? scale : 1)
             .opacity(configuration.isPressed ? 0.88 : 1)
-            .animation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.74), value: configuration.isPressed)
-    }
-}
-
-struct PolishIconTile: View {
-    let symbol: String
-    var color: Color = PolishTheme.tint
-    var size: CGFloat = 34
-    var filled = false
-
-    var body: some View {
-        Image(systemName: symbol)
-            .font(.system(size: size * 0.45, weight: .semibold))
-            .foregroundStyle(filled ? PolishTheme.ink : color)
-            .frame(width: size, height: size)
-            .background(
-                filled ? color : color.opacity(0.15),
-                in: RoundedRectangle(cornerRadius: size * 0.32, style: .continuous)
-            )
-            .accessibilityHidden(true)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
     }
 }
 
 extension View {
-    func polishStudioCard(padding: CGFloat = 16, radius: CGFloat = PolishTheme.cardRadius) -> some View {
-        self.padding(padding)
-            .background(PolishTheme.card, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: radius, style: .continuous)
-                    .strokeBorder(PolishTheme.hairline, lineWidth: 0.75)
-            )
+    func polishStudioCard(padding: CGFloat = 16, radius: CGFloat = Brand.radius) -> some View {
+        brandCard(padding: padding, radius: radius)
     }
 }
 
@@ -158,6 +57,7 @@ struct PolishEditor: View {
     let url: URL
     let preferences: PolishPreferences
     var memoryLimited = false
+    var redactOnOpen = false
     var onClose: (() -> Void)?
     var saveToHistory: ((Data) async -> Bool)?
 
@@ -168,7 +68,7 @@ struct PolishEditor: View {
 
     var body: some View {
         ZStack {
-            PolishTheme.background.ignoresSafeArea()
+            Brand.background.ignoresSafeArea()
             if let session {
                 PolishWorkspace(
                     session: session,
@@ -179,17 +79,17 @@ struct PolishEditor: View {
                 .transition(.opacity)
             } else if failedToOpen {
                 VStack(spacing: 18) {
-                    PolishIconTile(symbol: "photo.badge.exclamationmark", color: PolishTheme.rose, size: 56, filled: true)
+                    IconTile(symbol: "photo.badge.exclamationmark", color: K.scarlet, size: 56, filled: true)
                     VStack(spacing: 6) {
                         Text("Couldn’t Open Image")
                             .font(.title3.weight(.bold))
                         Text("This image may have been moved or is in an unsupported format.")
                             .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Brand.muted)
                             .multilineTextAlignment(.center)
                     }
                     Button("Close", action: close)
-                        .buttonStyle(PolishGlowButtonStyle())
+                        .buttonStyle(MobileButton())
                         .frame(minHeight: 44)
                 }
                 .padding(24)
@@ -201,10 +101,10 @@ struct PolishEditor: View {
                 VStack(spacing: 14) {
                     ProgressView()
                         .controlSize(.large)
-                        .tint(PolishTheme.tint)
-                    Text("Opening Studio…")
+                        .tint(Brand.tint)
+                    Text("Opening image…")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Brand.muted)
                 }
                 .padding(.horizontal, 28)
                 .padding(.vertical, 22)
@@ -212,8 +112,8 @@ struct PolishEditor: View {
                 .transition(.opacity)
             }
         }
-        .fontDesign(.rounded)
-        .tint(PolishTheme.tint)
+
+        .tint(Brand.tint)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: session != nil)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: failedToOpen)
         .task(id: url) {
@@ -221,7 +121,7 @@ struct PolishEditor: View {
             let input = await Task.detached(priority: .userInitiated) { PolishInput.load(url, maxSide: limit) }.value
             guard !Task.isCancelled else { return }
             if let input {
-                session = PolishSession(input: input, preferences: preferences, memoryLimited: memoryLimited)
+                session = PolishSession(input: input, preferences: preferences, memoryLimited: memoryLimited, redactOnOpen: redactOnOpen)
             } else {
                 failedToOpen = true
             }
@@ -293,28 +193,52 @@ private struct PolishWorkspace: View {
     private var hasContextualBar: Bool {
         guard !showingStyle else { return false }
         if session.tool == .select, session.selected != nil { return true }
-        return session.tool == .crop || session.tool == .redact || session.tool == .pick
+        return session.tool == .crop
     }
 
     private var quickMotion: Animation? {
-        reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.82)
+        reduceMotion ? nil : .easeOut(duration: 0.18)
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            toolbar
-                .disabled(showingStyle)
-                .opacity(showingStyle ? 0.45 : 1)
-                .animation(quickMotion, value: showingStyle)
-
+            if !showingStyle {
+                toolbar
+                if session.doc.effectCount > 0 {
+                    Button {
+                        session.cancelInteraction?()
+                        showingPrivacy = true
+                    } label: {
+                        Label("Blur and pixels may show details. Review", systemImage: "exclamationmark.triangle")
+                            .font(.label(13, relativeTo: .footnote)).foregroundStyle(Brand.tint)
+                            .frame(maxWidth: .infinity, minHeight: 44).padding(.horizontal, 12)
+                    }.buttonStyle(.plain)
+                    .overlay(alignment: .bottom) { Divider() }
+                } else if let guidance = tapHelp {
+                    HStack(spacing: 7) {
+                        if session.tool == .pick && session.findingTapTargets {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: session.tool == .pick && (session.tapScanFailed || session.tapTargets?.isEmpty == true)
+                                  ? "exclamationmark.triangle" : session.tool == .redact ? "rectangle.dashed" : "hand.tap").foregroundStyle(Brand.tint)
+                        }
+                        Text(guidance).font(.read(13, relativeTo: .footnote))
+                            .foregroundStyle(Brand.text).lineLimit(2).minimumScaleFactor(0.87)
+                    }.padding(.horizontal, 10).padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .background(Brand.background)
+                    .overlay(alignment: .bottom) { Divider() }
+                }
+            }
             canvasStage
-
-            bottomDock
-                .disabled(showingStyle)
-                .opacity(showingStyle ? 0.45 : 1)
-                .animation(quickMotion, value: showingStyle)
+            if !showingStyle {
+                if session.tool == .redact || session.tool == .pick {
+                    redactionModeBar
+                }
+                bottomDock
+            }
         }
-        .background(PolishTheme.background.ignoresSafeArea())
+        .background(Brand.background.ignoresSafeArea())
         .disabled(working || privacyWork != nil)
         .interactiveDismissDisabled()
         .task(id: toast?.id) {
@@ -331,7 +255,7 @@ private struct PolishWorkspace: View {
             PolishInspector(session: session, editText: editSelectedText)
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
-                .presentationCornerRadius(28)
+                .presentationCornerRadius(18)
         }
         .sheet(isPresented: $showingStyle) {
             PolishStylePane(session: session)
@@ -339,22 +263,24 @@ private struct PolishWorkspace: View {
                 .presentationDragIndicator(.visible)
                 .presentationContentInteraction(.scrolls)
                 .presentationBackgroundInteraction(.enabled(upThrough: .medium))
-                .presentationCornerRadius(28)
+                .presentationCornerRadius(18)
         }
         .sheet(isPresented: $showingPrivacy) {
             PolishPrivacyPane(session: session, start: handlePrivacy)
-                .presentationDetents([.medium, .large])
+                .presentationDetents([.large])
                 .presentationDragIndicator(.visible)
                 .presentationContentInteraction(.scrolls)
-                .presentationCornerRadius(28)
+                .presentationCornerRadius(18)
         }
         .sheet(isPresented: $showingExport, onDismiss: {
             guard let destination = pendingExport else { return }
             pendingExport = nil
-            export(destination, closeAfter: destination != .share)
+            // Keep the edited preview in view when the original is still the active history item.
+            let closeAfter = destination == .history || (destination != .share && (!hasRedactions || memoryLimited))
+            export(destination, closeAfter: closeAfter)
         }) {
             PolishExportSheet(
-                dimensions: outputDimensions,
+                session: session, dimensions: outputDimensions,
                 canSaveToHistory: saveToHistory != nil,
                 onSelect: { destination in
                     pendingExport = destination
@@ -363,7 +289,7 @@ private struct PolishWorkspace: View {
             )
             .presentationDetents(exportDetents)
             .presentationDragIndicator(.visible)
-            .presentationCornerRadius(28)
+            .presentationCornerRadius(18)
         }
         .sheet(item: $sharing) { file in
             PolishShareSheet(file: file) { completed in
@@ -390,7 +316,7 @@ private struct PolishWorkspace: View {
             PolishTextComposer(session: session)
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
-                .presentationCornerRadius(28)
+                .presentationCornerRadius(18)
         }
         .alert("Couldn’t Export Image", isPresented: Binding(
             get: { error != nil },
@@ -404,128 +330,48 @@ private struct PolishWorkspace: View {
 
     /// The Export sheet fits its rows exactly at standard sizes and grows with Dynamic Type instead of clipping.
     private var exportDetents: Set<PresentationDetent> {
-        if typeSize > .large { return [.medium, .large] }
+        if typeSize > .large || session.doc.effectCount > 0 { return [.medium, .large] }
         return [.height(saveToHistory != nil ? 375 : 305), .medium]
     }
 
     // MARK: Top Toolbar
 
     private var toolbar: some View {
-        HStack(spacing: 8) {
-            Button(action: cancel) {
-                if typeSize.isAccessibilitySize {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 18, weight: .bold))
-                        .foregroundStyle(.primary)
-                        .frame(width: 44, height: 44)
-                        .background(PolishTheme.wash, in: Circle())
-                } else {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 15, weight: .bold))
-                        .foregroundStyle(.primary)
-                        .frame(width: 36, height: 36)
-                        .background(PolishTheme.wash, in: Circle())
-                        .frame(minWidth: 44, minHeight: 44)
-                        .contentShape(Rectangle())
-                }
-            }
-            .buttonStyle(PolishScaleButtonStyle())
-            .accessibilityLabel(isDirty ? "Discard or Close" : "Close")
-
-            Spacer(minLength: 4)
-
-            // Centered Undo / Redo pill group
-            HStack(spacing: 0) {
-                Button {
-                    PolishHaptics.light()
-                    session.undo()
-                } label: {
-                    Image(systemName: "arrow.uturn.backward")
-                        .font(.system(size: 16, weight: .semibold))
-                        .frame(width: 44, height: 36)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(PolishScaleButtonStyle())
-                .foregroundStyle(session.history.canUndo ? Color.primary : Color.secondary.opacity(0.35))
-                .disabled(!session.history.canUndo)
-                .accessibilityLabel("Undo")
-
-                Rectangle()
-                    .fill(PolishTheme.hairline)
-                    .frame(width: 1, height: 18)
-
-                Button {
-                    PolishHaptics.light()
-                    session.redo()
-                } label: {
-                    Image(systemName: "arrow.uturn.forward")
-                        .font(.system(size: 16, weight: .semibold))
-                        .frame(width: 44, height: 36)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(PolishScaleButtonStyle())
-                .foregroundStyle(session.history.canRedo ? Color.primary : Color.secondary.opacity(0.35))
-                .disabled(!session.history.canRedo)
-                .accessibilityLabel("Redo")
-            }
-            .background(PolishTheme.card, in: Capsule())
-            .overlay(Capsule().strokeBorder(PolishTheme.hairline, lineWidth: 0.75))
-            .animation(quickMotion, value: session.history.canUndo)
-            .animation(quickMotion, value: session.history.canRedo)
-
-            Spacer(minLength: 4)
-
-            // Fast One-Tap Copy
-            Button {
+        HStack(spacing: 4) {
+            toolAction("xmark", isDirty ? "Discard or close" : "Close", cancel)
+            Spacer(minLength: 1)
+            toolAction("arrow.uturn.backward", "Undo", session.undo).disabled(!session.history.canUndo)
+            toolAction("arrow.uturn.forward", "Redo", session.redo).disabled(!session.history.canRedo)
+            Spacer(minLength: 1)
+            toolAction(copiedPulse ? "checkmark" : "doc.on.doc", "Copy image") {
                 export(.copy, closeAfter: false)
-            } label: {
-                Image(systemName: copiedPulse ? "checkmark" : "doc.on.doc")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(copiedPulse ? PolishTheme.success : PolishTheme.tint)
-                    .contentTransition(.symbolEffect(.replace))
-                    .frame(width: 36, height: 36)
-                    .background(
-                        (copiedPulse ? PolishTheme.success.opacity(0.16) : PolishTheme.wash),
-                        in: Circle()
-                    )
-                    .frame(minWidth: 44, minHeight: 44)
-                    .contentShape(Rectangle())
             }
-            .buttonStyle(PolishScaleButtonStyle())
-            .accessibilityLabel("Copy Image")
-            .accessibilityHint("Copies the polished image directly to your clipboard.")
-
-            // Primary Export / Done pill
             Button {
                 PolishHaptics.light()
                 session.cancelInteraction?()
                 showingExport = true
             } label: {
-                if typeSize.isAccessibilitySize {
-                    Image(systemName: "square.and.arrow.up")
-                        .font(.system(size: 17, weight: .bold))
-                        .frame(minWidth: 44, minHeight: 36)
-                } else {
-                    HStack(spacing: 5) {
-                        Text("Export")
-                            .lineLimit(1)
-                            .fixedSize()
-                        Image(systemName: "square.and.arrow.up")
-                            .font(.system(size: 12, weight: .bold))
-                    }
+                ViewThatFits(in: .horizontal) {
+                    Label("Export", systemImage: "square.and.arrow.up").fixedSize()
+                    Image(systemName: "square.and.arrow.up").frame(minWidth: 22)
                 }
             }
-            .buttonStyle(PolishGlowButtonStyle(compact: true))
-            // The one action that must never truncate: the Spacers give way first on a compact width.
-            .layoutPriority(1)
+            .buttonStyle(MobileButton(compact: true))
             .accessibilityLabel("Export")
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(PolishTheme.background)
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(PolishTheme.hairline).frame(height: 0.5)
-        }
+        .padding(.leading, 4).padding(.trailing, 12).padding(.vertical, 6)
+        .background(K.frame.ignoresSafeArea(edges: .top))
+        .environment(\.colorScheme, .dark)
+    }
+
+    private func toolAction(_ symbol: String, _ name: String, _ action: @escaping () -> Void) -> some View {
+        Button {
+            PolishHaptics.light()
+            action()
+        } label: {
+            Image(systemName: symbol).font(.system(size: 17, weight: .medium))
+                .frame(width: 44, height: 44).contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityLabel(name)
     }
 
     // MARK: Canvas Stage & Floating Overlays
@@ -533,10 +379,10 @@ private struct PolishWorkspace: View {
     private var canvasStage: some View {
         GeometryReader { geometry in
             let styleBottomInset: CGFloat = showingStyle
-                ? min(max(geometry.size.height * 0.48, 270), geometry.size.height * 0.55)
+                ? geometry.size.height / 2 + 36
                 : 0
             ZStack {
-                PolishTheme.canvas
+                Brand.canvas
 
                 PolishCanvas(
                     session: session,
@@ -557,7 +403,7 @@ private struct PolishWorkspace: View {
                     VStack(spacing: 12) {
                         ProgressView()
                             .controlSize(.regular)
-                            .tint(PolishTheme.tint)
+                            .tint(Brand.tint)
                         Text(privacyWork?.progress ?? "Preparing image…")
                             .font(.subheadline.weight(.semibold))
                     }
@@ -566,14 +412,14 @@ private struct PolishWorkspace: View {
                     .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 20, style: .continuous)
-                            .strokeBorder(PolishTheme.hairline, lineWidth: 0.75)
+                            .strokeBorder(Brand.hairline, lineWidth: 0.75)
                     )
                     .shadow(color: .black.opacity(0.12), radius: 16, y: 6)
                     .transition(.opacity.combined(with: .scale(scale: 0.94)))
                 }
             }
             .overlay(alignment: .top) {
-                if let banner = activeTopBanner {
+                if let banner = toast {
                     bannerPill(banner)
                         .padding(.top, 12)
                         .padding(.horizontal, 16)
@@ -606,45 +452,24 @@ private struct PolishWorkspace: View {
         }
     }
 
-    private var activeTopBanner: Toast? {
-        if let toast { return toast }
-        if let help = tapHelp {
-            let symbol = session.findingTapTargets
-                ? "sparkle.magnifyingglass"
-                : (session.tapScanFailed || session.tapTargets?.isEmpty == true ? "exclamationmark.triangle.fill" : "hand.point.up.left.fill")
-            let tone: Toast.Tone = (session.tapScanFailed || session.tapTargets?.isEmpty == true) ? .warning : .info
-            return Toast(symbol: symbol, message: help, tone: tone)
-        }
-        return nil
-    }
-
     private func bannerPill(_ item: Toast) -> some View {
         let accent: Color = switch item.tone {
-        case .info: PolishTheme.tint
-        case .success: PolishTheme.success
+        case .info: Brand.tint
+        case .success: Brand.success
         case .warning: Color.orange
         }
         return HStack(spacing: 8) {
-            if session.findingTapTargets && toast == nil {
-                ProgressView()
-                    .controlSize(.mini)
-                    .tint(PolishTheme.tint)
-            } else {
-                Image(systemName: item.symbol)
-                    .font(.footnote.weight(.bold))
-                    .foregroundStyle(accent)
-            }
+            Image(systemName: item.symbol).font(.label(14)).foregroundStyle(accent)
             Text(item.message)
-                .font(.footnote.weight(.semibold))
+                .font(.label(14, relativeTo: .footnote))
                 .foregroundStyle(.primary)
                 .multilineTextAlignment(.center)
                 .lineLimit(2)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
-        .background(.ultraThinMaterial, in: Capsule())
-        .background(PolishTheme.card.opacity(0.68), in: Capsule())
-        .overlay(Capsule().strokeBorder(PolishTheme.hairline, lineWidth: 0.75))
+        .background(Brand.card, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Brand.hairline, lineWidth: 0.75))
         .shadow(color: .black.opacity(0.08), radius: 10, y: 4)
     }
 
@@ -656,8 +481,6 @@ private struct PolishWorkspace: View {
             selectedMarkBar(mark)
         } else if session.tool == .crop {
             cropBar
-        } else if session.tool == .redact || session.tool == .pick {
-            redactionModeBar(forSelection: false)
         }
     }
 
@@ -671,7 +494,7 @@ private struct PolishWorkspace: View {
     }
 
     private func selectedMarkBarContent(_ mark: Mark, compact: Bool) -> some View {
-        let showsColors = mark.kind != .highlight && (mark.kind != .redact || mark.redaction == .solid)
+        let showsColors = mark.kind != .highlight && mark.kind != .redact
         return HStack(spacing: 8) {
             if mark.kind == .redact {
                 redactionModeSegments(forSelection: true, iconsOnly: compact)
@@ -699,13 +522,13 @@ private struct PolishWorkspace: View {
                     Label("Edit", systemImage: "pencil")
                         .labelStyle(EditLabelStyle(iconOnly: compact))
                         .font(.caption.weight(.bold))
-                        .foregroundStyle(PolishTheme.ink)
+                        .foregroundStyle(K.ink)
                         .padding(.horizontal, compact ? 9 : 11)
                         .padding(.vertical, 7)
-                        .background(PolishTheme.sky, in: Capsule())
+                        .background(K.pearl, in: Capsule())
                         .frame(minHeight: 34)
                 }
-                .buttonStyle(PolishScaleButtonStyle())
+                .buttonStyle(PolishPressStyle())
                 .accessibilityLabel("Edit Text")
             }
 
@@ -719,14 +542,14 @@ private struct PolishWorkspace: View {
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(.primary)
                         .frame(width: 34, height: 34)
-                        .background(PolishTheme.wash, in: Circle())
+                        .background(Brand.wash, in: Circle())
                 }
-                .buttonStyle(PolishScaleButtonStyle())
+                .buttonStyle(PolishPressStyle())
                 .accessibilityLabel("More Options")
             }
 
             Rectangle()
-                .fill(PolishTheme.hairline)
+                .fill(Brand.hairline)
                 .frame(width: 1, height: 20)
 
             Button(role: .destructive) {
@@ -735,18 +558,17 @@ private struct PolishWorkspace: View {
             } label: {
                 Image(systemName: "trash.fill")
                     .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(PolishTheme.danger)
+                    .foregroundStyle(Brand.danger)
                     .frame(width: 34, height: 34)
-                    .background(PolishTheme.danger.opacity(0.14), in: Circle())
+                    .background(Brand.danger.opacity(0.14), in: Circle())
             }
-            .buttonStyle(PolishScaleButtonStyle())
+            .buttonStyle(PolishPressStyle())
             .accessibilityLabel("Delete Selected Mark")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
-        .background(.ultraThinMaterial, in: Capsule())
-        .background(PolishTheme.card.opacity(0.76), in: Capsule())
-        .overlay(Capsule().strokeBorder(PolishTheme.hairline, lineWidth: 0.75))
+        .background(Brand.card, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Brand.hairline, lineWidth: 0.75))
         .shadow(color: .black.opacity(0.12), radius: 14, y: 5)
     }
 
@@ -768,27 +590,28 @@ private struct PolishWorkspace: View {
                             withAnimation(quickMotion) { session.setAspect(aspect) }
                         } label: {
                             Text(aspect.rawValue)
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(selected ? PolishTheme.ink : .primary)
+                                .font(.label(13, relativeTo: .footnote))
+                                .foregroundStyle(selected ? Brand.onSelected : Brand.text)
                                 .padding(.horizontal, 11)
                                 .padding(.vertical, 7)
                                 .background {
                                     if selected {
-                                        Capsule()
-                                            .fill(PolishTheme.sky)
+                                        RoundedRectangle(cornerRadius: 8)
+                                            .fill(Brand.selected)
                                             .matchedGeometryEffect(id: "cropAspectPill", in: contextNamespace)
                                     }
                                 }
-                                .contentShape(Capsule())
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
                         }
-                        .buttonStyle(PolishScaleButtonStyle())
+                        .buttonStyle(PolishPressStyle())
                         .accessibilityAddTraits(selected ? .isSelected : [])
                     }
                 }
             }
 
             Rectangle()
-                .fill(PolishTheme.hairline)
+                .fill(Brand.hairline)
                 .frame(width: 1, height: 20)
 
             Button {
@@ -797,30 +620,69 @@ private struct PolishWorkspace: View {
             } label: {
                 Label("Reset", systemImage: "arrow.counterclockwise")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(isDefaultCrop ? Color.secondary.opacity(0.5) : PolishTheme.tint)
+                    .foregroundStyle(isDefaultCrop ? Color.secondary.opacity(0.5) : Brand.tint)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 7)
-                    .background(PolishTheme.wash.opacity(isDefaultCrop ? 0.5 : 1), in: Capsule())
+                    .background(Brand.wash.opacity(isDefaultCrop ? 0.5 : 1), in: Capsule())
             }
-            .buttonStyle(PolishScaleButtonStyle())
+            .buttonStyle(PolishPressStyle())
             .disabled(isDefaultCrop)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .background(.ultraThinMaterial, in: Capsule())
-        .background(PolishTheme.card.opacity(0.76), in: Capsule())
-        .overlay(Capsule().strokeBorder(PolishTheme.hairline, lineWidth: 0.75))
+        .background(Brand.card, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Brand.hairline, lineWidth: 0.75))
         .shadow(color: .black.opacity(0.12), radius: 14, y: 5)
     }
 
-    private func redactionModeBar(forSelection: Bool) -> some View {
-        redactionModeSegments(forSelection: forSelection)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .background(.ultraThinMaterial, in: Capsule())
-            .background(PolishTheme.card.opacity(0.76), in: Capsule())
-            .overlay(Capsule().strokeBorder(PolishTheme.hairline, lineWidth: 0.75))
-            .shadow(color: .black.opacity(0.12), radius: 14, y: 5)
+    /// A fixed strip keeps the bottom edge of a screenshot reachable while drawing.
+    private var redactionModeBar: some View {
+        HStack(spacing: 5) {
+            modeShortcut("Tap", "hand.tap", .pick)
+            modeShortcut("Draw", "rectangle.dashed", .redact)
+            if session.tool == .pick {
+                Menu {
+                    Picker("Detect", selection: $session.scope) {
+                        ForEach(RedactScope.allCases, id: \.self) { scope in
+                            Text(scope.rawValue).tag(scope)
+                        }
+                    }
+                } label: {
+                    modeLabel(session.scope.rawValue, symbol: "scope")
+                }.menuOrder(.fixed).accessibilityLabel("Targets, \(session.scope.rawValue)")
+            }
+            Spacer(minLength: 0)
+            redactionModeSegments(forSelection: false, iconsOnly: typeSize.isAccessibilitySize)
+        }
+        .padding(.horizontal, 10).padding(.vertical, 7)
+        .background(Brand.background)
+        .overlay(alignment: .top) { Divider() }
+    }
+
+    private func modeShortcut(_ name: String, _ icon: String, _ tool: PolishTool) -> some View {
+        let active = session.tool == tool
+        return Button {
+            PolishHaptics.selection()
+            session.use(tool)
+        } label: {
+            ViewThatFits(in: .horizontal) {
+                Text(name).font(.label(15, relativeTo: .subheadline)).fixedSize()
+                Image(systemName: icon)
+            }
+            .padding(.horizontal, 10).frame(minWidth: 46, minHeight: 44)
+            .foregroundStyle(active ? Brand.onSelected : Brand.text)
+            .background(active ? Brand.selected : Brand.wash, in: RoundedRectangle(cornerRadius: 8))
+        }.buttonStyle(.plain).accessibilityLabel(name).accessibilityAddTraits(active ? .isSelected : [])
+    }
+
+    private func modeLabel(_ title: String, symbol: String) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 4) {
+                Text(title).font(.label(14, relativeTo: .subheadline))
+                Image(systemName: "chevron.down").font(.system(size: 10))
+            }.fixedSize()
+            Image(systemName: symbol)
+        }.padding(.horizontal, 8).frame(minWidth: 44, minHeight: 44).foregroundStyle(Brand.text)
     }
 
     private struct EditLabelStyle: LabelStyle {
@@ -832,51 +694,49 @@ private struct PolishWorkspace: View {
 
     private func redactionModeSegments(forSelection: Bool, iconsOnly: Bool = false) -> some View {
         let current = forSelection ? (session.selected?.redaction ?? session.ink.redaction) : session.ink.redaction
-        return HStack(spacing: 4) {
-            ForEach(Mark.Redaction.allCases, id: \.self) { mode in
-                let selected = current == mode
-                Button {
-                    PolishHaptics.selection()
-                    withAnimation(quickMotion) {
-                        session.setInk(mode, \.redaction, on: \.redaction, applyToSelection: forSelection)
-                    }
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: redactionSymbol(mode))
-                            .font((iconsOnly ? Font.caption : .caption2).weight(.bold))
-                        if !iconsOnly {
-                            Text(mode.title)
-                                .font(.caption.weight(.bold))
-                                .lineLimit(1)
-                        }
-                    }
-                    .foregroundStyle(selected ? PolishTheme.ink : .primary)
-                    .padding(.horizontal, iconsOnly ? 11 : 10)
-                    .frame(minHeight: 30)
-                    .padding(.vertical, 7)
-                    .background {
-                        if selected {
-                            Capsule()
-                                .fill(PolishTheme.sky)
-                                .matchedGeometryEffect(id: "redactModePill", in: contextNamespace)
-                        }
-                    }
-                    .contentShape(Capsule())
+        return Menu {
+            Section("Opaque covers") { options(Mark.Redaction.covers, selected: current, forSelection: forSelection) }
+            Section("Effects can leave details visible") { options(Mark.Redaction.effects, selected: current, forSelection: forSelection) }
+        } label: {
+            HStack(spacing: 5) {
+                CoverSample(mode: current)
+                if !iconsOnly {
+                    Text(current.title).font(.label(14, relativeTo: .subheadline)).lineLimit(1).minimumScaleFactor(0.8)
                 }
-                .buttonStyle(PolishScaleButtonStyle())
-                .accessibilityLabel(mode.title)
-                .accessibilityAddTraits(selected ? .isSelected : [])
+                Image(systemName: "chevron.down").font(.system(size: 10))
             }
+            .padding(.horizontal, 9).frame(minWidth: 44, minHeight: 44).foregroundStyle(Brand.text)
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Brand.hairline))
+        }
+        .menuOrder(.fixed)
+        .accessibilityLabel("Cover style, \(current.title)").accessibilityHint(current.explanation)
+    }
+
+    @ViewBuilder private func options(_ modes: [Mark.Redaction], selected: Mark.Redaction, forSelection: Bool) -> some View {
+        ForEach(modes, id: \.self) { mode in
+            Button {
+                PolishHaptics.selection()
+                session.setInk(mode, \.redaction, on: \.redaction, applyToSelection: forSelection)
+            } label: {
+                Label {
+                    Text(mode.title)
+                } icon: {
+                    if mode == .pixelate && selected != mode {
+                        Image(uiImage: Self.pixelateIcon)
+                    } else {
+                        Image(systemName: mode == selected ? "checkmark" : mode.symbol)
+                    }
+                }
+            }.accessibilityLabel(mode.title).accessibilityHint(mode.explanation)
         }
     }
 
-    private func redactionSymbol(_ mode: Mark.Redaction) -> String {
-        switch mode {
-        case .pixelate: "square.grid.3x3"
-        case .blur: "aqi.medium"
-        case .solid: "square.fill"
-        }
-    }
+    // A native menu otherwise replaces “Pixelate” with the symbol’s “Small Grid” accessibility name.
+    private static let pixelateIcon: UIImage = {
+        guard let grid = UIImage(systemName: Mark.Redaction.pixelate.symbol) else { return UIImage() }
+        return UIGraphicsImageRenderer(size: grid.size).image { _ in grid.draw(at: .zero) }
+            .withRenderingMode(.alwaysTemplate)
+    }()
 
     private func quickColorDot(_ color: RGBA, label: String, selected: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
@@ -894,7 +754,7 @@ private struct PolishWorkspace: View {
                 .frame(width: 30, height: 34)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(PolishScaleButtonStyle(scale: 0.88))
+        .buttonStyle(PolishPressStyle())
         .accessibilityLabel(label)
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
@@ -939,10 +799,10 @@ private struct PolishWorkspace: View {
                             .font(.system(size: 13, weight: .semibold))
                             .accessibilityHidden(true)
                     }
-                    .foregroundStyle(PolishTheme.ink)
+                    .foregroundStyle(K.ink)
                     .padding(.horizontal, 14)
                     .frame(maxWidth: .infinity, minHeight: 48)
-                    .background(PolishTheme.sky, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .background(K.pearl, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                 }
                 .padding(.leading, 8)
                 .accessibilityLabel("Tool, \(session.tool.title)")
@@ -951,7 +811,7 @@ private struct PolishWorkspace: View {
             }
 
             Rectangle()
-                .fill(PolishTheme.hairline)
+                .fill(Brand.hairline)
                 .frame(width: 1, height: 32)
 
             HStack(spacing: 2) {
@@ -977,21 +837,25 @@ private struct PolishWorkspace: View {
                 }
 
                 dockActionButton(
-                    symbol: "shield.lefthalf.filled",
-                    title: "Privacy",
+                    symbol: "eye.slash",
+                    title: "Redact",
                     activeDot: hasRedactions
                 ) {
                     PolishHaptics.light()
                     session.cancelInteraction?()
-                    showingPrivacy = true
+                    if session.tool == .pick || session.tool == .redact || session.selected?.kind == .redact {
+                        showingPrivacy = true
+                    } else {
+                        session.use(.pick)
+                    }
                 }
             }
             .padding(.trailing, 8)
         }
         .padding(.vertical, 8)
-        .background(PolishTheme.card)
+        .background(Brand.card)
         .overlay(alignment: .top) {
-            Rectangle().fill(PolishTheme.hairline).frame(height: 0.75)
+            Rectangle().fill(Brand.hairline).frame(height: 0.75)
         }
     }
 
@@ -1004,22 +868,23 @@ private struct PolishWorkspace: View {
                         .frame(width: 26, height: 22)
                     if activeDot {
                         Circle()
-                            .fill(PolishTheme.tint)
+                            .fill(Brand.tint)
                             .frame(width: 6, height: 6)
                             .offset(x: 3, y: -1)
                     }
                 }
                 if !typeSize.isAccessibilitySize {
                     Text(title)
-                        .font(.caption2.weight(.semibold))
+                        .font(.label(11, relativeTo: .caption2))
                         .lineLimit(1)
                 }
             }
-            .foregroundStyle(.primary)
+            .foregroundStyle(symbol == "eye.slash" && (session.tool == .pick || session.tool == .redact)
+                             ? Brand.tint : Brand.text)
             .frame(minWidth: 48, minHeight: 50)
             .contentShape(Rectangle())
         }
-        .buttonStyle(PolishScaleButtonStyle())
+        .buttonStyle(PolishPressStyle())
         .accessibilityLabel(title)
     }
 
@@ -1027,7 +892,7 @@ private struct PolishWorkspace: View {
         ScrollViewReader { scroll in
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 4) {
-                    ForEach(PolishTool.allCases) { tool in
+                    ForEach(PolishTool.allCases.filter { $0 != .pick && $0 != .redact }) { tool in
                         let selected = session.tool == tool
                         Button {
                             if session.tool != tool {
@@ -1042,23 +907,23 @@ private struct PolishWorkspace: View {
                                     .font(.system(size: 17, weight: selected ? .bold : .medium))
                                     .frame(height: 20)
                                 Text(tool.title)
-                                    .font(.caption2.weight(selected ? .bold : .medium))
+                                    .font(selected ? .label(11, relativeTo: .caption2) : .read(11, relativeTo: .caption2))
                                     .fixedSize()
                             }
                             .padding(.horizontal, 10)
                             .padding(.vertical, 6)
                             .frame(minWidth: 54, minHeight: 50)
-                            .foregroundStyle(selected ? PolishTheme.ink : .primary)
+                            .foregroundStyle(selected ? Brand.onSelected : Brand.text)
                             .background {
                                 if selected {
-                                    RoundedRectangle(cornerRadius: 15, style: .continuous)
-                                        .fill(PolishTheme.sky)
+                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        .fill(Brand.selected)
                                         .matchedGeometryEffect(id: "activeToolPill", in: dockNamespace)
                                 }
                             }
                             .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
                         }
-                        .buttonStyle(PolishScaleButtonStyle(scale: 0.93))
+                        .buttonStyle(PolishPressStyle())
                         .accessibilityAddTraits(selected ? .isSelected : [])
                         .id(tool)
                     }
@@ -1066,8 +931,8 @@ private struct PolishWorkspace: View {
                 .padding(.horizontal, 10)
             }
             .onChange(of: session.tool) { _, tool in
-                withAnimation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.84)) {
-                    scroll.scrollTo(tool, anchor: .center)
+                withAnimation(quickMotion) {
+                    scroll.scrollTo(tool == .pick || tool == .redact ? PolishTool.select : tool, anchor: .center)
                 }
             }
         }
@@ -1102,11 +967,12 @@ private struct PolishWorkspace: View {
     }
 
     private var tapHelp: String? {
+        if session.tool == .redact { return "Drag to cover. Use Select to adjust a box." }
         guard session.tool == .pick else { return nil }
         if session.findingTapTargets { return "Scanning text, faces, and pictures…" }
-        if session.tapScanFailed { return "Couldn’t scan this image. Use Redact to draw a cover." }
-        if session.tapTargets?.isEmpty == true { return "No targets found. Use Redact to draw a cover." }
-        return "Tap to cover or uncover. Hold for a single word, or drag across items."
+        if session.tapScanFailed { return "Couldn’t scan this image. Choose Draw to cover any area." }
+        if session.tapTargets?.isEmpty == true { return "No targets found. Choose Draw to cover any area." }
+        return "Tap to cover or reveal. Drag to select several."
     }
 
     private func showToast(_ message: String, symbol: String, tone: Toast.Tone = .info) {
@@ -1120,7 +986,7 @@ private struct PolishWorkspace: View {
         guard !working, privacyWork == nil else { return }
         if action == .hide, session.sensitiveKinds.isEmpty && !session.hideFaces {
             PolishHaptics.warning()
-            showToast("Choose a category or Faces in Privacy.", symbol: "exclamationmark.circle.fill", tone: .warning)
+            showToast("Choose what to find in Redact.", symbol: "exclamationmark.circle.fill", tone: .warning)
             return
         }
         session.cancelInteraction?()
@@ -1270,6 +1136,7 @@ private struct PolishWorkspace: View {
 // MARK: - Sleek Export Sheet
 
 private struct PolishExportSheet: View {
+    @ObservedObject var session: PolishSession
     let dimensions: String
     let canSaveToHistory: Bool
     let onSelect: (PolishExportDestination) -> Void
@@ -1281,60 +1148,54 @@ private struct PolishExportSheet: View {
             ScrollView {
                 VStack(spacing: 12) {
                     HStack {
-                        Label("Ready to Export", systemImage: "sparkles")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.secondary)
+                        Text("PNG").font(.fact(12)).foregroundStyle(Brand.muted)
                         Spacer()
-                        Text(dimensions)
-                            .font(.caption.weight(.bold).monospacedDigit())
-                            .foregroundStyle(PolishTheme.ink)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(PolishTheme.sky, in: Capsule())
+                        Text(dimensions).font(.fact(12)).foregroundStyle(Brand.text)
                     }
                     .padding(.horizontal, 4)
 
-                    VStack(spacing: 10) {
+                    if session.doc.effectCount > 0 {
+                        EffectNotice(count: session.doc.effectCount, replace: session.useInkForEffects)
+                    }
+                    VStack(spacing: 0) {
                         exportRow(
                             title: "Copy Image",
-                            subtitle: "Copy full-resolution PNG to clipboard",
+                            subtitle: "Put the edited PNG on your clipboard",
                             symbol: "doc.on.doc.fill",
-                            color: PolishTheme.sky,
-                            filled: true
+                            color: K.pearl
                         ) { onSelect(.copy) }
-
+                        Divider().padding(.leading, 58)
                         exportRow(
                             title: "Save to Photos",
-                            subtitle: "Add polished image to Photo Library",
+                            subtitle: "Add a separate image to your library",
                             symbol: "photo.on.rectangle.angled",
-                            color: PolishTheme.mint,
-                            filled: true
+                            color: K.pearl
                         ) { onSelect(.photos) }
-
+                        Divider().padding(.leading, 58)
                         exportRow(
                             title: "Share…",
-                            subtitle: "AirDrop, Messages, Files & other apps",
+                            subtitle: "AirDrop, Messages, Files and more",
                             symbol: "square.and.arrow.up",
-                            color: PolishTheme.lavender,
-                            filled: true
+                            color: K.sandal
                         ) { onSelect(.share) }
 
                         if canSaveToHistory {
+                            Divider().padding(.leading, 58)
                             exportRow(
                                 title: "Save to History",
-                                subtitle: "Keep a polished copy in ClipBubble",
+                                subtitle: "Keep both the original and your edit",
                                 symbol: "clock.arrow.circlepath",
-                                color: PolishTheme.peach,
-                                filled: true
+                                color: K.apricot
                             ) { onSelect(.history) }
                         }
                     }
+                    .brandCard(padding: 4)
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
                 .padding(.bottom, 20)
             }
-            .background(PolishTheme.background.ignoresSafeArea())
+            .background(Brand.background.ignoresSafeArea())
             .navigationTitle("Export")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1345,31 +1206,33 @@ private struct PolishExportSheet: View {
                 }
             }
         }
-        .fontDesign(.rounded)
-        .tint(PolishTheme.tint)
+
+        .tint(Brand.tint)
     }
 
-    private func exportRow(title: String, subtitle: String, symbol: String, color: Color, filled: Bool,
+    private func exportRow(title: String, subtitle: String, symbol: String, color: Color,
                            action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 14) {
-                PolishIconTile(symbol: symbol, color: color, size: 40, filled: filled)
+                IconTile(symbol: symbol, color: color, size: 36, filled: true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
-                        .font(.body.weight(.semibold))
+                        .font(.label(16))
                         .foregroundStyle(.primary)
                     Text(subtitle)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(.read(13, relativeTo: .footnote))
+                        .foregroundStyle(Brand.muted)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer()
                 Image(systemName: "chevron.right")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(.tertiary)
             }
-            .polishStudioCard(padding: 13, radius: 18)
+            .padding(.horizontal, 10).padding(.vertical, 11)
+            .contentShape(Rectangle())
         }
-        .buttonStyle(PolishScaleButtonStyle(scale: 0.98))
+        .buttonStyle(PolishPressStyle())
     }
 }
 
@@ -1413,7 +1276,7 @@ private struct PolishTextComposer: View {
                         HStack {
                             Text("Annotation")
                                 .font(.caption.weight(.bold))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(Brand.muted)
                             Spacer()
                             if activePill {
                                 Text("Pill Badge")
@@ -1433,13 +1296,13 @@ private struct PolishTextComposer: View {
                             .background(
                                 activePill
                                     ? Color(uiColor: activeColor.ui).opacity(0.14)
-                                    : PolishTheme.wash.opacity(0.7),
+                                    : Brand.wash.opacity(0.7),
                                 in: RoundedRectangle(cornerRadius: 14, style: .continuous)
                             )
                             .overlay(
                                 RoundedRectangle(cornerRadius: 14, style: .continuous)
                                     .strokeBorder(
-                                        isFocused ? PolishTheme.tint.opacity(0.55) : PolishTheme.hairline,
+                                        isFocused ? Brand.tint.opacity(0.55) : Brand.hairline,
                                         lineWidth: 1
                                     )
                             )
@@ -1450,7 +1313,7 @@ private struct PolishTextComposer: View {
                     VStack(alignment: .leading, spacing: 14) {
                         Text("Style")
                             .font(.caption.weight(.bold))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Brand.muted)
 
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 38), spacing: 8)], spacing: 8) {
                             ForEach(Array(zip(RGBA.palette, polishPaletteNames)), id: \.0) { color, name in
@@ -1472,13 +1335,13 @@ private struct PolishTextComposer: View {
                                         .frame(width: 40, height: 40)
                                         .contentShape(Rectangle())
                                 }
-                                .buttonStyle(PolishScaleButtonStyle(scale: 0.9))
+                                .buttonStyle(PolishPressStyle())
                                 .accessibilityLabel(name)
                                 .accessibilityAddTraits(activeColor == color ? .isSelected : [])
                             }
                         }
 
-                        Divider().overlay(PolishTheme.hairline)
+                        Divider().overlay(Brand.hairline)
 
                         Toggle(isOn: Binding(
                             get: { activePill },
@@ -1488,23 +1351,23 @@ private struct PolishTextComposer: View {
                             }
                         )) {
                             HStack(spacing: 10) {
-                                PolishIconTile(symbol: "capsule.fill", color: PolishTheme.sky, size: 30, filled: true)
+                                IconTile(symbol: "capsule.fill", color: K.pearl, size: 30, filled: true)
                                 VStack(alignment: .leading, spacing: 1) {
                                     Text("Pill Background")
                                         .font(.subheadline.weight(.semibold))
                                     Text("Wrap text in a solid rounded badge")
                                         .font(.caption)
-                                        .foregroundStyle(.secondary)
+                                        .foregroundStyle(Brand.muted)
                                 }
                             }
                         }
-                        .tint(PolishTheme.tint)
+                        .tint(Brand.tint)
                     }
                     .polishStudioCard()
                 }
                 .padding(16)
             }
-            .background(PolishTheme.background.ignoresSafeArea())
+            .background(Brand.background.ignoresSafeArea())
             .navigationTitle(session.textRequest?.existing == true ? "Edit Text" : "Add Text")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1535,8 +1398,8 @@ private struct PolishTextComposer: View {
             }
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: activePill)
         }
-        .fontDesign(.rounded)
-        .tint(PolishTheme.tint)
+
+        .tint(Brand.tint)
         .onDisappear(perform: revertStyle)
     }
 
@@ -1607,10 +1470,10 @@ private struct PolishInspector: View {
                         }
                     } else {
                         VStack(spacing: 10) {
-                            PolishIconTile(symbol: "cursorarrow.click.2", color: PolishTheme.sky, size: 44, filled: true)
+                            IconTile(symbol: "cursorarrow.click.2", color: K.pearl, size: 44, filled: true)
                             Text("Tap a mark on the canvas to edit it.")
                                 .font(.subheadline.weight(.medium))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(Brand.muted)
                                 .multilineTextAlignment(.center)
                         }
                         .frame(maxWidth: .infinity)
@@ -1619,7 +1482,7 @@ private struct PolishInspector: View {
                 }
                 .padding(16)
             }
-            .background(PolishTheme.background.ignoresSafeArea())
+            .background(Brand.background.ignoresSafeArea())
             .navigationTitle(session.tool == .select ? "Selection" : session.tool.title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1640,15 +1503,15 @@ private struct PolishInspector: View {
             }
             .onDisappear { finishSlider() }
         }
-        .fontDesign(.rounded)
-        .tint(PolishTheme.tint)
+
+        .tint(Brand.tint)
     }
 
     private var cropCard: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Aspect Ratio")
                 .font(.caption.weight(.bold))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Brand.muted)
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 64), spacing: 8)], spacing: 8) {
                 ForEach(PolishCropAspect.allCases) { aspect in
                     let selected = session.cropAspect == aspect
@@ -1658,14 +1521,14 @@ private struct PolishInspector: View {
                     } label: {
                         Text(aspect.rawValue)
                             .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(selected ? PolishTheme.ink : .primary)
+                            .foregroundStyle(selected ? K.ink : .primary)
                             .frame(maxWidth: .infinity, minHeight: 38)
                             .background(
-                                selected ? PolishTheme.sky : PolishTheme.wash,
+                                selected ? K.pearl : Brand.wash,
                                 in: RoundedRectangle(cornerRadius: 12, style: .continuous)
                             )
                     }
-                    .buttonStyle(PolishScaleButtonStyle())
+                    .buttonStyle(PolishPressStyle())
                     .accessibilityAddTraits(selected ? .isSelected : [])
                 }
             }
@@ -1676,9 +1539,9 @@ private struct PolishInspector: View {
                 Label("Reset Crop", systemImage: "arrow.counterclockwise")
                     .font(.subheadline.weight(.semibold))
                     .frame(maxWidth: .infinity, minHeight: 44)
-                    .background(PolishTheme.wash, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .background(Brand.wash, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
-            .buttonStyle(PolishScaleButtonStyle())
+            .buttonStyle(PolishPressStyle())
         }
         .polishStudioCard()
     }
@@ -1687,11 +1550,13 @@ private struct PolishInspector: View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Redaction Style")
                 .font(.caption.weight(.bold))
-                .foregroundStyle(.secondary)
-            Picker("Mode", selection: ink(\.redaction, mark: \.redaction)) {
-                ForEach(Mark.Redaction.allCases, id: \.self) { mode in Text(mode.title).tag(mode) }
+                .foregroundStyle(Brand.muted)
+            CoverChoices(current: activeRedaction) { mode in
+                session.setInk(mode, \.redaction, on: \.redaction)
             }
-            .pickerStyle(.segmented)
+            if session.doc.effectCount > 0 {
+                EffectNotice(count: session.doc.effectCount, replace: session.useInkForEffects)
+            }
         }
         .polishStudioCard()
     }
@@ -1700,7 +1565,7 @@ private struct PolishInspector: View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Color")
                 .font(.caption.weight(.bold))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Brand.muted)
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 42), spacing: 8)], spacing: 8) {
                 ForEach(Array(zip(RGBA.palette, polishPaletteNames)), id: \.0) { color, name in
                     swatch(color, label: name)
@@ -1714,11 +1579,11 @@ private struct PolishInspector: View {
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(.primary)
                         .frame(width: 36, height: 36)
-                        .background(PolishTheme.wash, in: Circle())
+                        .background(Brand.wash, in: Circle())
                         .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(PolishScaleButtonStyle())
+                .buttonStyle(PolishPressStyle())
                 .accessibilityLabel("Custom Color")
             }
         }
@@ -1731,10 +1596,10 @@ private struct PolishInspector: View {
         } else if kind == .highlight {
             if session.tool == .highlight {
                 HStack(spacing: 12) {
-                    PolishIconTile(symbol: "light.max", color: PolishTheme.butter, size: 36, filled: true)
+                    IconTile(symbol: "light.max", color: K.apricot, size: 36, filled: true)
                     Text("Drag around an area on the screenshot to spotlight it.")
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Brand.muted)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .polishStudioCard()
@@ -1748,7 +1613,7 @@ private struct PolishInspector: View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Appearance")
                 .font(.caption.weight(.bold))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Brand.muted)
 
             if kind == .text || kind == .step {
                 slider("Size", dimension(\.size, mark: \.size), range: 4...240, suffix: "pt")
@@ -1792,7 +1657,7 @@ private struct PolishInspector: View {
                     Label("Edit Text", systemImage: "pencil")
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(PolishGlowButtonStyle())
+                .buttonStyle(MobileButton())
             }
             Button(role: .destructive) {
                 PolishHaptics.medium()
@@ -1801,11 +1666,11 @@ private struct PolishInspector: View {
             } label: {
                 Label("Delete Mark", systemImage: "trash.fill")
                     .font(.subheadline.weight(.bold))
-                    .foregroundStyle(PolishTheme.danger)
+                    .foregroundStyle(Brand.danger)
                     .frame(maxWidth: .infinity, minHeight: 46)
-                    .background(PolishTheme.danger.opacity(0.12), in: Capsule())
+                    .background(Brand.danger.opacity(0.12), in: Capsule())
             }
-            .buttonStyle(PolishScaleButtonStyle())
+            .buttonStyle(PolishPressStyle())
         }
         .polishStudioCard()
     }
@@ -1830,7 +1695,7 @@ private struct PolishInspector: View {
                 .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(PolishScaleButtonStyle(scale: 0.9))
+        .buttonStyle(PolishPressStyle())
         .accessibilityLabel(label)
         .accessibilityAddTraits(current == color ? .isSelected : [])
     }
@@ -1844,10 +1709,10 @@ private struct PolishInspector: View {
                 Spacer()
                 Text(formatted)
                     .font(.caption.weight(.bold).monospacedDigit())
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Brand.muted)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 4)
-                    .background(PolishTheme.wash, in: Capsule())
+                    .background(Brand.wash, in: Capsule())
             }
             Slider(value: binding, in: range, step: 1) { Text(title) } onEditingChanged: { editing in
                 if editing {

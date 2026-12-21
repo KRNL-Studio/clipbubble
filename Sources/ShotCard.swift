@@ -10,8 +10,6 @@ final class ShotCardState: ObservableObject {
     enum CopyFeedback { case copied, failed }
 
     @Published var url: URL?
-    /// Bumps when a new screenshot replaces the one showing, so the card can nod at it.
-    @Published var arrivals = 0
     @Published var copyFeedback: CopyFeedback?
     @Published var polishStatus: OneShotStatus?
     @Published var polished: OneShot.Output? {
@@ -51,6 +49,7 @@ final class ShotCardState: ObservableObject {
 
     var polish: () -> Void = {}
     var edit: () -> Void = {}
+    var redact: () -> Void = {}
     var copy: () -> Void = {}
     var close: () -> Void = {}
     var hovered: (Bool) -> Void = { _ in }
@@ -125,7 +124,7 @@ private final class PolishedDragFile: @unchecked Sendable {
 }
 
 final class ShotCard {
-    static let size = NSSize(width: 280, height: 218)
+    static let size = NSSize(width: 312, height: 236)
     private let panel = FloatingPanel(size: ShotCard.size, keyable: false)
     let state = ShotCardState()
     private var hideWork: DispatchWorkItem?
@@ -138,6 +137,7 @@ final class ShotCard {
 
     var onPolish: (URL, @escaping (OneShot.Output?) -> Void) -> Bool = { _, _ in false }
     var onEdit: (URL) -> Void = { _ in }
+    var onRedact: (URL) -> Void = { _ in }
     var onCopy: (URL) -> Bool = { _ in false }
     var onHidden: () -> Void = {}
 
@@ -146,7 +146,7 @@ final class ShotCard {
 
     init() {
         panel.appearance = nil
-        let container = glass(frame: NSRect(origin: .zero, size: ShotCard.size), radius: Glass.radius, material: Glass.material)
+        let container = panelContainer(frame: NSRect(origin: .zero, size: ShotCard.size), radius: PanelMetrics.radius)
         let host = ClickThroughHostingView(rootView: ShotCardView(state: state))
         host.frame = container.bounds
         host.autoresizingMask = [.width, .height]
@@ -156,6 +156,10 @@ final class ShotCard {
         state.edit = { [weak self] in
             guard let self, let url = self.state.url else { return }
             self.onEdit(url)
+        }
+        state.redact = { [weak self] in
+            guard let self, let url = self.state.url else { return }
+            self.onRedact(url)
         }
         state.copy = { [weak self] in
             guard let self, let url = self.state.url else { return }
@@ -215,9 +219,7 @@ final class ShotCard {
             if dropped { self.hide(animated: false) }
             else if !self.hovering { self.schedule(after: 2.5) }
         }
-        let replacing = panel.isVisible && state.url != nil && state.url != url
         state.url = url
-        if replacing { state.arrivals += 1 }
         dragging = false
         copyFeedbackWork?.cancel()
         polishFeedbackWork?.cancel()
@@ -241,9 +243,9 @@ final class ShotCard {
             panel.contentView?.layoutSubtreeIfNeeded()
             panel.alphaValue = 0
             panel.orderFrontRegardless()
-            Motion.appear(panel, anchor: anchor, scale: 0.9, fade: 0.16)
+            Motion.appear(panel, anchor: anchor, scale: 0.98, fade: 0.14)
         } else {
-            // Already out, maybe still fading in or out: come back to full. A new screenshot gets a nod from the view.
+            // Already out, maybe still fading in or out: come back to full.
             Motion.appear(panel, anchor: anchor, scale: nil, fade: 0.12)
         }
         schedule(after: 6)
@@ -286,140 +288,80 @@ final class ShotCard {
     }
 }
 
-private struct ShotCardView: View {
+struct ShotCardView: View {
     @ObservedObject var state: ShotCardState
     @State private var hoverThumb = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage(ClipAppearance.key) private var look = ClipAppearance.mixed
 
     var body: some View {
-        VStack(spacing: 10) {
-            ZStack(alignment: .topTrailing) {
-                if let url = state.url {
-                    ZStack {
-                        Thumb(path: url.path, px: 640, fit: true, corner: 7)
-                            .id(url)
-                            .transition(.opacity)
-                            .opacity(state.polishedThumbnail == nil ? 1 : 0)
-                        if let thumbnail = state.polishedThumbnail {
-                            Image(nsImage: thumbnail).resizable().scaledToFit()
-                                .transition(.opacity)
-                        }
-                    }
-                        .animation(.easeInOut(duration: 0.22), value: state.polishedThumbnail != nil)
-                        .animation(.easeOut(duration: 0.2), value: url)
-                        .shadow(color: .black.opacity(0.18), radius: 4, y: 1)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .padding(8)
-                        .background(RoundedRectangle(cornerRadius: Glass.inner, style: .continuous).fill(Color.primary.opacity(0.05)))
-                        .overlay(alignment: .bottomLeading) {
-                            Label("Drag", systemImage: "hand.draw")
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 7).padding(.vertical, 3)
-                                .background(.black.opacity(0.55), in: Capsule())
-                                .padding(8)
-                                .opacity(hoverThumb ? 1 : 0)
-                        }
-                        .scaleEffect(hoverThumb && !reduceMotion ? 1.015 : 1)
-                        .animation(Motion.touch, value: hoverThumb)
-                        .onHover { hoverThumb = $0 }
-                        .overlay { ShotDragView(state: state) }
-                        .help("Drag it anywhere")
-                }
+        VStack(spacing: 0) {
+            HStack(spacing: 7) {
+                ClipMark(size: 19, paper: look.frameText)
+                Text(state.polished == nil ? "SCREENSHOT" : "POLISHED").font(.fact(10.5)).tracking(0.6)
+                Spacer()
+                if hoverThumb { Text("Drag to share").font(.read(11)).foregroundStyle(look.quiet) }
                 Button(action: state.close) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 9, weight: .bold))
-                        .frame(width: 20, height: 20)
-                        .background(.black.opacity(hoverThumb ? 0.6 : 0.4), in: Circle())
-                        .foregroundStyle(.white.opacity(0.9))
-                        .frame(width: 28, height: 28)
-                        .contentShape(Circle())
+                    Image(systemName: "xmark").font(.system(size: 11, weight: .medium)).frame(width: 26, height: 26)
                 }
-                .buttonStyle(PressStyle())
-                .padding(2)
-                .help("Dismiss")
-                .accessibilityLabel("Dismiss")
+                .buttonStyle(HoverButtonStyle(shape: RoundedRectangle(cornerRadius: 6)))
+                .help("Dismiss").accessibilityLabel("Dismiss screenshot")
             }
-            .frame(height: 150)
-            HStack(spacing: 6) {
+            .padding(.horizontal, 11).frame(height: 35)
+            ZStack {
+                if let thumbnail = state.polishedThumbnail {
+                    Image(nsImage: thumbnail).resizable().scaledToFit()
+                } else if let url = state.url {
+                    Thumb(path: url.path, px: 640, fit: true, corner: 5).id(url)
+                }
+            }
+            .padding(6)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(look.hover, in: RoundedRectangle(cornerRadius: 9))
+            .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(look.divider))
+            .onHover { hoverThumb = $0 }
+            .overlay { ShotDragView(state: state) }
+            .help("Drag this image to another app")
+            .padding(.horizontal, 9)
+            HStack(spacing: 5) {
+                Button(action: state.redact) {
+                    Label("Redact", systemImage: "eye.slash").frame(width: 81, height: 32)
+                        .foregroundStyle(look.frame).background(look.frameText, in: RoundedRectangle(cornerRadius: 7))
+                }.buttonStyle(PressStyle()).help("Choose what to cover on the original screenshot")
                 Button(action: state.polish) {
                     Group {
-                        if state.polishStatus == .rendering {
-                            ProgressView().controlSize(.small).colorScheme(.dark)
-                        } else if state.polishStatus == .copied {
-                            Label("Copied", systemImage: "checkmark")
-                        } else {
-                            Label(state.polishLabel, systemImage: state.polishStatus?.symbol ?? "sparkles")
-                        }
+                        if state.polishStatus == .rendering { ProgressView().controlSize(.small) }
+                        else { Text(state.polishLabel) }
                     }
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .lineLimit(1).minimumScaleFactor(0.85)
-                        .contentTransition(.symbolEffect(.replace))
-                        .frame(maxWidth: .infinity).frame(height: 30)
-                        .background(LinearGradient(colors: [Color(red: 0.42, green: 0.36, blue: 0.98), Color(red: 0.84, green: 0.43, blue: 0.99)],
-                                                   startPoint: .leading, endPoint: .trailing),
-                                    in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(.white.opacity(0.18)))
-                        .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity).frame(height: 32)
                 }
-                .buttonStyle(PressStyle())
-                .disabled(state.polishStatus == .rendering)
-                .accessibilityLabel(state.polishLabel)
-                .help("Polish and copy")
+                .buttonStyle(CardButtonStyle()).disabled(state.polishStatus == .rendering)
+                .accessibilityLabel(state.polishLabel).help("Polish and copy")
                 Button(action: state.edit) {
-                    Image(systemName: "slider.horizontal.3")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .frame(width: 30, height: 30)
+                    Image(systemName: "slider.horizontal.3").frame(width: 32, height: 32)
                 }
-                .buttonStyle(CardButtonStyle())
-                .accessibilityLabel("Edit in Polish")
-                .help("Edit in Polish")
+                .buttonStyle(CardButtonStyle()).accessibilityLabel("Edit in Polish").help("Edit in Polish")
                 Button(action: state.copy) {
                     Label(state.copyLabel, systemImage: state.copyIcon)
-                        .font(.system(size: 12.5, weight: .medium))
-                        .lineLimit(1).minimumScaleFactor(0.85)
-                        .contentTransition(.symbolEffect(.replace))
-                        .frame(width: state.polished == nil ? 92 : 112, height: 30)
+                        .frame(width: state.polished == nil ? 78 : 102, height: 32)
                 }
-                .buttonStyle(CardButtonStyle())
-                .help("Copy the original screenshot")
+                .buttonStyle(CardButtonStyle()).help("Copy the original screenshot")
             }
-            .animation(Motion.snappy, value: state.polished == nil)
-            .animation(Motion.touch, value: state.copyLabel)
-            .animation(Motion.touch, value: state.polishLabel)
+            .font(.label(12)).lineLimit(1).minimumScaleFactor(0.84)
+            .padding(9)
         }
-        .padding(12)
-        .keyframeAnimator(initialValue: 1.0, trigger: reduceMotion ? 0 : state.arrivals) { v, scale in
-            v.scaleEffect(scale)
-        } keyframes: { _ in
-            KeyframeTrack {
-                SpringKeyframe(0.98, duration: 0.08, spring: .snappy)
-                SpringKeyframe(1, duration: 0.3, spring: .bouncy)
-            }
-        }
+        .frame(width: ShotCard.size.width, height: ShotCard.size.height)
+        .foregroundStyle(look.frameText)
+        .background(look.frame)
+        .overlay(RoundedRectangle(cornerRadius: PanelMetrics.radius, style: .continuous).strokeBorder(look.divider))
+        .clipShape(RoundedRectangle(cornerRadius: PanelMetrics.radius, style: .continuous))
+        .environment(\.colorScheme, look.frameScheme)
         .onHover { state.hovered($0) }
     }
 }
 
-/// The card's plain buttons: a quiet fill that brightens under the pointer and gives under a press.
 private struct CardButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View { Face(configuration: configuration) }
-
-    private struct Face: View {
-        let configuration: Configuration
-        @State private var hover = false
-
-        var body: some View {
-            configuration.label
-                .foregroundStyle(.primary)
-                .background(Color.primary.opacity(configuration.isPressed ? 0.18 : hover ? 0.14 : 0.09),
-                            in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .scaleEffect(configuration.isPressed ? 0.96 : 1)
-                .animation(Motion.touch, value: configuration.isPressed)
-                .animation(.easeOut(duration: 0.12), value: hover)
-                .onHover { hover = $0 }
-        }
+    func makeBody(configuration: Configuration) -> some View {
+        HoverButtonStyle(shape: RoundedRectangle(cornerRadius: 7), rest: 0.085).makeBody(configuration: configuration)
     }
 }
 
@@ -500,7 +442,7 @@ struct ShotDragView: NSViewRepresentable {
     }
 }
 
-/// A button that gives a little under the finger, and brightens under the pointer.
+/// Highlight a press without moving the action.
 private struct PressStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View { Face(configuration: configuration) }
 
@@ -510,7 +452,6 @@ private struct PressStyle: ButtonStyle {
 
         var body: some View {
             configuration.label
-                .scaleEffect(configuration.isPressed ? 0.96 : 1)
                 .brightness(configuration.isPressed ? -0.05 : hover ? 0.04 : 0)
                 .animation(Motion.touch, value: configuration.isPressed)
                 .animation(.easeOut(duration: 0.12), value: hover)

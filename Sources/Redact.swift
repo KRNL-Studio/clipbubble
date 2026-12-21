@@ -220,10 +220,17 @@ enum Redactor {
     static func elements(in image: CGImage, reuseScan: Bool) throws -> [RedactElement] {
         let scan = reuseScan ? Scan.of(image) : Scan(image)
         defer { scan.finish() }
-        let lines = try scan.lines().map { RedactElement(kind: .text, rect: $0.box, words: $0.words) }
-        return RedactPick.clean(lines: lines, faces: try scan.faces(), islands: try scan.islands(), pictures: try scan.pictures(), size: scan.size,
-                                detail: try scan.detail())
+        // Some devices cannot run every Vision request. Keep each successful detector's targets.
+        let text = try? scan.lines()
+        let faces = try? scan.faces()
+        let pictures = try? scan.pictures()
+        guard text != nil || faces != nil || pictures != nil else { throw DetectionError.unavailable }
+        let lines = (text ?? []).map { RedactElement(kind: .text, rect: $0.box, words: $0.words) }
+        return RedactPick.clean(lines: lines, faces: faces ?? [], islands: (try? scan.islands()) ?? [],
+                                pictures: pictures ?? [], size: scan.size, detail: try? scan.detail())
     }
+
+    private enum DetectionError: Error { case unavailable }
 
     /// What Vision found in one image, worked out once and shared by Find and Hide and click to redact.
     private final class Scan {

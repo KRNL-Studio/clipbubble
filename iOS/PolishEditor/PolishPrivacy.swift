@@ -54,13 +54,7 @@ actor PolishVision {
     /// OCR can't read text back through a blur, and none of the style around it. A background or frame is only
     /// more pixels to hold and scan, and a fixed output size (an X post) would shrink the text before it's read.
     static func readable(_ doc: PolishDoc) -> PolishDoc {
-        var covered = doc
-        covered.style = .plain
-        for index in covered.marks.indices where covered.marks[index].kind == .redact {
-            covered.marks[index].redaction = .solid
-            covered.marks[index].color = .black
-        }
-        return covered
+        doc.forTextRecognition
     }
 }
 
@@ -106,7 +100,8 @@ extension PolishSession {
                 tapScanFailed = true
                 return
             }
-            tapTargets = found
+            allTargets = found
+            tapTargets = scope.targets(in: found)
         }
     }
 
@@ -141,7 +136,9 @@ extension PolishSession {
     private func updateCovers(adding rects: [CGRect], removing ids: [UUID]) {
         guard !rects.isEmpty || !ids.isEmpty else { return }
         let before = doc, removals = Set(ids)
-        doc.marks = doc.marks.filter { !removals.contains($0.id) } + rects.map { cover($0, auto: false) }
+        let keepOpaque = !rects.isEmpty && !ink.redaction.isOpaque
+        doc.marks = doc.marks.filter { !removals.contains($0.id) || (keepOpaque && $0.redaction.isOpaque) }
+            + rects.map { cover($0, auto: false) }
         selection = nil
         commit(before)
     }
@@ -154,7 +151,7 @@ extension PolishSession {
         let bounds = sourceBounds
         let fitted = rects.map { input.previewRect($0).intersection(bounds) }.filter { !$0.isNull && !$0.isEmpty }
         // One cover per place: skip a box inside another found box, or inside a cover you drew yourself.
-        let manual = doc.marks.filter { $0.kind == .redact && !$0.auto }.map(\.rect)
+        let manual = doc.marks.filter { $0.kind == .redact && !$0.auto && $0.redaction.isOpaque }.map(\.rect)
         let needed = PolishVision.distinctCovers(fitted, existing: manual)
         let automatic = needed.map { cover($0, auto: true) }
         doc.marks = automatic + doc.marks.filter { !$0.auto }
@@ -163,11 +160,20 @@ extension PolishSession {
         return fitted.filter { $0.intersects(doc.crop) }.count
     }
 
+    func useInkForEffects() {
+        guard doc.effectCount > 0 else { return }
+        let before = doc
+        doc.replaceEffectsWithInk()
+        setInk(.solid, \.redaction, on: \.redaction, applyToSelection: false)
+        commit(before)
+    }
+
     func undoAutoRedactions() { replaceAutoRedactions([]) }
 
     func cover(_ rect: CGRect, auto: Bool) -> Mark {
         var mask = mark(.redact, at: rect.origin)
         mask.points.append(CGPoint(x: rect.maxX, y: rect.maxY))
+        if auto && !mask.redaction.isOpaque { mask.redaction = .solid }
         mask.auto = auto
         return mask
     }

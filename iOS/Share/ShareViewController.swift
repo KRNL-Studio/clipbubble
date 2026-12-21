@@ -93,30 +93,30 @@ struct ShareCard: View {
         VStack {
             Spacer()
             HStack(spacing: 12) {
+                ClipBadge(size: 38)
                 if state.done {
-                    Image(systemName: state.saved ? "checkmark.circle.fill" : "exclamationmark.circle.fill").font(.title2)
-                        .foregroundStyle(state.saved ? .green : .orange).accessibilityHidden(true)
-                        .symbolEffect(.bounce, value: state.done)
-                        .transition(.scale.combined(with: .opacity))
+                    Image(systemName: state.saved ? "checkmark" : "exclamationmark.triangle").font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(state.saved ? Brand.success : Brand.danger).accessibilityHidden(true)
+                        .transition(.opacity)
                 } else {
                     ProgressView().transition(.opacity)
                 }
-                Text(state.text).font(.body.weight(.medium)).fixedSize(horizontal: false, vertical: true)
+                Text(state.text).font(.read(16)).foregroundStyle(Brand.text).fixedSize(horizontal: false, vertical: true)
                     .contentTransition(.opacity)
                 Spacer(minLength: 0)
                 Button(state.done ? "Done" : "Hide", action: close)
-                    .font(.subheadline.weight(.semibold))
+                    .font(.label(15, relativeTo: .subheadline)).foregroundStyle(Brand.tint)
                     // A full-size target: the card's text can wrap to several lines beside it.
                     .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
                     .disabled(!state.saved && !state.done)
             }
             .padding(.horizontal, 18).padding(.vertical, 12)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(.primary.opacity(0.08), lineWidth: 0.5))
+            .background(Brand.background, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(Brand.hairline, lineWidth: 0.8))
             .shadow(color: .black.opacity(0.14), radius: 18, y: 6)
             .padding(16)
-            .animation(.spring(duration: 0.35, bounce: 0.25), value: state.done)
+            .animation(.easeOut(duration: 0.16), value: state.done)
             .animation(.easeInOut(duration: 0.2), value: state.text)
             .sensoryFeedback(trigger: state.done) { _, done in
                 guard done else { return nil }

@@ -42,7 +42,7 @@ enum Pairing {
             for candidate in found where !previous.contains(candidate) {
                 guard let peer = DirectPeers.peer(id: candidate.id),
                       peer.fingerprint.hasPrefix(candidate.fingerprintPrefix) else { continue }
-                engine.redial(DirectPeers.alias(for: peer.id))
+                engine.discovered(DirectPeers.alias(for: peer.id))
             }
             previous = found
             onChange(found)

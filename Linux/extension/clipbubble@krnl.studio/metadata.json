@@ -4,5 +4,5 @@
   "description": "Lets the ClipBubble app see and set the clipboard, paste, and place its bubble on Wayland.",
   "shell-version": ["48", "49", "50", "51"],
   "version": 1,
-  "url": "https://github.com/rohit3a/clipbubble"
+  "url": "https://github.com/KRNL-Studio/clipbubble"
 }

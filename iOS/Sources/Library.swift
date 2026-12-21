@@ -3,7 +3,9 @@ import SwiftUI
 /// Everything ClipBubble keeps, as a grid by day, with search and filters by type and by device.
 struct LibraryView: View {
     @EnvironmentObject var model: Model
-    @State private var query = ""
+    @Binding var query: String
+    let header: Color
+    let quiet: Color
     @State private var look: Look?
     /// The device an item came from; "" is this iPhone, nil is everywhere.
     @State private var from: String?
@@ -27,8 +29,14 @@ struct LibraryView: View {
     private var isEmpty: Bool { days.isEmpty }
 
     var body: some View {
-        ScrollView {
+        VStack(spacing: 0) {
             filters
+            collection
+        }
+    }
+
+    private var collection: some View {
+        ScrollView {
             if loaded && isEmpty {
                 ContentUnavailableView(!query.isEmpty ? "No matches" : all.isEmpty ? "Nothing copied yet" : "Nothing here",
                                        systemImage: look?.symbol ?? "square.grid.2x2",
@@ -38,15 +46,9 @@ struct LibraryView: View {
                     .transition(.opacity)
             }
             grid
-            if model.locked > 0 {
-                LockedHistory(count: model.locked) { model.paywall = .history }
-                    .padding(.horizontal).padding(.bottom, 24)
-            }
         }
         .background(Brand.background)
-        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search everything")
-        .navigationTitle("Library")
-        .navigationBarTitleDisplayMode(.inline)
+        .scrollDismissesKeyboard(.interactively)
         // One task for both: typing and a burst of arrivals each settle before the history is read again.
         .task(id: "\(model.revision)|\(query)") {
             if loaded {
@@ -59,21 +61,21 @@ struct LibraryView: View {
             model.redialAll()
             await fetch()
         }
-        .onChange(of: look) { withAnimation(.snappy) { regroup() } }
-        .onChange(of: from) { withAnimation(.snappy) { regroup() } }
+        .onChange(of: look) { withAnimation(.easeOut(duration: 0.16)) { regroup() } }
+        .onChange(of: from) { withAnimation(.easeOut(duration: 0.16)) { regroup() } }
         .navigationDestination(item: $viewing) { ClipDetail(clip: $0) }
         .toast(model.line)
     }
 
     /// Reads the history off the main thread, then shows it.
     private func fetch() async {
-        let q = query, since = Tier.sinceHours
+        let q = query
         let (clips, kinds, from) = await Task.detached(priority: .userInitiated) {
-            let clips = DB().clips(limit: 5000, query: q.isEmpty ? nil : q, sinceHours: since, preview: true)
+            let clips = DB().clips(limit: 5000, query: q.isEmpty ? nil : q, preview: true)
             return (clips, Dictionary(grouping: clips, by: \.look).mapValues(\.count), Set(clips.map(\.origin)))
         }.value
         guard !Task.isCancelled, q == query else { return }
-        withAnimation(loaded ? .snappy : nil) {
+        withAnimation(loaded ? .easeOut(duration: 0.16) : nil) {
             all = clips
             counts = kinds
             origins = from
@@ -90,7 +92,7 @@ struct LibraryView: View {
     }
 
     private var grid: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: size.isAccessibilitySize ? 300 : 160), spacing: 10)], spacing: 10, pinnedViews: [.sectionHeaders]) {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: size >= .xxLarge ? 266 : 138), spacing: 10)], spacing: 10, pinnedViews: [.sectionHeaders]) {
             ForEach(days) { d in
                 Section {
                     ForEach(d.clips, id: \.hash) { c in
@@ -101,17 +103,18 @@ struct LibraryView: View {
                         .clipMenu(c) { viewing = c }
                     }
                 } header: {
-                    Text(title(d.day)).font(.headline.weight(.bold)).fontDesign(.rounded)
+                    Text(title(d.day)).font(.label(19, relativeTo: .headline)).tracking(-0.55).foregroundStyle(Brand.text)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.vertical, 8)
+                        .padding(.top, 12).padding(.bottom, 1)
+                        .accessibilityAddTraits(.isHeader)
                         .background(Brand.background)
                 }
             }
         }
-        .padding(.horizontal)
-        .padding(.bottom, 20)
-        .animation(.snappy, value: look)
-        .animation(.snappy, value: from)
+        .padding(.horizontal, 16)
+        .padding(.bottom, 22)
+        .animation(.easeOut(duration: 0.16), value: look)
+        .animation(.easeOut(duration: 0.16), value: from)
     }
 
     /// Devices with something in the library. Names arrive for every device a computer knows, used or not.
@@ -119,50 +122,57 @@ struct LibraryView: View {
         model.devices.filter { origins.contains($0.key) }.sorted { $0.value < $1.value }
     }
 
+    @State private var filterWidth: CGFloat = 0
     private var filters: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                chip("All", symbol: nil, count: all.count, on: look == nil) { withAnimation(.snappy) { look = nil } }
+            HStack(spacing: 1) {
+                chip("All", count: all.count, on: look == nil) { withAnimation(.easeOut(duration: 0.16)) { look = nil } }
                 ForEach(Look.allCases) { l in
-                    chip(l.rawValue, symbol: l.symbol, tint: l.tint, count: counts[l] ?? 0, on: look == l) { withAnimation(.snappy) { look = look == l ? nil : l } }
+                    chip(l.rawValue, count: counts[l] ?? 0, on: look == l) { withAnimation(.easeOut(duration: 0.16)) { look = look == l ? nil : l } }
                 }
-                Menu {
-                    Picker("From", selection: $from) {
-                        Text("Everywhere").tag(String?.none)
-                        Text("This iPhone").tag(String?.some(""))
-                        ForEach(sources, id: \.key) { Text($0.value).tag(String?.some($0.key)) }
+                if !sources.isEmpty || from != nil {
+                    Menu {
+                        Picker("From", selection: $from) {
+                            Text("Everywhere").tag(String?.none)
+                            Text("This iPhone").tag(String?.some(""))
+                            ForEach(sources, id: \.key) { Text($0.value).tag(String?.some($0.key)) }
+                        }
+                    } label: {
+                        Label(from.map { $0.isEmpty ? "This iPhone" : model.devices[$0] ?? "Device" } ?? "From", systemImage: "laptopcomputer.and.iphone")
+                            .font(.label(14, relativeTo: .subheadline))
+                            .frame(minHeight: 44)
+                            .padding(.horizontal, 10)
+                            .foregroundStyle(from == nil ? quiet : K.coral)
                     }
-                } label: {
-                    Label(from.map { $0.isEmpty ? "This iPhone" : model.devices[$0] ?? "Device" } ?? "From", systemImage: "laptopcomputer.and.iphone")
-                        .font(.subheadline.weight(.semibold))
-                        .padding(.horizontal, 13).padding(.vertical, 8)
-                        .background(from == nil ? AnyShapeStyle(Brand.card) : AnyShapeStyle(Brand.sky), in: Capsule())
-                        .overlay(Capsule().strokeBorder(Brand.hairline, lineWidth: from == nil ? 0.5 : 0))
-                        .foregroundStyle(from == nil ? Color.primary : Brand.ink)
                 }
             }
-            .padding(.horizontal)
-            .padding(.vertical, 8)
+            .padding(.horizontal, 14)
+            .frame(minWidth: filterWidth)
         }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { filterWidth = $0 }
+        .scrollBounceBehavior(.basedOnSize)
+        .background(header)
     }
 
-    private func chip(_ title: String, symbol: String?, tint: Color = .primary, count: Int, on: Bool, action: @escaping () -> Void) -> some View {
+    private func chip(_ title: String, count: Int, on: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            HStack(spacing: 5) {
-                if let symbol { Image(systemName: symbol).foregroundStyle(on ? Brand.ink : tint) }
-                Text(title)
-                Text("\(count)").foregroundStyle(on ? Brand.ink.opacity(0.6) : .secondary)
+            HStack(spacing: 4) {
+                Text(title).font(.label(14, relativeTo: .subheadline))
+                if count > 0 {
+                    Text("\(count)").font(.fact(11)).foregroundStyle(on ? Brand.muted : quiet)
+                }
             }
-            .font(.subheadline.weight(.semibold))
-            .padding(.horizontal, 13).padding(.vertical, 8)
+            .lineLimit(1)
+            .foregroundStyle(on ? Brand.text : quiet)
+            .padding(.horizontal, 10)
+            .fixedSize(horizontal: true, vertical: false)
+            .frame(minWidth: 44, maxWidth: .infinity, minHeight: 44)
             .background {
-                // One highlight that slides to the chosen chip.
-                if on { Capsule().fill(Brand.sky).matchedGeometryEffect(id: "chosen", in: chips) }
-                else { Capsule().fill(Brand.card).overlay(Capsule().strokeBorder(Brand.hairline, lineWidth: 0.5)) }
+                if on { JoinedTab(join: 10).fill(Brand.background).matchedGeometryEffect(id: "chosen", in: chips) }
             }
-            .foregroundStyle(on ? Brand.ink : .primary)
+            .contentShape(Rectangle())
         }
-        .buttonStyle(Pressable())
+        .buttonStyle(.plain).accessibilityAddTraits(on ? .isSelected : [])
     }
 
     private func title(_ day: Date) -> String {
@@ -178,45 +188,66 @@ struct LibraryTile: View {
     let device: String?
     @Environment(\.dynamicTypeSize) private var size
 
+    @ScaledMetric(relativeTo: .subheadline) private var height: CGFloat = 112
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Brand.card.frame(height: 140)
-                .overlay(alignment: .topLeading) { content }
-                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Brand.hairline, lineWidth: 0.5))
-            let footer = size.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2)) : AnyLayout(HStackLayout(spacing: 4))
-            footer {
-                HStack(spacing: 4) {
-                    Image(systemName: clip.remote ? "icloud.and.arrow.down" : clip.look.symbol).foregroundStyle(clip.remote ? .teal : clip.look.tint)
-                    Text(device ?? clip.source).lineLimit(1)
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        VStack(alignment: .leading, spacing: 0) {
+            content
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .clipped()
+            HStack(spacing: 5) {
+                Image(systemName: clip.remote ? "arrow.down.circle" : clip.look.symbol)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(clip.look == .link || clip.remote ? Brand.tint : Brand.muted)
+                Text(device ?? (clip.source.isEmpty ? "This iPhone" : clip.source))
+                    .font(.read(12, relativeTo: .caption)).lineLimit(1)
+                Spacer(minLength: 1)
+                if !size.isAccessibilitySize {
+                    Text(clip.created, format: .dateTime.hour().minute())
+                        .font(.read(11, relativeTo: .caption2)).monospacedDigit().fixedSize()
                 }
-                if !size.isAccessibilitySize { Spacer(minLength: 4) }
-                Text(clip.created, format: .dateTime.hour().minute())
             }
-            .font(.caption2.weight(.medium)).foregroundStyle(.secondary)
-            .padding(.horizontal, 4)
+            .foregroundStyle(Brand.muted)
+            .padding(.horizontal, 11).padding(.vertical, 8)
         }
-        .contentShape(Rectangle())
+        .frame(height: height)
+        .background(Brand.card)
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(Brand.hairline, lineWidth: 0.7))
+        .contentShape(shape)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(clip.spoken)
         .accessibilityValue([device ?? clip.source, clip.created.formatted(date: .omitted, time: .shortened)].filter { !$0.isEmpty }.joined(separator: ", "))
+        .accessibilityHint(clip.remote ? "Gets it from the computer" : "Copies it")
     }
 
     @ViewBuilder private var content: some View {
-        if let p = clip.imagePath, !clip.remote {
-            FillThumb(p).frame(maxWidth: .infinity, maxHeight: .infinity)
+        if let path = clip.imagePath, !clip.remote {
+            FillThumb(path)
         } else if clip.look == .file || clip.remote {
-            VStack(spacing: 8) {
-                Image(systemName: clip.remote ? "icloud.and.arrow.down" : "doc.fill").font(.largeTitle).foregroundStyle(clip.remote ? .teal : .orange)
-                Text(clip.names)
-                    .font(.caption).lineLimit(2).multilineTextAlignment(.center)
-            }
-            .padding(10).frame(maxWidth: .infinity, maxHeight: .infinity)
+            Label(clip.names, systemImage: clip.remote ? "arrow.down.circle" : "doc")
+                .font(.read(14, relativeTo: .subheadline)).lineLimit(3)
+                .foregroundStyle(Brand.text).multilineTextAlignment(.leading)
+                .padding(11)
+        } else if let link = clip.webPreview {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(verbatim: link.host)
+                    .font(.label(14, relativeTo: .subheadline)).foregroundStyle(Brand.tint)
+                    .lineLimit(1).truncationMode(.middle).minimumScaleFactor(0.88)
+                if !link.path.isEmpty {
+                    Text(verbatim: link.path)
+                        .font(.read(13, relativeTo: .footnote)).foregroundStyle(Brand.muted)
+                        .lineLimit(2).truncationMode(.middle)
+                }
+            }.multilineTextAlignment(.leading).padding(.horizontal, 11).padding(.top, 10)
         } else {
-            Text(clip.text.trimmingCharacters(in: .whitespacesAndNewlines))
-                .font(.callout.weight(.medium)).lineLimit(6)
-                .foregroundStyle(clip.look == .link ? Brand.tint : .primary)
-                .padding(12)
+            Text(verbatim: clip.text.trimmingCharacters(in: .whitespacesAndNewlines))
+                .font(clip.isCodeSnippet ? .fact(13) : .read(15, relativeTo: .subheadline))
+                .tracking(clip.isCodeSnippet ? 0 : -0.2)
+                .foregroundStyle(Brand.text).lineLimit(3)
+                .multilineTextAlignment(.leading)
+                .padding(.horizontal, 11).padding(.top, 10)
         }
     }
 }

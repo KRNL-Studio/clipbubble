@@ -23,7 +23,7 @@ final class PolishStyleTests: XCTestCase {
         let input = PolishInput(url: URL(fileURLWithPath: "/fixture.png"), preview: preview,
                                 originalSize: CGSize(width: preview.width, height: preview.height))
         let first = PolishSession(input: input, preferences: preferences)
-        XCTAssertEqual(first.doc.style, PolishPreset.gradient.style)
+        XCTAssertEqual(first.doc.style, PolishPreset.clean.style)
 
         let window = try XCTUnwrap(PolishPreset.builtIn.first { $0.name == "Window" })
         first.applyPreset(window)
@@ -117,35 +117,64 @@ final class PolishStyleTests: XCTestCase {
     }
 }
 
-/// The mascot's shading, worked out from its base color: lighter toward the sky highlight, cooler and deeper toward
-/// the periwinkle edge, and the base itself untouched.
-final class MascotToneTests: XCTestCase {
-    private func rgb(_ color: UIColor) -> (CGFloat, CGFloat, CGFloat) {
-        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
-        XCTAssertTrue(color.getRed(&r, green: &g, blue: &b, alpha: &a))
-        return (r, g, b)
+final class ClipIdentityTests: XCTestCase {
+    func testLinkPreviewPreservesDistinctTargetsAndTheOriginalCopy() {
+        func clip(_ text: String) -> Clip {
+            Clip(id: 1, kind: "text", text: text, file: nil, source: "Safari", created: .now)
+        }
+        let url = "https://krnl.studio:8443/print%20workshop?q=ink#proofs"
+        let c = clip(url)
+        XCTAssertEqual(c.webPreview?.host, "krnl.studio:8443")
+        XCTAssertEqual(c.webPreview?.path, "/print%20workshop?q=ink#proofs")
+        XCTAssertEqual(c.text, url)
+        XCTAssertEqual(clip("https://krnl.studio/").webPreview?.path, "")
+        XCTAssertEqual(clip("https://krnl.studio/?p=2").webPreview?.path, "?p=2")
+        XCTAssertNil(clip("See https://krnl.studio").webPreview)
+        XCTAssertNil(clip("https://krnl.studio\nToday").webPreview)
+        XCTAssertTrue(clip("  let preview = history.prefix(3)").isCodeSnippet)
+        XCTAssertFalse(clip("Let me know").isCodeSnippet)
     }
 
-    func testMixingMovesPartWayAndClamps() {
-        let black = UIColor(red: 0, green: 0, blue: 0, alpha: 1), white = UIColor(red: 1, green: 1, blue: 1, alpha: 1)
-        let half = rgb(black.mixed(with: white, by: 0.5))
-        XCTAssertEqual(half.0, 0.5, accuracy: 0.001)
-        XCTAssertEqual(half.2, 0.5, accuracy: 0.001)
-        XCTAssertEqual(rgb(black.mixed(with: white, by: 2)).1, 1, accuracy: 0.001)
-        XCTAssertEqual(rgb(black.mixed(with: white, by: -1)).1, 0, accuracy: 0.001)
+    @MainActor
+    func testLibraryTilesUseMatchingHeightsAndSupportLargeType() throws {
+        func size(_ text: String, _ type: DynamicTypeSize = .large, width: CGFloat = 152) -> CGSize {
+            let clip = Clip(id: 1, kind: "text", text: text, file: nil, source: "Messages", created: .now)
+            let tile = LibraryTile(clip: clip, device: "Studio computer with a long name")
+                .environment(\.dynamicTypeSize, type).frame(width: width)
+            return UIHostingController(rootView: tile).sizeThatFits(in: CGSize(width: width, height: 600))
+        }
+        let short = size("Print workshop")
+        XCTAssertEqual(short.width, 152, accuracy: 0.5)
+        XCTAssertEqual(short.height, 112, accuracy: 0.5)
+        for text in ["https://example.com/" + String(repeating: "long-path/", count: 40),
+                     String(repeating: "multiple lines \n", count: 40), "git status"] {
+            XCTAssertEqual(size(text), short)
+        }
+        XCTAssertGreaterThan(size("Print", .accessibility2, width: 320).height, short.height)
     }
 
-    func testToneLightsAndShadesTheBubble() {
-        let base = UIColor(hex: 0x8EC5FF)
-        let tone = Mascot.Tone(Color(uiColor: base))
-        let (br, bg, bb) = rgb(base)
-        let lit = rgb(UIColor(tone.lit)), shade = rgb(UIColor(tone.shade))
-        let luminance = { (c: (CGFloat, CGFloat, CGFloat)) in 0.2126 * c.0 + 0.7152 * c.1 + 0.0722 * c.2 }
-        XCTAssertGreaterThan(luminance(lit), luminance((br, bg, bb)), "the highlight is lighter than the body")
-        XCTAssertLessThan(luminance(shade), luminance((br, bg, bb)), "the edge is deeper than the body")
-        // Periwinkle: the shade keeps blue dominant and leans away from green, toward violet.
-        XCTAssertGreaterThan(shade.2, shade.0)
-        XCTAssertLessThan(shade.1 - shade.0, bg - br)
+
+    @MainActor
+    func testFontsAndContrastInBothAppearances() throws {
+        XCTAssertNotNil(ClipAssets.printImage?.cgImage)
+        XCTAssertNotNil(ClipAssets.onInk?.cgImage)
+        XCTAssertNotNil(ClipAssets.onPaper?.cgImage)
+        for name in ClipAssets.fonts {
+            XCTAssertNotNil(UIFont(name: name, size: 16), "Missing bundled font \(name)")
+        }
+        for scheme in [UIUserInterfaceStyle.light, .dark] {
+            func luminance(_ color: Color) -> CGFloat {
+                let ui = UIColor(color).resolvedColor(with: UITraitCollection(userInterfaceStyle: scheme))
+                var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+                XCTAssertTrue(ui.getRed(&r, green: &g, blue: &b, alpha: &a))
+                func channel(_ c: CGFloat) -> CGFloat { c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4) }
+                return 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+            }
+            for (foreground, background) in [(Brand.text, Brand.background), (Brand.tint, Brand.background),
+                                             (Brand.muted, Brand.background), (Brand.onSelected, Brand.selected)] {
+                let l = luminance(foreground), r = luminance(background)
+                XCTAssertGreaterThanOrEqual((max(l, r) + 0.05) / (min(l, r) + 0.05), 4.5)
+            }
+        }
     }
 }
-

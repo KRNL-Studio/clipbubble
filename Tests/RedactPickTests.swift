@@ -117,6 +117,9 @@ private func pickCleanTests() {
     check(!RedactPick.clean(lines: [a], faces: [], pictures: [button], size: size).contains { $0.kind == .image },
           "a button that's all label is left to its line")
 
+    let partial = CGRect(x: 108, y: 75, width: 121, height: 86)
+    check(!RedactPick.clean(lines: [a], faces: [], pictures: [partial], size: size).contains { $0.kind == .image },
+          "a loose region through a headline is not offered as a picture")
     let icons = [CGRect(x: 20, y: 300, width: 30, height: 30), CGRect(x: 60, y: 300, width: 30, height: 30)]
     let row = CGRect(x: 10, y: 290, width: 90, height: 50)
     let kept = RedactPick.clean(lines: [], faces: [], islands: icons, pictures: [row], size: size).map(\.rect)
@@ -201,6 +204,33 @@ private func pickModelTests() {
     check(model.doc.marks.isEmpty, "a drag undoes as one step")
     model.redo()
     check(model.doc.marks.count == 2, "and redoes as one step")
+    model.scope = .words
+    check(model.elements?.count == 5, "Words exposes individual words without an Option key")
+    model.scope = .images
+    check(model.elements?.isEmpty == true, "Images excludes text")
+    model.scope = .items
+    check(scans == 1 && model.elements?.count == 2, "switching targets reuses the original scan")
+    model.useInkForEffects()
+    check(model.doc.effectCount == 0 && model.doc.marks.allSatisfy { $0.redaction == .solid },
+          "one action upgrades all visual effects to ink")
+    model.undo()
+    check(model.doc.effectCount == 2, "the upgrade is one undo step")
+    model.doc.marks = []
+    model.ink.redaction = .solid
+    model.pick(at: CGPoint(x: 110, y: 110), word: true)
+    model.ink.redaction = .pixelate
+    model.pick(at: CGPoint(x: 185, y: 110), word: false)
+    check(model.doc.marks.contains { $0.redaction == .solid }, "a larger effect never discards an opaque word cover")
+    model.showPane(.style)
+    check(model.tool == .select && model.pane == .style, "leaving the redaction inspector stops covering items")
+    let previousStyle = PolishPreset.last
+    defer { PolishPreset.last = previousStyle }
+    PolishPreset.last = PolishPreset.gradient.style
+    model.beginRedacting(original: true)
+    model.rememberStyle()
+    check(PolishPreset.last == PolishPreset.gradient.style, "redacting does not reset the regular editor's style")
+    check(model.tool == .pick && model.pane == .redact && model.doc.style.isPlain,
+          "direct redaction opens the original image with manual picking active")
     check(PolishTool.allCases.filter { $0.key == PolishTool.pick.key }.count == 1, "the click-to-redact key is its own")
 }
 

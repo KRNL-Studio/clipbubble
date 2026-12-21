@@ -1,6 +1,5 @@
-"""Bubble mascots, stored like the Mac's, and drawn into small PNGs per mood for the shell extension to show."""
+"""Tile artwork shared with the shell. Keep existing custom art and MCP names."""
 import json
-import math
 import os
 import re
 import shutil
@@ -11,19 +10,8 @@ from .store import DIR, sha
 FOLDER = DIR / "mascots"
 SETTINGS = DIR / "settings.json"
 FRAMES = DIR / "cache" / "mascot"
-SCALE = 2   # drawn at twice the 34 px it shows at, for HiDPI
-
-BUILTINS = [
-    {"id": "blob", "name": "Blob", "kind": "blob", "color": "#8E7CFF"},
-    {"id": "mint", "name": "Mint", "kind": "blob", "color": "#34D399"},
-    {"id": "peach", "name": "Peach", "kind": "blob", "color": "#FF9466"},
-    {"id": "sky", "name": "Sky", "kind": "blob", "color": "#4FC3F7"},
-    {"id": "cat", "name": "Cat", "kind": "emoji", "idle": "🐱", "hover": "😺", "active": "😸"},
-    {"id": "frog", "name": "Frog", "kind": "emoji", "idle": "🐸"},
-    {"id": "ghost", "name": "Ghost", "kind": "emoji", "idle": "👻"},
-    {"id": "robot", "name": "Robot", "kind": "emoji", "idle": "🤖"},
-    {"id": "classic", "name": "Classic icon", "kind": "icon"},
-]
+MARK = Path(__file__).with_name("mark.svg")
+BUILTINS = [{"id": "krnl", "name": "ClipBubble", "kind": "mark"}]
 
 
 class MascotError(Exception):
@@ -52,21 +40,31 @@ def all_():
     return BUILTINS + custom()
 
 
-def active_id():
+def settings():
     try:
-        return json.loads(SETTINGS.read_text()).get("mascot", "blob")
+        values = json.loads(SETTINGS.read_text())
+        return values if isinstance(values, dict) else {}
     except (OSError, ValueError):
-        return "blob"
+        return {}
+
+
+def active_id():
+    mid = settings().get("mascot", "krnl")
+    return mid if mid == "krnl" or any(m.get("id") == mid for m in custom()) else "krnl"
 
 
 def active():
-    a = active_id()
-    return next((m for m in all_() if m["id"] == a), BUILTINS[0])
+    mid = active_id()
+    return next((m for m in all_() if m["id"] == mid), BUILTINS[0])
 
 
 def set_active(mid):
     DIR.mkdir(parents=True, exist_ok=True)
-    SETTINGS.write_text(json.dumps({"mascot": mid}))
+    values = settings()
+    values["mascot"] = mid
+    tmp = SETTINGS.with_suffix(f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(values))
+    tmp.replace(SETTINGS)
 
 
 def path_of(f):
@@ -123,103 +121,19 @@ def remove(mid):
     m = next((m for m in custom() if m["id"] == mid), None)
     if not m:
         return False
+    was_active = active_id() == mid
     files = {mid + ".json"}
     if m.get("kind") == "image":
         files |= {m[k] for k in ("idle", "hover", "active") if m.get(k) and not m[k].startswith("/")}
     for f in files:
         (FOLDER / os.path.basename(f)).unlink(missing_ok=True)
-    if active_id() == mid:
-        set_active("blob")
+    if was_active:
+        set_active("krnl")
     return True
 
 
-# Drawing. Coordinates follow the Mac's 34 pt face, centered at (17, 17).
-
-def _ellipse(cr, cx, cy, w, h):
-    cr.save()
-    cr.translate(cx, cy)
-    cr.scale(w / 2, h / 2)
-    cr.arc(0, 0, 1, 0, 2 * math.pi)
-    cr.restore()
-
-
-def _arc(cr, cx, cy, w, h, up, closed=False):
-    x0, x1 = cx - w / 2, cx + w / 2
-    y0 = cy + h / 2 if up else cy - h / 2
-    ctrl = cy - h / 2 - h if up else cy + h / 2 + h
-    cr.move_to(x0, y0)
-    # The quadratic curve from the Mac, as a cubic.
-    cr.curve_to(x0 + 2 / 3 * (cx - x0), y0 + 2 / 3 * (ctrl - y0), x1 + 2 / 3 * (cx - x1), y0 + 2 / 3 * (ctrl - y0), x1, y0)
-    if closed:
-        cr.close_path()
-
-
-def _blob(cr, rgb, mood):
-    import cairo
-    _ellipse(cr, 17, 17, 33, 30)
-    cr.set_source_rgb(*rgb)
-    cr.fill_preserve()
-    g = cairo.LinearGradient(0, 2, 0, 17)
-    g.add_color_stop_rgba(0, 1, 1, 1, 0.45)
-    g.add_color_stop_rgba(1, 1, 1, 1, 0)
-    cr.set_source(g)
-    cr.fill_preserve()
-    g = cairo.LinearGradient(0, 17, 0, 32)
-    g.add_color_stop_rgba(0, 0, 0, 0, 0)
-    g.add_color_stop_rgba(1, 0, 0, 0, 0.18)
-    cr.set_source(g)
-    cr.fill()
-    cr.set_line_cap(cairo.LINE_CAP_ROUND)
-    for ex in (17 - 6.75, 17 + 6.75):
-        if mood == "active":
-            _arc(cr, ex, 14.5, 6, 3.5, up=True)
-            cr.set_source_rgba(0, 0, 0, 0.8)
-            cr.set_line_width(1.8)
-            cr.stroke()
-            continue
-        sy = 0.12 if mood == "blink" else 1
-        h = 9.5 if mood == "hover" else 8.5
-        cr.save()
-        cr.translate(ex, 14.5)
-        cr.scale(1, sy)
-        cr.new_sub_path()
-        r = 3.25
-        cr.arc(0, -h / 2 + r, r, math.pi, 0)
-        cr.arc(0, h / 2 - r, r, 0, math.pi)
-        cr.close_path()
-        cr.set_source_rgb(1, 1, 1)
-        cr.fill()
-        py = -1 if mood == "hover" else 1
-        cr.arc(0, py, 2, 0, 2 * math.pi)
-        cr.set_source_rgba(0, 0, 0, 0.85)
-        cr.fill()
-        cr.arc(0.8, -1.8 if mood == "hover" else 0.2, 0.7, 0, 2 * math.pi)
-        cr.set_source_rgb(1, 1, 1)
-        cr.fill()
-        cr.restore()
-    for cx in (17 - 10.25, 17 + 10.25):
-        _ellipse(cr, cx, 20.5, 4.5, 3.5)
-        cr.set_source_rgba(1, 0.45, 0.6, 0.55)
-        cr.fill()
-    if mood == "active":
-        _arc(cr, 17, 23.5, 8, 4.5, up=False, closed=True)
-        cr.set_source_rgba(0, 0, 0, 0.75)
-        cr.fill()
-    elif mood == "hover":
-        _ellipse(cr, 17, 23.5, 3.5, 4)
-        cr.set_source_rgba(0, 0, 0, 0.7)
-        cr.fill()
-    else:
-        _arc(cr, 17, 23.5, 6, 2.5, up=False)
-        cr.set_source_rgba(0, 0, 0, 0.7)
-        cr.set_line_width(1.5)
-        cr.stroke()
-
-
 def frames(m=None):
-    """{mood: frame} for the extension: a png path, or "text:" and an emoji, which the shell draws itself (Python
-    can't hand cairo to Pango without python3-gi-cairo). Pngs are named by content, so a changed mascot never shows a
-    stale one."""
+    """File paths or text for the shell. It falls back to idle for static artwork."""
     m = m or active()
     kind = m.get("kind")
     if kind == "image":
@@ -227,23 +141,17 @@ def frames(m=None):
         out = {k: path_of(m[k]) for k in ("idle", "hover", "active") if m.get(k)}
         return out if idle else {}
     if kind == "emoji":
-        return {mood: "text:" + (m.get(mood) or (m.get("hover") if mood == "active" else None) or m.get("idle") or "🙂")
+        return {mood: "text:" + (m.get(mood) or (m.get("hover") if mood == "active" else None) or m.get("idle") or "C")
                 for mood in ("idle", "hover", "active")}
-    if kind != "blob":
-        return {"idle": "text:📋", "hover": "text:📋", "active": "text:✅"}
-    import cairo
-    FRAMES.mkdir(parents=True, exist_ok=True)
-    out = {}
-    for mood in ("idle", "hover", "active", "blink"):
-        key = f"blob-{m.get('color')}-{mood}-v1"
-        path = FRAMES / f"{sha(key)[:16]}.png"
+    if kind == "blob" and hex_rgb(m.get("color")):
+        # Keep the user's custom accent, with the same two paths as the other clients.
+        color = "#" + m["color"].strip().lstrip("#").upper()
+        svg = MARK.read_text().replace("#ED5017", color)
+        FRAMES.mkdir(parents=True, exist_ok=True)
+        path = FRAMES / f"{sha(svg)[:16]}.svg"
         if not path.exists():
-            surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, 34 * SCALE, 34 * SCALE)
-            cr = cairo.Context(surface)
-            cr.scale(SCALE, SCALE)
-            _blob(cr, hex_rgb(m.get("color")) or (0.56, 0.49, 1), mood)
-            tmp = path.with_suffix(".tmp")
-            surface.write_to_png(str(tmp))
-            os.replace(tmp, path)
-        out[mood] = str(path)
-    return out
+            tmp = path.with_suffix(f".{os.getpid()}.tmp")
+            tmp.write_text(svg)
+            tmp.replace(path)
+        return {"idle": str(path)}
+    return {"idle": str(MARK)}

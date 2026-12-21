@@ -485,6 +485,10 @@ final class DirectServer {
             }
             let declined = "Declined on \(server.device.name)."
             guard let handler = server.onPairRequest, !line.eof, line.remainder.isEmpty else { return refuse(declined) }
+            guard DirectPeers.mayLink(peer.id) else {
+                DirectPeers.refusedForLimit(peer.name)
+                return refuse("\(server.device.name) already has a linked device. Manage its links in ClipBubble settings on that computer.")
+            }
             pairing = true
             timeOut(after: 90) { $0.refuse(declined) }
             connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { [weak self] _, _, _, _ in
@@ -507,6 +511,10 @@ final class DirectServer {
         private func approve(_ device: DirectDevice, fingerprint: String) {
             guard let server else { return close() }
             let existing = DirectPeers.peer(id: device.id, defaults: server.defaults)
+            guard existing != nil || DirectPeers.mayLink(device.id) else {
+                DirectPeers.refusedForLimit(device.name)
+                return refuse("\(server.device.name) already has a linked device. Manage its links in ClipBubble settings on that computer.")
+            }
             let known = existing?.fingerprint == fingerprint ? existing : nil
             // The incoming TCP source port belongs to this connection, not to a peer's listener.
             let peer = device.peer(fingerprint: fingerprint, addresses: known?.addresses ?? [], port: known?.port ?? 0)

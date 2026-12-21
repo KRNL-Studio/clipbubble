@@ -95,7 +95,7 @@ sealed record LinkState(string Kind, string Arg = "", double At = 0)
 
 sealed class Engine
 {
-    public const string Version = "2.0.0";
+    public const string Version = "2.1.0";
     public static double Now => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0;
 
     /// Where files from other devices go: Downloads\ClipBubble\<device>. The app sets the real Downloads folder.
@@ -107,6 +107,23 @@ sealed class Engine
     public string Name;
     internal Db db = null!;
     internal readonly List<Session> Sessions = new();
+    bool singlePeer;
+
+    // Existing pairings survive a plan change. The first active peer keeps its connection.
+    public void SetSinglePeer(bool limited) => Post(() =>
+    {
+        if (limited == singlePeer) return;
+        singlePeer = limited;
+        if (limited)
+        {
+            foreach (var session in Sessions.Where(s => s.Peer != null).Skip(1).ToList()) session.Close();
+        }
+        else foreach (var link in links.Values) link.Redial();
+    });
+
+    bool AcceptsPeer(string id) => !singlePeer || Sessions.All(s => s.Peer == null ||
+        string.Equals(s.Peer.Device, id, StringComparison.OrdinalIgnoreCase));
+
     readonly Dictionary<string, HostLink> links = new();
     readonly Dictionary<string, double> sentAt = new();
     readonly HashSet<string> wanted = new();
@@ -358,7 +375,7 @@ sealed class Engine
 
     internal void Begin(Session s)
     {
-        if (Paused && s.Link == null || s.DirectPeer is { } peer && !Trusts(peer)) { s.Close(); return; }
+        if (Paused && s.Link == null || s.DirectPeer is { } peer && (!Trusts(peer) || !AcceptsPeer(peer.Id))) { s.Close(); return; }
         Sessions.Add(s);
         var device = s.DirectPeer == null ? Device : Device.ToLowerInvariant();
         s.Start(new Hello(SyncProto.Version, device, Name, "windows", Version, Now), db.Stamps(includingWaiting: false));
@@ -449,7 +466,7 @@ sealed class Engine
                     s.Close();
                     return;
                 }
-                if (p.Device == Device || s.DirectPeer is { } pinned &&
+                if (p.Device == Device || !AcceptsPeer(p.Device) || s.DirectPeer is { } pinned &&
                     (!string.Equals(p.Device, pinned.Id, StringComparison.OrdinalIgnoreCase) ||
                      string.Equals(p.Device, Device, StringComparison.OrdinalIgnoreCase)))
                 { s.Close(); return; }

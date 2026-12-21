@@ -155,11 +155,12 @@ struct PolishPreset: Codable, Equatable, Identifiable {
     var name: String
     var style: PolishStyle
 
+    static let clean = PolishPreset(name: "Clean", style: PolishStyle(background: .solid(Mark.paperColor), padding: 0.07, radius: 0.018, shadow: 0.35))
     static let gradient = PolishPreset(name: "Gradient", style: PolishStyle(background: .gradient(0), padding: 0.09, radius: 0.022, shadow: 0.55))
 
     static let builtIn: [PolishPreset] = [
         PolishPreset(name: "None", style: PolishStyle(background: .none, padding: 0, radius: 0, shadow: 0, frame: .none, size: .auto)),
-        PolishPreset(name: "Clean", style: PolishStyle(background: .solid(RGBA(hex: 0xF2F2F7)), padding: 0.07, radius: 0.018, shadow: 0.35)),
+        clean,
         gradient,
         PolishPreset(name: "Window", style: PolishStyle(background: .gradient(2), padding: 0.08, radius: 0.02, shadow: 0.6, frame: .light)),
         PolishPreset(name: "Dark", style: PolishStyle(background: .gradient(6), padding: 0.08, radius: 0.02, shadow: 0.7, frame: .dark)),
@@ -178,7 +179,7 @@ struct PolishPreset: Codable, Equatable, Identifiable {
 
     /// The style the editor opens with: the last one used, else the default from Settings.
     static var last: PolishStyle {
-        get { UserDefaults.standard.data(forKey: lastKey).flatMap { try? JSONDecoder().decode(PolishStyle.self, from: $0) } ?? gradient.style }
+        get { UserDefaults.standard.data(forKey: lastKey).flatMap { try? JSONDecoder().decode(PolishStyle.self, from: $0) } ?? clean.style }
         set { UserDefaults.standard.set(try? JSONEncoder().encode(newValue), forKey: lastKey) }
     }
 }
@@ -587,4 +588,26 @@ struct DocHistory {
 
     var canUndo: Bool { !undos.isEmpty }
     var canRedo: Bool { !redos.isEmpty }
+}
+
+extension PolishDoc {
+    /// Exported text should never contain words that were visually obscured, even with a cosmetic effect.
+    var forTextRecognition: Self {
+        var copy = self
+        copy.style = .plain
+        for i in copy.marks.indices where copy.marks[i].kind == .redact {
+            copy.marks[i].redaction = .solid
+            copy.marks[i].color = .black
+        }
+        return copy
+    }
+
+    var effectCount: Int { marks.filter { $0.kind == .redact && !$0.redaction.isOpaque }.count }
+
+    mutating func replaceEffectsWithInk() {
+        for i in marks.indices where marks[i].kind == .redact && !marks[i].redaction.isOpaque {
+            marks[i].redaction = .solid
+            marks[i].color = Mark.inkColor
+        }
+    }
 }

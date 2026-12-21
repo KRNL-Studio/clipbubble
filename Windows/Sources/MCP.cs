@@ -13,11 +13,11 @@ namespace ClipBubble;
 static class Mcp
 {
     const string Instructions =
-        "ClipBubble keeps the user's last 7 days of clipboard history on their PC: text, images, files, screenshots " +
+        "ClipBubble shows the user's available clipboard history on their PC: text, images, files, screenshots " +
         "and downloads, plus everything synced from their other machines (their Mac and others). When they mention something they copied, a screenshot they took, a file they downloaded or " +
         "\"that thing from earlier\", look it up with clipboard_history (use query, kind or source to narrow it) and read " +
         "it in full with clipboard_get, which returns images so you can see them. Use clipboard_set to hand the user " +
-        "something to paste. The mascot_* tools change the little character in their ClipBubble bubble.";
+        "something to paste. The mascot_* tools manage custom tile artwork.";
 
     /// A prompt the user pastes into any agent so it registers this server itself.
     public static string SetupPrompt(string binary)
@@ -33,9 +33,8 @@ Register it with whatever agent you are:
 - Cursor, Claude Desktop, Windsurf or anything with a JSON MCP config: add
   ""clipbubble"": {{ ""command"": ""{json}"", ""args"": [""--mcp""] }} under ""mcpServers""
 
-Then check it works by calling clipboard_history with limit 3 (restart or reload MCP servers first if you need to), " +
-            "and tell me what you found. Tools: clipboard_history, clipboard_get, clipboard_set, mascot_list, mascot_set, " +
-            "mascot_add, mascot_remove.";
+Verify the registration by listing the available tool names. Reload MCP servers if needed. " +
+            "Leave my clipboard and history untouched during setup.";
     }
 
     static Dictionary<string, object> Obj(params (string Key, object Value)[] pairs) => pairs.ToDictionary(p => p.Key, p => p.Value);
@@ -45,7 +44,7 @@ Then check it works by calling clipboard_history with limit 3 (restart or reload
     static readonly object[] Tools =
     {
         Obj(("name", "clipboard_history"),
-            ("description", "List the user's recent clipboard items (last 7 days, newest first): text, images and files copied on this PC, plus screenshots, downloads and everything synced from their other machines. Use limit 1 for the latest copy. Returns ids for clipboard_get."),
+            ("description", "List the user's recent clipboard items (newest first, 24 hours on Free or 7 days on Pro): text, images and files copied on this PC, plus screenshots, downloads and everything synced from their other machines. Use limit 1 for the latest copy. Returns ids for clipboard_get."),
             ("inputSchema", Schema(
                 ("limit", Obj(("type", "integer"), ("description", "Max items, default 20, max 100"))),
                 ("kind", Obj(("type", "string"), ("enum", new[] { "text", "image", "file" }))),
@@ -59,16 +58,15 @@ Then check it works by calling clipboard_history with limit 3 (restart or reload
             ("description", "Put content on the user's clipboard so they can paste it: either new text, or an existing history item by id."),
             ("inputSchema", Schema(("text", Str()), ("id", Obj(("type", "integer")))))),
         Obj(("name", "mascot_list"),
-            ("description", "List the mascots available for the user's ClipBubble bubble (built-in and custom) and which one is active."),
+            ("description", "List the tile designs and which one is active."),
             ("inputSchema", Schema())),
         Obj(("name", "mascot_set"),
-            ("description", "Switch the bubble's mascot by id (from mascot_list). The bubble updates live."),
+            ("description", "Switch the tile by id from mascot_list. Use krnl to restore the default."),
             ("inputSchema", With(Schema(("id", Str())), "required", new[] { "id" }))),
         Obj(("name", "mascot_add"),
             ("description",
-                "Create a custom mascot for the bubble and (by default) switch to it. It shows at about 34px inside a dark " +
-                "circle; it tilts when hovered, squishes when clicked and hops when something is copied. Three kinds: " +
-                "\"blob\" = the built-in creature recolored (pass color as hex); \"emoji\" = idle/hover/active are emoji; " +
+                "Create optional artwork for the square tile and switch to it by default. The legacy " +
+                "\"blob\" kind sets a custom accent (hex color). \"emoji\" shows idle/hover/active emoji. " +
                 "\"image\" = idle/hover/active are file paths (PNG, GIF, JPG, SVG) or inline SVG markup. For images use a " +
                 "square canvas with a transparent background; animated GIFs play only while hovered or clicked. " +
                 "hover and active fall back to idle."),
@@ -170,13 +168,13 @@ Then check it works by calling clipboard_history with limit 3 (restart or reload
             case "clipboard_history":
                 Prefs.Reload();
                 var clips = db.Clips(limit: (int)Math.Max(1, Math.Min(Int(a.GetValueOrDefault("limit")) ?? 20, 100)), kind: Store.ParseKind(S("kind")),
-                                     source: S("source"), query: S("query"), sinceHours: Number(a.GetValueOrDefault("since_hours")));
+                                     source: S("source"), query: S("query"), sinceHours: Tier.HistoryHours(Number(a.GetValueOrDefault("since_hours"))));
                 if (clips.Count == 0) return Text("No clipboard items match.");
                 return Text(string.Join("\n\n", clips.Select(c => Header(c) + "\n" + (c.Kind == ClipKind.Image ? c.File ?? "" : Prefix(c.Text, 300)))));
             case "clipboard_get":
             {
                 Prefs.Reload();
-                if (Int(a.GetValueOrDefault("id")) is not { } id || db.Clip(id) is not { } c) return Text("No item with that id.", error: true);
+                if (Int(a.GetValueOrDefault("id")) is not { } id || db.Clip(id) is not { } c || c.Created.ToUniversalTime() < DateTime.UtcNow.AddHours(-Tier.HistoryHours())) return Text("No item with that id.", error: true);
                 // Very long text is cut so one item can't flood the agent's context.
                 const int limit = 200_000;
                 var body = c.Kind == ClipKind.Image ? c.File ?? ""
@@ -189,7 +187,7 @@ Then check it works by calling clipboard_history with limit 3 (restart or reload
             {
                 Prefs.Reload();
                 if (S("text") is { } t) { Board.WriteText(t); return Text("Copied text to the clipboard."); }
-                if (Int(a.GetValueOrDefault("id")) is not { } id || db.Clip(id) is not { } c) return Text("Pass text or a valid id.", error: true);
+                if (Int(a.GetValueOrDefault("id")) is not { } id || db.Clip(id) is not { } c || c.Created.ToUniversalTime() < DateTime.UtcNow.AddHours(-Tier.HistoryHours())) return Text("Pass text or a valid id.", error: true);
                 if (c.Remote) return Text($"Item #{id} is still on another machine. Get it in ClipBubble first.", error: true);
                 return Board.Write(c) is { } why ? Text($"Couldn't copy item #{id}. {why}", error: true) : Text($"Copied item #{id} to the clipboard.");
             }

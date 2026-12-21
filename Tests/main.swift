@@ -27,6 +27,7 @@ if CommandLine.arguments.contains("--write-fixtures") {
 if ProcessInfo.processInfo.environment["CLIPBUBBLE_CHILD"] == "direct" { runDirectChild() }
 if child { runChild() }
 
+Tier.set(true) // Plan-specific cases run in proTests().
 syncTests()
 storeTests()
 linkTests()
@@ -53,6 +54,7 @@ guiInstanceLockTests()
 folderWatcherTests()
 screencaptureTests()
 onboardingTests()
+proTests()
 // The quit checks permanently close this process's handoffs.
 do { try editorHandoffQuit() }
 catch { check(false, "handoff quit fixtures: \(error)") }

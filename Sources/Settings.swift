@@ -33,15 +33,15 @@ struct SyncSettings: View {
                     adding = false
                     relink = nil
                     peers = Peers.all
-                    if start { enabled.insert(peer.alias); SyncEngine.shared.setHost(peer.alias, on: true) }
-                    SyncEngine.shared.redial(peer.alias)
+                    if start { enabled.insert(peer.alias); SyncEngine.shared.enableOrRetry(peer.alias) }
+                    else { SyncEngine.shared.redial(peer.alias) }
                 }
                 .padding(.leading, 34).padding(.bottom, 6)
             }
             ForEach(hosts, id: \.self) { host in hostRow(host) }
             if hosts.isEmpty {
                 Text("Computers you add show up here, along with any hosts in ~/.ssh/config.")
-                    .font(.system(size: 11)).foregroundStyle(.tertiary)
+                    .font(.read(12)).foregroundStyle(.secondary)
             }
             Text("This Mac shows up as \(SyncEngine.shared.name). Files up to 25 MB move on their own. Password-manager copies never leave this Mac.")
                 .font(.system(size: 10.5)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true).padding(.top, 2)
@@ -75,7 +75,7 @@ struct SyncSettings: View {
                             .font(.system(size: 11)).foregroundStyle(.secondary)
                         }
                     } else if let peer {
-                        Text("Off. Connects as \(peer.user)@\(peer.host)").font(.system(size: 11)).foregroundStyle(.tertiary)
+                        Text("Off. Connects as \(peer.user)@\(peer.host)").font(.read(12)).foregroundStyle(.secondary)
                     }
                     if let note = setup[host] {
                         Text(note).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -84,6 +84,8 @@ struct SyncSettings: View {
                 Spacer(minLength: 8)
                 if enabled.contains(host), !model.syncPaused { action(host, peer: peer, state: model.links[host]) }
                 Toggle("", isOn: Binding(get: { enabled.contains(host) }, set: { on in
+                    // A host from ~/.ssh/config counts as a linked device once it's on.
+                    if on, peer == nil, !Tier.mayLink(LinkedDevices.ssh(host)) { return MainMenu.openPage(.pro) }
                     if on { enabled.insert(host) } else { enabled.remove(host) }
                     SyncEngine.shared.setHost(host, on: on)
                 }))
@@ -197,6 +199,12 @@ struct AddComputer: View {
     }
 
     private func link() {
+        // Free links one device. Linking the same computer again is fine.
+        let same = Peers.all.contains { $0.host.caseInsensitiveCompare(LinkClient.target(address: address, code: code)?.hosts.first ?? "") == .orderedSame }
+        if relinking == nil, !same, !Tier.mayLinkAnother {
+            error = "Free ClipBubble links one device. Unlink the one you have, or get ClipBubble Pro to link them all."
+            return MainMenu.openPage(.pro)
+        }
         busy = true
         error = nil
         Task { @MainActor in
@@ -331,6 +339,10 @@ struct PhonePairing: View {
         s.onReady = { qr = PairingServer.qr($0); note = "Scan with the iPhone's Camera, or in ClipBubble on the iPhone. Same Wi-Fi as this Mac." }
         s.onPaired = { name in qr = nil; server = nil; phones = AuthorizedKeys.phones(); confirm(name) }
         s.onGaveUp = { qr = nil; server = nil; note = "Too many wrong codes. Choose Link iPhone (SSH)… for a new code." }
+        s.onLimit = {
+            note = "Free ClipBubble links one device, so that one wasn't added. Unlink the one you have, or get ClipBubble Pro."
+            MainMenu.openPage(.pro)
+        }
         server = s
         s.start()
     }
@@ -366,72 +378,71 @@ struct PhonePairing: View {
 /// card a step above the window, rather than sinking it into a darker well as controlBackgroundColor does.
 enum Surface {
     static let card = Color(nsColor: NSColor(name: "ClipBubbleCard") { appearance in
-        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? NSColor(white: 1, alpha: 0.055) : .controlBackgroundColor
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? NSColor(K.hover) : NSColor(K.white)
     })
 }
 
-/// A page in the ClipBubble window: a big title and a line on what it's for, then its cards.
 struct SettingsPage<Content: View>: View {
     let page: AppPage
     @ViewBuilder let content: () -> Content
+    @AppStorage(ClipAppearance.key) private var look = ClipAppearance.mixed
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                HStack(spacing: 12) {
-                    SettingIcon(symbol: page.symbol, tint: page.tint, size: 34)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(page.title).font(.system(size: 22, weight: .bold))
-                        Text(page.blurb).font(.system(size: 12.5)).foregroundStyle(.secondary)
-                    }
+            VStack(alignment: .leading, spacing: 23) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(page.title).font(.label(30)).tracking(-1.25).accessibilityAddTraits(.isHeader)
+                    Text(page.blurb).font(.read(14)).foregroundStyle(look.muted)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .padding(.bottom, 4)
                 content()
             }
-            .frame(maxWidth: 640, alignment: .leading)
-            .padding(.horizontal, 28).padding(.top, 34).padding(.bottom, 28)
+            .frame(maxWidth: 670, alignment: .leading)
+            .padding(.horizontal, 28).padding(.top, 27).padding(.bottom, 30)
             .frame(maxWidth: .infinity)
         }
+        .buttonStyle(ClipButton())
         .scrollIndicators(.automatic)
     }
 }
 
-/// A rounded group of settings with an optional heading and note, like a section in System Settings.
 struct SettingsCard<Content: View>: View {
     var title: String? = nil
     var footer: String? = nil
     @ViewBuilder let content: () -> Content
+    @AppStorage(ClipAppearance.key) private var look = ClipAppearance.mixed
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             if let title {
-                Text(title).font(.system(size: 12, weight: .semibold)).foregroundStyle(.secondary).padding(.leading, 4)
+                Text(title.uppercased()).font(.fact()).tracking(0.55).foregroundStyle(look.muted)
+                    .accessibilityAddTraits(.isHeader)
             }
-            VStack(alignment: .leading, spacing: 2) { content() }
-                .padding(.horizontal, 14).padding(.vertical, 8)
+            Rectangle().fill(look.line).frame(height: 1)
+            VStack(alignment: .leading, spacing: 1) { content() }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Surface.card))
-                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color(nsColor: .separatorColor).opacity(0.6)))
             if let footer {
-                Text(footer).font(.system(size: 11)).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 4)
+                Text(footer).font(.read(12)).foregroundStyle(look.muted)
+                    .fixedSize(horizontal: false, vertical: true).lineSpacing(2)
             }
         }
     }
 }
 
-/// A white symbol on a colored rounded square.
 struct SettingIcon: View {
     let symbol: String
     let tint: Color
     var size: CGFloat = 22
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        Image(systemName: symbol).font(.system(size: size * 0.5, weight: .semibold)).foregroundStyle(.white)
+        let normal = scheme == .dark ? K.ash : K.muted
+        let accent = tint == .red ? (scheme == .dark ? K.scarlet : K.danger)
+            : (tint == .orange ? (scheme == .dark ? K.coral : K.focus) : normal)
+        Image(systemName: symbol).font(.system(size: size * 0.64, weight: .medium))
+            .foregroundStyle(accent)
             .frame(width: size, height: size)
-            .background(RoundedRectangle(cornerRadius: size * 0.27, style: .continuous)
-                .fill(LinearGradient(colors: [tint.opacity(0.85), tint], startPoint: .top, endPoint: .bottom)))
+            .accessibilityHidden(true)
     }
 }
 
@@ -447,9 +458,9 @@ struct SettingRow<Trailing: View>: View {
         HStack(spacing: 12) {
             SettingIcon(symbol: icon, tint: tint)
             VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.system(size: 13, weight: .medium))
+                Text(title).font(.label(14))
                 if let detail {
-                    Text(detail).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Text(detail).font(.read(12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }
             Spacer(minLength: 12)
@@ -468,7 +479,7 @@ struct ToggleRow: View {
 
     var body: some View {
         SettingRow(icon: icon, tint: tint, title: title, detail: detail) {
-            Toggle("", isOn: $isOn).toggleStyle(.switch).controlSize(.small).labelsHidden()
+            Toggle(title, isOn: $isOn).toggleStyle(.switch).controlSize(.small).labelsHidden()
         }
     }
 }
@@ -489,7 +500,7 @@ struct PermissionRow<Extra: View>: View {
         HStack(alignment: .top, spacing: 12) {
             SettingIcon(symbol: icon, tint: tint).padding(.top, 1)
             VStack(alignment: .leading, spacing: 3) {
-                Text(title).font(.system(size: 13, weight: .medium))
+                Text(title).font(.label(14))
                 if let folder {
                     Text((folder.path as NSString).abbreviatingWithTildeInPath)
                         .font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
@@ -511,7 +522,7 @@ struct PermissionRow<Extra: View>: View {
                 extra()
             }
             Spacer(minLength: 12)
-            Toggle("", isOn: $isOn).toggleStyle(.switch).controlSize(.small).labelsHidden()
+            Toggle(title, isOn: $isOn).toggleStyle(.switch).controlSize(.small).labelsHidden()
         }
         .padding(.vertical, 6)
     }
@@ -590,16 +601,16 @@ struct GeneralPage: View {
 
     var body: some View {
         SettingsPage(page: .general) {
-            SettingsCard(title: "Bubble") {
-                ToggleRow(icon: "eye.slash", tint: .indigo, title: "Hide bubble until needed",
+            SettingsCard(title: "Floating tile") {
+                ToggleRow(icon: "eye.slash", tint: .indigo, title: "Hide tile until needed",
                           detail: "Shows up when you copy something or press \(model.bubbleShortcut.label).", isOn: $model.hideBubble)
                 if model.hideBubble {
                     RowDivider()
-                    SettingRow(icon: "keyboard", tint: .indigo, title: "Show or hide bubble", detail: model.shortcutNote) { ShortcutBox(model: model) }
+                    SettingRow(icon: "keyboard", tint: .indigo, title: "Show or hide tile", detail: model.shortcutNote) { ShortcutBox(model: model) }
                 }
                 RowDivider()
                 SettingRow(icon: "command", tint: .indigo, title: "Open your history", detail: "Anywhere, then type to search and press ↩ to paste.") {
-                    Text(Shortcut.panel.label).font(.system(size: 12, weight: .semibold, design: .rounded)).foregroundStyle(.secondary)
+                    Text(Shortcut.panel.label).font(.fact(12)).foregroundStyle(.secondary)
                         .padding(.horizontal, 8).padding(.vertical, 3)
                         .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.primary.opacity(0.07)))
                 }
@@ -713,9 +724,9 @@ struct ScreenshotsPage: View {
                 ToggleRow(icon: "doc.on.clipboard", tint: .pink, title: "Also copy new ones to the clipboard",
                           detail: "Ready to paste the moment you take one.", isOn: $copyShots)
             }
-            SettingsCard(title: "Polish", footer: "Polish copies an image using your starting style and export scale. Choose Edit to mark it up or hide private details in the editor.") {
-                ToggleRow(icon: "sparkles", tint: .purple, title: "Offer to polish new screenshots",
-                          detail: "A card with Polish and Copy slides out by the bubble for a few seconds.", isOn: $polishCard)
+            SettingsCard(title: "Polish", footer: "Choose Redact to hide details on the original image. Polish applies your starting style and copies the result.") {
+                ToggleRow(icon: "sparkles", tint: .purple, title: "Show screenshot actions",
+                          detail: "Redact, polish or copy from a preview beside the tile.", isOn: $polishCard)
                 RowDivider()
                 ToggleRow(icon: "photo.on.rectangle", tint: .purple, title: "Replace macOS screenshot preview",
                           detail: "Turns off the floating thumbnail so ClipBubble’s preview appears right away.",
@@ -740,10 +751,10 @@ struct ScreenshotsPage: View {
                 }
                 RowDivider()
                 ToggleRow(icon: "arrow.down.right.and.arrow.up.left", tint: .gray, title: "Export at 1×",
-                          detail: "Half the pixels of a Retina screenshot: smaller files that upload faster, a little softer up close.", isOn: $export1x)
+                          detail: "Halves the width and height of a Retina screenshot for a smaller file.", isOn: $export1x)
             }
             if model.showsScreenshotThumbnail {
-                SettingsCard(footer: "macOS waits for the floating thumbnail to close before saving the screenshot. Preview replacement requires Save every screenshot and Offer to polish new screenshots.") {
+                SettingsCard(footer: "macOS waits for the floating thumbnail to close before saving the screenshot. Preview replacement requires Save every screenshot and Show screenshot actions.") {
                     SettingRow(icon: "timer", tint: .yellow, title: "Screenshots arrive a few seconds late") {
                         HStack {
                             if Prefs.on("screenshots") && polishCard {
@@ -886,6 +897,7 @@ struct DevicesPage: View {
     @ObservedObject var model: Model
     @ObservedObject private var health = LinkHealth.shared
     @EnvironmentObject private var nav: AppNav
+    @ObservedObject private var pro = ProStore.shared
     @State private var advanced = false
     @State private var pairing: NearbyPairing?
     @State private var pairingTask: Task<Void, Never>?
@@ -925,6 +937,15 @@ struct DevicesPage: View {
                 ForEach(model.directPeers) { peer in linkedRow(peer) }
                 if !model.syncPaused, model.directPeers.contains(where: { !model.isDirectConnected($0) }) {
                     note("Devices sync when both are on the same Wi-Fi.").padding(.vertical, 4)
+                }
+                if !pro.isPro, !Tier.mayLinkAnother {
+                    HStack(spacing: 8) {
+                        Image(systemName: "lock.fill").font(.system(size: 10)).foregroundStyle(.secondary)
+                        note("Free ClipBubble links one device. To link a different one, unlink this one first.")
+                        Spacer(minLength: 8)
+                        Button("ClipBubble Pro") { MainMenu.openPage(.pro) }.buttonStyle(.link).font(.system(size: 11.5))
+                    }
+                    .padding(.vertical, 4)
                 }
                 Divider().padding(.vertical, 5)
                 Toggle("Pause sync", isOn: Binding(get: { model.syncPaused }, set: {
@@ -1071,6 +1092,7 @@ struct DevicesPage: View {
     }
 
     private func pairNearby(_ peer: DiscoveredPeer) {
+        guard Tier.mayLink(LinkedDevices.direct(peer.id)) else { return MainMenu.openPage(.pro) }
         let attempt = NearbyPairing(peer: peer)
         pairing = attempt
         pairingError = nil
@@ -1149,41 +1171,83 @@ struct DevicesPage: View {
     }
 }
 
-struct MascotPage: View {
+struct AppearancePage: View {
     @ObservedObject var model: Model
+    @AppStorage(ClipAppearance.key) private var look = ClipAppearance.mixed
 
     var body: some View {
-        SettingsPage(page: .mascot) {
-            SettingsCard(title: "Pick one", footer: "Agents connected through MCP can design new ones for you too.") {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 72), spacing: 12)], alignment: .leading, spacing: 12) {
-                    ForEach(model.mascots) { m in
-                        MascotTile(mascot: m, on: m.id == model.mascot.id) {
-                            guard m.id != model.mascot.id else { return }
-                            Mascots.setActive(m.id)
-                            model.loadMascots()
+        SettingsPage(page: .appearance) {
+            HStack(spacing: 12) {
+                ForEach(ClipAppearance.allCases, id: \.self) { theme in
+                    Button { look = theme } label: {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(spacing: 0) {
+                                VStack(alignment: .leading, spacing: 5) {
+                                    ClipMark(size: 18, paper: theme.frameText)
+                                    JoinedRow(join: 4, radius: 3).fill(theme.page).frame(height: 12)
+                                    Rectangle().fill(theme.quiet).frame(width: 20, height: 2)
+                                }.padding(.leading, 7)
+                                VStack(alignment: .leading, spacing: 5) {
+                                    RoundedRectangle(cornerRadius: 1).fill(theme.text).frame(width: 32, height: 5)
+                                    Rectangle().fill(theme.muted).frame(height: 2)
+                                    Rectangle().fill(theme.muted).frame(width: 26, height: 2)
+                                }
+                                .padding(9).frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
+                                .background(theme.page, in: RoundedRectangle(cornerRadius: 5))
+                                .padding(7).padding(.leading, -7)
+                            }
+                            .background(theme.frame, in: RoundedRectangle(cornerRadius: 8))
+                            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(theme.divider))
+                            HStack {
+                                Text(theme.rawValue).font(.label(13))
+                                Spacer()
+                                if look == theme { Image(systemName: "checkmark").foregroundStyle(look.tint) }
+                            }
                         }
+                        .padding(8)
+                        .background(look.text.opacity(0.035), in: RoundedRectangle(cornerRadius: 11))
+                        .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(look == theme ? look.tint : look.line,
+                                                                                  lineWidth: look == theme ? 1.5 : 1))
+                        .contentShape(Rectangle())
                     }
-                    Button(action: addMascot) {
-                        VStack(spacing: 6) {
-                            Image(systemName: "plus").font(.system(size: 18, weight: .semibold)).foregroundStyle(.secondary)
-                                .frame(width: 60, height: 60)
-                                .overlay(Circle().strokeBorder(Color.primary.opacity(0.25), style: StrokeStyle(lineWidth: 1, dash: [4, 4])))
-                            Text("Add your own").font(.system(size: 11)).foregroundStyle(.secondary)
-                        }
-                        .frame(width: 72).contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain).help("A PNG, GIF or SVG")
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(theme.rawValue)
+                    .accessibilityAddTraits(look == theme ? .isSelected : [])
                 }
-                .padding(.vertical, 8)
+            }
+            SettingsCard(title: "Floating tile") {
+                ToggleRow(icon: "rectangle.stack", title: "Preview on hover",
+                          detail: "Show the last three items when the pointer rests on the tile.", isOn: $model.previewOnHover)
+                RowDivider()
+                ToggleRow(icon: "number", title: "Show new item count",
+                          detail: "Clear the count when you open the panel or the preview.", isOn: $model.showCount)
+            }
+            SettingsCard(title: "Tile artwork") {
+                HStack(spacing: 12) {
+                    TileArtwork(mark: model.mascot).frame(width: PanelMetrics.tile, height: PanelMetrics.tile)
+                        .background(K.frame, in: RoundedRectangle(cornerRadius: 11))
+                    if model.mascots.count > 1 {
+                        Picker("Design", selection: Binding(get: { model.mascot.id }, set: {
+                            Mascots.setActive($0)
+                            model.loadMascots()
+                        })) {
+                            ForEach(model.mascots) { mark in Text(mark.name).tag(mark.id) }
+                        }
+                        .labelsHidden().frame(maxWidth: 180)
+                    } else {
+                        Text("ClipBubble").font(.label(14))
+                    }
+                    Spacer()
+                    Button("Choose image…", action: addMascot)
+                }.padding(.vertical, 7)
             }
         }
     }
 
-    /// Picks an image or GIF and makes it the mascot.
     private func addMascot() {
         let open = NSOpenPanel()
         open.allowedContentTypes = [.png, .gif, .jpeg, .svg, .heic, .webP]
-        open.message = "Pick an image or GIF for your mascot. Square with a transparent background looks best."
+        open.message = "Choose a square image for the floating tile. Transparent backgrounds work best."
         Dialogs.open(open) { url in
             do {
                 let m = try Mascots.add(name: url.deletingPathExtension().lastPathComponent, kind: "image", states: ["idle": url.path])
@@ -1193,47 +1257,6 @@ struct MascotPage: View {
                 Dialogs.show(error)
             }
         }
-    }
-}
-
-/// One mascot to pick: it perks up under the pointer, and hops when chosen.
-private struct MascotTile: View {
-    let mascot: Mascot
-    let on: Bool
-    let pick: () -> Void
-    @State private var hover = false
-    @State private var picks = 0
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        Button {
-            picks += 1
-            pick()
-        } label: {
-            VStack(spacing: 6) {
-                ZStack {
-                    Circle().fill(Color(white: 0.09))
-                    MascotView(mascot: mascot, hover: hover, pressed: false, happy: false,
-                               hoverTicks: 0, happyTicks: picks)
-                        .scaleEffect(1.05)
-                }
-                .frame(width: 60, height: 60)
-                .overlay(Circle().strokeBorder(on ? Color.accentColor : Color.primary.opacity(hover ? 0.3 : 0.12),
-                                               lineWidth: on ? 2.5 : 1))
-                .scaleEffect(hover && !on && !reduceMotion ? 1.04 : 1)
-                Text(mascot.name).font(.system(size: 11, weight: on ? .semibold : .regular))
-                    .foregroundStyle(on ? .primary : .secondary).lineLimit(1)
-            }
-            .frame(width: 72)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .animation(Motion.touch, value: hover)
-        .animation(Motion.touch, value: on)
-        .onHover { hover = $0 }
-        .help(mascot.name)
-        .accessibilityLabel(mascot.name)
-        .accessibilityAddTraits(on ? .isSelected : [])
     }
 }
 
@@ -1252,7 +1275,7 @@ struct AgentsPage: View {
         SettingsPage(page: .agents) {
             SettingsCard(footer: "Paste it into Claude Code, Codex, Cursor or another agent, and it connects itself.") {
                 SettingRow(icon: "sparkles", tint: .purple, title: "Connect an agent",
-                           detail: "Agents can search your history, see your screenshots, put things on your clipboard and design mascots.") {
+                           detail: "Agents can search your history, see your screenshots, copy items and change your tile artwork.") {
                     Button {
                         Board.writeText(MCP.setupPrompt(binary: command), transient: true)
                         copied = true
@@ -1288,12 +1311,13 @@ struct AgentsPage: View {
 struct AboutPage: View {
     var body: some View {
         SettingsPage(page: .about) {
+            PrintStrip(height: 122, caption: "KRNL   /   CLIPBUBBLE")
             SettingsCard {
                 HStack(spacing: 16) {
-                    Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 64, height: 64)
+                    ClipBadge(size: 56)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("ClipBubble").font(.system(size: 17, weight: .semibold))
-                        Text("Version \(Updater.current)").font(.system(size: 12)).foregroundStyle(.secondary)
+                        Text("ClipBubble").font(.label(19)).tracking(-0.55)
+                        Text("Version \(Updater.current)").font(.fact(12)).foregroundStyle(.secondary)
                         Text("Your clipboard history on every computer and your iPhone, with no account and no cloud.")
                             .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }

@@ -168,6 +168,16 @@ class DB:
             _notify([hash])
 
     def clips(self, limit=300, kind=None, source=None, query=None, since_hours=None):
+        tail, args = self._filter(kind, source, query, since_hours)
+        return self._select(tail + " ORDER BY created DESC LIMIT ?", args + [limit])
+
+    def count_older(self, hours, kind=None, source=None, query=None):
+        """How many items matching these filters are kept from before the last `hours`: what free ClipBubble hides."""
+        tail, args = self._filter(kind, source, query)
+        return self.c.execute("SELECT count(*) FROM clips " + tail + " AND created < ?",
+                              args + [time.time() - hours * 3600]).fetchone()[0]
+
+    def _filter(self, kind, source, query, since_hours=None):
         tail = "WHERE created >= ?"
         args = [time.time() - (since_hours * 3600 if since_hours else RETENTION)]
         if kind == "image":
@@ -182,9 +192,7 @@ class DB:
             q = "%" + query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
             tail += " AND (text LIKE ? ESCAPE '\\' OR source LIKE ? ESCAPE '\\')"
             args += [q, q]
-        tail += Prefs.hidden_sql() + " ORDER BY created DESC LIMIT ?"
-        args.append(limit)
-        return self._select(tail, args)
+        return tail + Prefs.hidden_sql(), args
 
     def clip(self, id=None, hash=None):
         if hash is not None:

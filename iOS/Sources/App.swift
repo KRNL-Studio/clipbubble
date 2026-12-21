@@ -8,7 +8,7 @@ import VisionKit
 @main
 struct ClipBubbleApp: App {
     @StateObject private var model = Model()
-    @AppStorage("appearance") private var appearance = Appearance.system
+    @AppStorage("appearance") private var appearance = Appearance.mixed
     @Environment(\.scenePhase) private var phase
 
     init() { Brand.styleBars() }
@@ -19,7 +19,7 @@ struct ClipBubbleApp: App {
                 .tint(Brand.tint)
                 .fullScreenCover(item: $model.polishing) { image in
                     PolishEditor(url: image.url, preferences: PolishPreferences(defaults: Platform.defaults),
-                                 saveToHistory: model.savePolishedImage)
+                                 redactOnOpen: image.redact, saveToHistory: { await model.savePolishedImage($0, for: image) })
                         .tint(Brand.tint)
                 }
                 .onOpenURL { model.open($0) }
@@ -42,12 +42,12 @@ struct ClipBubbleApp: App {
 }
 
 enum Appearance: String, CaseIterable {
-    case system = "System", light = "Light", dark = "Dark"
+    case mixed = "Mixed", system = "System", light = "Light", dark = "Dark"
 
     var style: UIUserInterfaceStyle {
         switch self {
         case .system: return .unspecified
-        case .light: return .light
+        case .mixed, .light: return .light
         case .dark: return .dark
         }
     }
@@ -109,7 +109,8 @@ final class Model: ObservableObject {
     /// Computers that won't sync until you do something, for the banner in Recent.
     @Published private(set) var troubles: [LinkTrouble] = []
     @Published var devices: [String: String] = [:]
-    @Published var query = "" { didSet { reload() } }
+    @Published var query = "" { didSet { if oldValue != query { search() } } }
+    private var pendingSearch: Task<Void, Never>?
     @Published private(set) var transfers: [String: Transfer] = [:]
     @Published private var toast: Line?
     @Published var showingLinkSheet = false { didSet { updateDiscovery() } }
@@ -117,10 +118,6 @@ final class Model: ObservableObject {
     @Published var quickPolishing = false
     @Published private(set) var nearby: [DiscoveredPeer] = []
     @Published private(set) var verification: Verification?
-    /// The upgrade screen, when something free ClipBubble doesn't do was asked for.
-    @Published var paywall: Pro.Reason?
-    /// Kept items older than free ClipBubble shows.
-    @Published private(set) var locked = 0
     @Published private var pairingTask: Task<Void, Never>?
     var linking: Bool { pairingTask != nil }
 
@@ -144,13 +141,12 @@ final class Model: ObservableObject {
     private let db = DB()
     private var toastTask: Task<Void, Never>?
     private var shareObserver: NSObjectProtocol?
-    private var proObserver: AnyCancellable?
 
     init() {
-        proObserver = Pro.shared.$unlocked.removeDuplicates().dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in
-            withAnimation(.snappy) { self?.reload() }
-        }
         #if DEBUG
+        #if targetEnvironment(simulator)
+        if Platform.reviewFixtures { PreviewClips.add(to: db) }
+        #endif
         // `-demo YES` (debug builds only): a linked Mac, Windows PC and Linux computer, and more nearby, without any
         // computers, for App Store screenshots.
         if UserDefaults.standard.bool(forKey: "demo") {
@@ -173,7 +169,13 @@ final class Model: ObservableObject {
         }
         let engine = SyncEngine.shared
         engine.onReceived = { [weak self] in self?.reloadSoon() }
-        engine.onStatus = { [weak self] in self?.statuses = engine.statuses; self?.findTrouble(); self?.reloadSoon() }
+        engine.onStatus = { [weak self] in
+            guard let self, statuses != engine.statuses else { return }
+            let newDevice = engine.statuses.contains { alias, state in state.ok && self.statuses[alias]?.ok != true }
+            statuses = engine.statuses
+            findTrouble()
+            if newDevice { reloadSoon() }
+        }
         engine.onApplied = { [weak self] _, peer in self?.say("On \(peer)'s clipboard") }
         engine.onTransfers = { [weak self] in self?.transfers = $0 }
         engine.start()
@@ -254,11 +256,28 @@ final class Model: ObservableObject {
         }
     }
 
+    /// Typing should never do a full-text SQLite scan on the animation thread.
+    /// A stale query must not replace fresh results after a copy, deletion or tab change.
+    private func search() {
+        pendingSearch?.cancel()
+        let text = query
+        pendingSearch = Task { [weak self] in
+            if !text.isEmpty {
+                do { try await Task.sleep(nanoseconds: 110_000_000) } catch { return }
+            }
+            guard !Task.isCancelled else { return }
+            let result = await Task.detached(priority: .userInitiated) {
+                DB().clips(query: text.isEmpty ? nil : text, preview: true)
+            }.value
+            guard !Task.isCancelled, let self, query == text else { return }
+            clips = result
+        }
+    }
+
     func reload() {
         reloadQueued = false
-        let since = Tier.sinceHours
-        clips = db.clips(query: query.isEmpty ? nil : query, sinceHours: since, preview: true)
-        locked = since.map { db.count(olderThanHours: $0) } ?? 0
+        pendingSearch?.cancel()
+        if query.isEmpty { clips = db.clips(preview: true) } else { search() }
         devices = db.deviceNames()
         revision += 1
     }
@@ -280,13 +299,21 @@ final class Model: ObservableObject {
         } else {
             valid = SSHTarget(alias) != nil
         }
-        guard valid, !hosts.contains(alias) else { return }
-        hosts.append(alias)
-        SyncEngine.shared.setHost(alias, on: true)
+        guard valid else { return }
+        if !hosts.contains(alias) { hosts.append(alias) }
+        if statuses[alias]?.ok != true { statuses[alias] = .connecting }
+        connectingSince[alias] = Date().timeIntervalSince1970
+        SyncEngine.shared.enableOrRetry(alias)
     }
 
     func remove(_ alias: String) {
         hosts.removeAll { $0 == alias }
+        statuses.removeValue(forKey: alias)
+        connectingSince.removeValue(forKey: alias)
+        if confirming == alias {
+            confirmationTask?.cancel()
+            confirming = nil
+        }
         defer { findTrouble() }
         if let id = DirectPeers.deviceId(from: alias) {
             Pairing.unlinkDirect(id: id)
@@ -300,22 +327,7 @@ final class Model: ObservableObject {
         Platform.defaults.removeObject(forKey: t.hostKeyPreference)
     }
 
-    /// Free ClipBubble links one computer.
-    var canLinkAnother: Bool { Pro.shared.unlocked || hosts.count < Tier.freeComputers }
-
-    /// Opens Link a computer, or the upgrade screen when another computer needs Pro.
-    func requestLink() {
-        if canLinkAnother { showingLinkSheet = true } else { paywall = .computers }
-    }
-
-    /// The upgrade screen, once Link a computer has gone: one sheet can't open over another.
-    func limitReached() {
-        guard showingLinkSheet else { paywall = .computers; return }
-        showingLinkSheet = false
-        Task { try? await Task.sleep(nanoseconds: 450_000_000); paywall = .computers }
-    }
-
-    /// Opens Link a computer to link one again. It takes the old link's place, so it's free.
+    func requestLink() { showingLinkSheet = true }
     func relink() { showingLinkSheet = true }
 
     private var connectingSince: [String: Double] = [:]
@@ -431,12 +443,10 @@ final class Model: ObservableObject {
             }
             let (id, name) = (item("id") ?? "", item("n"))
             let old = Pairing.sshLinks(to: id, addresses: addresses, name: name ?? "", in: hosts, statuses: statuses)
-            guard let replacing = canLink(id: id, name: name ?? "", old: old) else { return limitReached() }
             confirmQR(address: address, name: name) { [weak self] in
-                self?.pairDirectQR(url, name: name, addresses: addresses, replacing: replacing)
+                self?.pairDirectQR(url, name: name, addresses: addresses, replacing: old)
             }
         case .ssh:
-            guard canLinkAnother else { return limitReached() }
             guard let link = Pairing.Link(url) else {
                 return Prompt.show("Link a computer", Pairing.Failure.badLink.localizedDescription)
             }
@@ -447,13 +457,6 @@ final class Model: ObservableObject {
                 }
             }
         }
-    }
-
-    /// The old links this computer takes the place of, or nil when it would be one more than free ClipBubble links.
-    private func canLink(id: String, name: String, old: [String] = []) -> [String]? {
-        if canLinkAnother || hosts.contains(DirectPeers.alias(for: id)) { return old }
-        let replacing = old.isEmpty ? Pairing.replaces(name, in: hosts, statuses: statuses) : old
-        return hosts.count - replacing.count < Tier.freeComputers ? replacing : nil
     }
 
     private func confirmQR(address: String, name: String?, onConfirm: @escaping () -> Void) {
@@ -470,7 +473,6 @@ final class Model: ObservableObject {
     func pairNearby(_ computer: DiscoveredPeer) {
         guard !linking, !confirmingLink else { return }
         let old = Pairing.sshLinks(to: computer.id, addresses: [], name: computer.name, in: hosts, statuses: statuses)
-        guard let replacing = canLink(id: computer.id, name: computer.name, old: old) else { return limitReached() }
         beginPairing(with: computer.name) { [weak self] in
             self?.verification = Verification(name: computer.name)
             let engine = SyncEngine.shared
@@ -483,7 +485,7 @@ final class Model: ObservableObject {
                 self.verification?.code = code
             }
             guard peer.id == computer.id else { throw DirectPairError.invalidDevice }
-            return .direct(peer, replacing: replacing)
+            return .direct(peer, replacing: old)
         }
     }
 
@@ -503,7 +505,7 @@ final class Model: ObservableObject {
     /// `pair` can run more than once: not reaching the computer doesn't use up its code, so Try Again needs no new one.
     private func beginPairing(with name: String?, _ pair: @escaping @MainActor () async throws -> PairedComputer) {
         guard !linking else { return }
-        pairingTask = Task {
+        pairingTask = Task { [self] in
             defer {
                 pairingTask = nil
                 verification = nil
@@ -525,7 +527,6 @@ final class Model: ObservableObject {
                     add(alias)
                     Pairing.olderLinks(than: alias).forEach(remove)
                 }
-                SyncEngine.shared.redial(alias)
                 showingLinkSheet = false
                 confirm(alias)
             } catch is CancellationError {
@@ -546,16 +547,18 @@ final class Model: ObservableObject {
     }
 
     /// Trusting each other isn't syncing yet: says it's linked once it syncs, and why not if it doesn't.
+    private var confirmationTask: Task<Void, Never>?
     private func confirm(_ alias: String) {
+        confirmationTask?.cancel()
         confirming = alias
-        Task {
+        confirmationTask = Task {
             var waited = 0.0
             // A reason that won't clear by itself ends the wait; it stops counting while the app is away.
             while waited < 15, hosts.contains(alias), statuses[alias]?.ok != true, statuses[alias]?.transient != false {
-                try? await Task.sleep(nanoseconds: 250_000_000)
+                do { try await Task.sleep(nanoseconds: 250_000_000) } catch { return }
                 if inForeground { waited += 0.25 }
             }
-            guard confirming == alias else { return }
+            guard !Task.isCancelled, confirming == alias else { return }
             confirming = nil
             findTrouble()
             guard hosts.contains(alias) else { return }
@@ -581,7 +584,7 @@ final class Model: ObservableObject {
     }
 }
 
-/// The app: Recent, Library and Settings as tabs in the system tab bar, with Add as a tab that opens a panel.
+/// Each tab owns its stack and scroll position. The system handles the tab bar, keyboard and glass.
 struct HistoryView: View {
     @EnvironmentObject var model: Model
     @State private var tab = Tab.recent
@@ -593,22 +596,35 @@ struct HistoryView: View {
     @State private var linkAfterWelcome = false
     @AppStorage("welcomed") private var welcomed = false
 
-    enum Tab { case recent, library, add, settings }
+    @State private var searching = false
+    @State private var libraryQuery = ""
+    @FocusState private var queryFocus: Tab?
+    @AppStorage("appearance") private var appearance = Appearance.mixed
+    @Environment(\.verticalSizeClass) private var heightClass
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    enum Tab: String, CaseIterable {
+        case recent = "Recent", library = "Library", settings = "Settings"
+        var symbol: String {
+            switch self {
+            case .recent: "clock.arrow.circlepath"
+            case .library: "square.grid.2x2"
+            case .settings: "gearshape"
+            }
+        }
+    }
     enum Adding { case panel, text, photos, files }
 
     var body: some View {
-        // Add isn't a place to go, so choosing it opens the panel and leaves the current tab selected.
-        TabView(selection: Binding(get: { tab }, set: { if $0 == .add { adding = .panel } else { tab = $0 } })) {
-            NavigationStack { recent }
-                .tabItem { Label("Recent", systemImage: "clock") }.tag(Tab.recent)
-            NavigationStack { LibraryView() }
-                .tabItem { Label("Library", systemImage: "square.grid.2x2") }.tag(Tab.library)
-            Color.clear
-                .tabItem { Label("Add", systemImage: "plus.circle") }.tag(Tab.add)
-            SettingsView()
-                .tabItem { Label("Settings", systemImage: "gearshape") }.tag(Tab.settings)
+        TabView(selection: $tab) {
+            NavigationStack { page(.recent) { recent } }
+                .tabItem { tabLabel(.recent) }.tag(Tab.recent)
+            NavigationStack { page(.library) { LibraryView(query: $libraryQuery, header: shell, quiet: lightHeader ? K.muted : K.quiet) } }
+                .tabItem { tabLabel(.library) }.tag(Tab.library)
+            NavigationStack { page(.settings) { SettingsView() } }
+                .tabItem { tabLabel(.settings) }.tag(Tab.settings)
         }
-        .minimizesOnScroll()
+        .onChange(of: tab) { searching = false; queryFocus = nil }
         .sensoryFeedback(.selection, trigger: tab)
         .sheet(isPresented: shows(.panel), onDismiss: { adding = next; next = nil }) {
             AddPanel(paste: model.paste) { next = $0; adding = nil }
@@ -624,7 +640,6 @@ struct HistoryView: View {
             Welcome { linkAfterWelcome = true; tab = .settings }
         }
         .sheet(isPresented: $model.showingLinkSheet) { LinkSheet() }
-        .sheet(item: $model.paywall) { Paywall(reason: $0).environmentObject(model) }
         .onChange(of: model.linking) { if model.linking { welcomed = true } }
         .photosPicker(isPresented: shows(.photos), selection: $photos, maxSelectionCount: 20,
                       matching: .any(of: [.images, .videos]), preferredItemEncoding: .current)
@@ -645,14 +660,90 @@ struct HistoryView: View {
         Binding(get: { adding == a }, set: { if !$0, adding == a { adding = nil } })
     }
 
+    private func tabLabel(_ item: Tab) -> some View {
+        Label(item.rawValue, systemImage: item.symbol)
+    }
+
+    @Environment(\.colorScheme) private var colorScheme
+    private var lightHeader: Bool { appearance == .light || (appearance == .system && colorScheme == .light) }
+    private var shell: Color { lightHeader ? K.fog : K.frame }
+    private var shellText: Color { lightHeader ? K.ink : K.chalk }
+
+    private func page<Content: View>(_ current: Tab, @ViewBuilder content: () -> Content) -> some View {
+        let query = current == .recent ? $model.query : $libraryQuery
+        let isSearching = current != .settings && (searching || !query.wrappedValue.isEmpty)
+        return VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                if !isSearching {
+                    ClipMark(size: 25, paper: shellText)
+                    Text(current.rawValue)
+                        .font(.label(24, relativeTo: .title2)).tracking(-0.8)
+                        .lineLimit(1).minimumScaleFactor(0.7)
+                        .accessibilityAddTraits(.isHeader)
+                    Spacer(minLength: 0)
+                    if current != .settings {
+                        Button { searching = true } label: {
+                            Image(systemName: "magnifyingglass").frame(width: 44, height: 44).contentShape(Circle())
+                        }.controlGlass().accessibilityLabel("Search")
+                        Button { adding = .panel } label: {
+                            Image(systemName: "plus").font(.system(size: 20, weight: .semibold))
+                                .frame(width: 44, height: 44).contentShape(Circle())
+                        }.controlGlass(accent: true).accessibilityLabel("Add")
+                    }
+                } else {
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass").accessibilityHidden(true)
+                        TextField("Search history", text: query,
+                                  prompt: Text(typeSize.isAccessibilitySize ? "Search" : "Search history").foregroundColor(shellText.opacity(0.76)))
+                            .font(.read(17)).focused($queryFocus, equals: current)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled().submitLabel(.search)
+                            .tint(K.coral)
+                            .task(id: searching) {
+                                if searching && current == tab { queryFocus = current }
+                            }
+                        if !query.wrappedValue.isEmpty {
+                            Button { query.wrappedValue = ""; searching = true; queryFocus = current } label: {
+                                Image(systemName: "xmark.circle.fill").frame(width: 44, height: 44)
+                            }.accessibilityLabel("Clear search")
+                        }
+                    }
+                    .padding(.leading, 14).frame(minHeight: 44).controlGlass()
+                    Button { query.wrappedValue = ""; searching = false; queryFocus = nil } label: {
+                        if typeSize >= .accessibility2 {
+                            Image(systemName: "chevron.backward").frame(width: 44, height: 44).contentShape(Rectangle())
+                        } else {
+                            Text("Cancel").font(.label(16, relativeTo: .body)).lineLimit(1)
+                                .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                        }
+                    }.fixedSize(horizontal: true, vertical: false).accessibilityLabel("Close search")
+                }
+            }
+            .frame(minHeight: 44)
+            .font(.system(size: 18, weight: .medium))
+            .foregroundStyle(shellText)
+            .buttonStyle(.plain)
+            .environment(\.colorScheme, lightHeader ? .light : .dark)
+            .padding(.leading, 20).padding(.trailing, 15)
+            .padding(.top, heightClass == .compact ? 0 : 5)
+            .padding(.bottom, heightClass == .compact ? 4 : 9)
+            .background(shell.ignoresSafeArea(edges: .top))
+            content()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .background(Brand.background.ignoresSafeArea())
+        .toolbar(.hidden, for: .navigationBar)
+    }
+
     private var recent: some View {
         List {
             Group {
-                if model.hosts.isEmpty {
-                    LinkHero { model.requestLink() }
-                } else {
-                    ForEach(model.troubles) { TroubleBanner(trouble: $0) { model.relink() } }
-                    Computers(hosts: model.hosts, statuses: model.statuses) { model.requestLink() }
+                if model.query.isEmpty && !searching {
+                    if model.hosts.isEmpty && model.clips.isEmpty {
+                        LinkHero { model.requestLink() }
+                    } else if !model.hosts.isEmpty {
+                        ForEach(model.troubles) { TroubleBanner(trouble: $0) { model.relink() } }
+                        Computers(hosts: model.hosts, statuses: model.statuses) { model.requestLink() }
+                    }
                 }
                 if !model.transfers.isEmpty {
                     // A first link can queue hundreds, which would push the history off the screen.
@@ -665,57 +756,60 @@ struct HistoryView: View {
                     }
                     .brandCard()
                 }
-                if !model.clips.isEmpty {
-                    Text("Recent").font(.title3.weight(.bold)).fontDesign(.rounded)
-                        .padding(.top, 6).padding(.leading, 4)
-                        .accessibilityAddTraits(.isHeader)
+                if !model.clips.isEmpty && model.hosts.isEmpty && model.query.isEmpty && !searching {
+                    Button { model.requestLink() } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "laptopcomputer.and.iphone")
+                            Text("Link a computer").font(.read(15, relativeTo: .subheadline))
+                            Spacer()
+                            Image(systemName: "plus").font(.system(size: 14, weight: .medium))
+                        }.frame(minHeight: 44).contentShape(Rectangle())
+                    }.buttonStyle(.plain).foregroundStyle(Brand.muted)
                 }
             }
-            .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+            .listRowInsets(EdgeInsets(top: 6, leading: 19, bottom: 5, trailing: 19))
             .listRowSeparator(.hidden)
             .listRowBackground(Color.clear)
             ForEach(model.clips, id: \.hash) { c in
-                ZStack(alignment: .topTrailing) {
-                    // The whole card dips under the finger, then springs back as it copies.
+                HStack(spacing: 0) {
                     Button { model.copy(c) } label: {
                         ClipRow(clip: c, device: model.devices[c.origin], os: model.os(of: c.origin))
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .brandCard(padding: 14)
-                            .contentShape(RoundedRectangle(cornerRadius: Brand.radius, style: .continuous))
-                    }
-                    .buttonStyle(Pressable(scale: 0.98))
-                    Button { viewing = c } label: {
-                        Image(systemName: "ellipsis")
-                            .font(.footnote.weight(.bold)).foregroundStyle(.secondary)
-                            .frame(width: 30, height: 30).background(.thinMaterial, in: Circle())
-                            .frame(width: 44, height: 44)
                             .contentShape(Rectangle())
                     }
-                    .buttonStyle(.borderless)
-                    .padding(7)
-                    .accessibilityLabel("Item details")
+                    .buttonStyle(Pressable())
+                    if !c.remote, let path = c.imagePath {
+                        Button {
+                            model.polish(PolishImage(url: URL(fileURLWithPath: path), redact: true))
+                        } label: {
+                            Image(systemName: "eye.slash").font(.system(size: 17, weight: .medium))
+                                .frame(width: 44, height: 44).contentShape(Rectangle())
+                        }.buttonStyle(.plain).foregroundStyle(Brand.tint)
+                            .accessibilityLabel("Redact image")
+                    }
+                    Button { viewing = c } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 16, weight: .bold)).foregroundStyle(Brand.muted)
+                            .frame(width: 44, height: 44).contentShape(Rectangle())
+                    }.buttonStyle(.plain).padding(.trailing, -9).accessibilityLabel("Item details")
                 }
+                .frame(minHeight: 62)
+                .overlay(alignment: .top) { Rectangle().fill(Brand.hairline).frame(height: 0.8) }
                 .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: Brand.radius, style: .continuous))
-                .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
+                .listRowInsets(EdgeInsets(top: 0, leading: 19, bottom: 0, trailing: 19))
                 .listRowSeparator(.hidden)
                 .listRowBackground(Color.clear)
                 .swipeActions { Button("Delete", role: .destructive) { model.delete(c) } }
                 .clipMenu(c) { viewing = c }
             }
-            if model.locked > 0 {
-                LockedHistory(count: model.locked) { model.paywall = .history }
-                    .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 16, trailing: 16))
-                    .listRowSeparator(.hidden)
-                    .listRowBackground(Color.clear)
-            }
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
         .background(Brand.background)
-        .animation(.snappy, value: model.clips.map(\.hash))
+        .scrollDismissesKeyboard(.interactively)
         .overlay {
             // Before anything is linked, or while a link needs fixing, the card above already says what to do.
-            if model.clips.isEmpty && model.locked == 0 && !((model.hosts.isEmpty || !model.troubles.isEmpty) && model.query.isEmpty) {
+            if model.clips.isEmpty && !((model.hosts.isEmpty || !model.troubles.isEmpty) && model.query.isEmpty) {
                 ContentUnavailableView {
                     Label {
                         Text(model.query.isEmpty ? "Nothing copied yet" : "No matches")
@@ -725,92 +819,75 @@ struct HistoryView: View {
                 } description: {
                     Text(model.query.isEmpty ? "Copy something on a linked computer, or tap Add." : "Try other words.")
                 }
-                .padding(.top, model.hosts.isEmpty ? 220 : 120)
+                .padding(.top, model.query.isEmpty ? 100 : 0)
             }
         }
-        .searchable(text: $model.query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search history")
         .refreshable { model.redialAll() }
-        .navigationTitle("ClipBubble")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .principal) {
-                HStack(spacing: 6) {
-                    Mascot(size: 26)
-                    Text("ClipBubble").font(.system(.title3, design: .rounded).weight(.heavy))
-                }
-                .accessibilityElement(children: .combine)
-                .accessibilityAddTraits(.isHeader)
-            }
-            ToolbarItem(placement: .topBarTrailing) {
-                PasteButton(supportedContentTypes: [.image, .fileURL, .url, .plainText, .data]) { model.paste($0) }
-                    .labelStyle(.iconOnly).buttonBorderShape(.capsule).controlSize(.small).tint(Brand.tint)
-                    .accessibilityLabel("Paste into ClipBubble")
-            }
-        }
         .navigationDestination(item: $viewing) { ClipDetail(clip: $0) }
         .toast(model.line)
     }
 }
 
-/// First launch: ClipBubble needs its computer half, so say so before anything else.
+/// Everything on this iPhone works before a computer is linked.
 struct Welcome: View {
     let link: () -> Void
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 26) {
-                VStack(alignment: .leading, spacing: 14) {
-                    Mascot(size: 84)
-                    Text("Welcome to\nClipBubble").font(.system(.largeTitle, design: .rounded).weight(.heavy))
-                        .fixedSize(horizontal: false, vertical: true)
-                    Text("Copy on your iPhone, paste on your computer, and back. Mac, Windows and Linux.")
-                        .font(.title3.weight(.medium)).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 22) {
+                    PrintStrip(height: 145, caption: "KRNL   /   CLIPBUBBLE")
+                        .overlay(alignment: .topTrailing) { ClipBadge(size: 52).padding(14) }
+                    VStack(alignment: .leading, spacing: 9) {
+                        Text("Welcome to ClipBubble").font(.label(32, relativeTo: .largeTitle))
+                            .tracking(-1.3).fixedSize(horizontal: false, vertical: true)
+                        Text("Keep the things you copy within reach on your iPhone and computer.")
+                            .font(.read(17)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
+                    }
+                    VStack(spacing: 0) {
+                        point("plus", "Save a clip", "Add text, photos and files here or from the share sheet.")
+                        Divider()
+                        point("eye.slash", "Share a screenshot", "Tap Redact to cover a name, a picture or any part you draw around.")
+                        Divider()
+                        point("laptopcomputer.and.iphone", "Copy between devices", "Open ClipBubble on both devices on the same Wi-Fi, then confirm the matching code.")
+                    }
+                    Link(destination: URL(string: "https://clipbubble.krnl.studio")!) {
+                        Label("Get ClipBubble for Mac, Windows or Linux", systemImage: "arrow.up.right")
+                            .font(.label(14, relativeTo: .subheadline)).frame(minHeight: 44)
+                    }
                 }
-                VStack(spacing: 12) {
-                    point("arrow.down.circle.fill", Brand.sky, "Get ClipBubble for your computer",
-                          "It's free for Mac, Windows and Linux at clipbubble.krnl.studio, and keeps 7 days of what you copy.")
-                    point("link.circle.fill", Brand.lavender, "Link a nearby computer",
-                          "With both on the same Wi-Fi, open ClipBubble on your computer, then select it on your iPhone and confirm the matching code.")
-                    point("keyboard.fill", Brand.peach, "Reuse your history", "Save items from the share sheet, or use the ClipBubble keyboard to type text in supported fields and copy images and files for pasting.")
-                }
+                .padding(20).padding(.top, 8)
             }
-            .padding(24).padding(.top, 24)
+            VStack(spacing: 5) {
+                Button { link(); dismiss() } label: {
+                    Label("Link a computer", systemImage: "laptopcomputer.and.iphone").frame(maxWidth: .infinity)
+                }.buttonStyle(MobileButton())
+                Button("Use on this iPhone") { dismiss() }.font(.label(16))
+                    .foregroundStyle(Brand.text).frame(minHeight: 44)
+            }.padding(.horizontal, 20).padding(.top, 14)
+                .overlay(alignment: .top) { Divider() }
         }
-        .background(alignment: .top) {
-            Circle().fill(Brand.sky.opacity(0.35)).frame(width: 420).blur(radius: 90).offset(x: 140, y: -200)
-                .accessibilityHidden(true)
-        }
-        .background(Brand.background)
-        .safeAreaInset(edge: .bottom) {
-            VStack(spacing: 10) {
-                Button { link(); dismiss() } label: { Text("Link a computer").frame(maxWidth: .infinity) }
-                    .buttonStyle(GlowButton())
-                Button("Not now") { dismiss() }.font(.body.weight(.semibold)).foregroundStyle(.secondary)
-                    .frame(minHeight: 44)
-            }
-            .padding(.horizontal, 24).padding(.top, 12).padding(.bottom, 4)
-            .background(Brand.background)
-        }
+        .foregroundStyle(Brand.text)
+        .background(Brand.background.ignoresSafeArea())
+        .presentationCornerRadius(20)
         .interactiveDismissDisabled()
     }
 
-    private func point(_ symbol: String, _ color: Color, _ title: String, _ detail: String) -> some View {
+    private func point(_ symbol: String, _ title: String, _ detail: String) -> some View {
         HStack(alignment: .top, spacing: 14) {
-            IconTile(symbol: symbol, color: color, size: 40, filled: true)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title).font(.headline).fontDesign(.rounded)
-                Text(detail).font(.subheadline).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Image(systemName: symbol).font(.system(size: 17, weight: .medium))
+                .frame(width: 25, height: 24).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).font(.label(17))
+                Text(detail).font(.read(15, relativeTo: .subheadline)).foregroundStyle(Brand.muted)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 0)
-        }
-        .brandCard()
-        .accessibilityElement(children: .combine)
+        }.padding(.vertical, 13).accessibilityElement(children: .combine)
     }
 }
 
-/// Add: paste what's on this iPhone's clipboard, type a note, or pick photos or files.
 struct AddPanel: View {
     let paste: ([NSItemProvider]) -> Void
     let pick: (HistoryView.Adding) -> Void
@@ -818,88 +895,84 @@ struct AddPanel: View {
     @Environment(\.dynamicTypeSize) private var size
 
     var body: some View {
-        VStack(spacing: 18) {
-            Text("Add to ClipBubble").font(.headline).fontDesign(.rounded)
-            // The system Paste button reads the clipboard without the "Allow Paste" prompt.
-            PasteButton(supportedContentTypes: [.image, .fileURL, .url, .plainText, .data]) { p in
-                paste(p)
-                Task { @MainActor in dismiss() }
+        ScrollView {
+            VStack(spacing: 12) {
+                (size >= .xxLarge ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 10))) {
+                    Text("Add a clip").font(.label(22, relativeTo: .title2)).tracking(-0.65)
+                        .foregroundStyle(Brand.text).accessibilityAddTraits(.isHeader)
+                    if size < .xxLarge { Spacer() }
+                    // The system Paste button reads only when the user presses it, without another prompt.
+                    PasteButton(supportedContentTypes: [.image, .fileURL, .url, .plainText, .data]) { providers in
+                        paste(providers)
+                        Task { @MainActor in dismiss() }
+                    }
+                    .labelStyle(.titleAndIcon).buttonBorderShape(.capsule).controlSize(.large)
+                    .tint(Brand.tint).frame(minHeight: 44)
+                }
+                (size.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 12)) : AnyLayout(HStackLayout(spacing: 12))) {
+                    option("Text", "text.cursor", .text)
+                    option("Photos", "photo.on.rectangle", .photos)
+                    option("Files", "folder.fill", .files)
+                }
             }
-            .labelStyle(.titleAndIcon).buttonBorderShape(.capsule).controlSize(.extraLarge).tint(Brand.tint)
-            (size.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 12)) : AnyLayout(HStackLayout(spacing: 12))) {
-                option("Text", "text.cursor", Brand.sky, .text)
-                option("Photos", "photo.on.rectangle", Brand.lavender, .photos)
-                option("Files", "folder.fill", Brand.peach, .files)
-            }
+            .padding(.horizontal, 20)
+            .padding(.top, 24)
+            .padding(.bottom, 14)
         }
-        .padding(.horizontal, 20)
-        .padding(.top, 24)
+        .scrollBounceBehavior(.basedOnSize)
         .frame(maxHeight: .infinity, alignment: .top)
-        .presentationDetents(size.isAccessibilitySize ? [.large] : [.height(270)])
-        .presentationCornerRadius(32)
-        .presentationBackground(Brand.background)
+        .presentationDetents(size.isAccessibilitySize ? [.large] : [.height(size >= .xxLarge ? 245 : 184), .large])
+        .presentationDragIndicator(.visible)
+        .addSheetSurface()
     }
 
-    private func option(_ title: String, _ symbol: String, _ color: Color, _ a: HistoryView.Adding) -> some View {
+    private func option(_ title: String, _ symbol: String, _ a: HistoryView.Adding) -> some View {
         Button { pick(a) } label: {
-            VStack(spacing: 10) {
-                IconTile(symbol: symbol, color: color, size: 40, filled: true)
-                Text(title).font(.subheadline.weight(.semibold)).fontDesign(.rounded).foregroundStyle(.primary)
+            VStack(spacing: 7) {
+                Image(systemName: symbol).font(.system(size: 21, weight: .medium)).foregroundStyle(Brand.text)
+                Text(title).font(.label(15, relativeTo: .subheadline)).foregroundStyle(Brand.text)
             }
-            .frame(maxWidth: .infinity, minHeight: 100)
-            .background(Brand.card, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Brand.hairline, lineWidth: 0.5))
+            .frame(maxWidth: .infinity, minHeight: 84)
+            .background(Brand.card, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(Brand.hairline, lineWidth: 0.5))
         }
         .buttonStyle(Pressable())
     }
 }
 
-/// Items dip when touched, quickly, and spring back with a little bounce when let go. Big cards dip less.
 struct Pressable: ButtonStyle {
-    var scale: CGFloat = 0.96
-
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed ? scale : 1)
-            .opacity(configuration.isPressed ? 0.88 : 1)
-            .animation(configuration.isPressed ? .snappy(duration: 0.12) : .spring(duration: 0.35, bounce: 0.35),
-                       value: configuration.isPressed)
+        configuration.label.opacity(configuration.isPressed ? 0.68 : 1)
     }
 }
 
 extension View {
     /// The short "Copied" line, just above the tab bar.
     func toast(_ line: Line?) -> some View {
-        safeAreaInset(edge: .bottom) {
+        overlay(alignment: .bottom) {
             if let line {
                 Label {
                     Text(line.text).contentTransition(.opacity)
                 } icon: {
                     switch line.look {
-                    case .done: Image(systemName: "checkmark.circle.fill").foregroundStyle(Brand.sky)
-                        .symbolEffect(.bounce, value: line.text)
-                    case .failed: Image(systemName: "exclamationmark.circle.fill").foregroundStyle(Brand.peach)
-                        .symbolEffect(.bounce, value: line.text)
+                    case .done: Image(systemName: "checkmark.circle.fill").foregroundStyle(K.pearl)
+                    case .failed: Image(systemName: "exclamationmark.circle.fill").foregroundStyle(K.apricot)
                     case .busy: ProgressView().controlSize(.small).tint(.white)
                     }
                 }
-                .font(.subheadline.weight(.semibold)).fontDesign(.rounded)
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 18).padding(.vertical, 11)
-                    .background(Brand.ink.opacity(0.94), in: Capsule())
-                    .overlay(Capsule().strokeBorder(.white.opacity(0.08)))
-                    .shadow(color: .black.opacity(0.22), radius: 16, y: 6)
-                    .padding(.bottom, 8)
-                    .transition(.move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.92, anchor: .bottom)))
+                .font(.label(15, relativeTo: .subheadline))
+                .foregroundStyle(K.sheet)
+                .padding(.horizontal, 16).padding(.vertical, 12)
+                .background(K.frame, in: RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(K.smoke))
+                .padding(.horizontal, 16).padding(.bottom, 10)
+                .allowsHitTesting(false)
+                .transition(.opacity)
             }
         }
-        .animation(.spring(duration: 0.4, bounce: 0.3), value: line)
+        .animation(.easeOut(duration: 0.16), value: line)
     }
 
-    /// iOS 26 shrinks the tab bar while you scroll down a list.
-    @ViewBuilder func minimizesOnScroll() -> some View {
-        if #available(iOS 26, *) { tabBarMinimizeBehavior(.onScrollDown) } else { self }
-    }
 }
 
 /// Type or paste a note to add to the history.
@@ -913,6 +986,7 @@ struct TextComposer: View {
     var body: some View {
         NavigationStack {
             TextEditor(text: $text)
+                .font(.read(17)).foregroundStyle(Brand.text)
                 .focused($focused)
                 .padding(.horizontal, 12)
                 .scrollContentBackground(.hidden)
@@ -964,83 +1038,70 @@ struct LinkHero: View {
     let link: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .top) {
-                Mascot(size: 40)
-                    .frame(width: 58, height: 58)
-                    .background(.white.opacity(0.7), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                Spacer()
-                HStack(spacing: 6) {
-                    ForEach(["macos", "windows", "linux"], id: \.self) { os in
-                        Image(systemName: ComputerOS.symbol(os)).font(.footnote.weight(.semibold))
-                            .frame(width: 32, height: 32).background(.white.opacity(0.55), in: Circle())
-                    }
-                }
-                .foregroundStyle(Brand.ink).accessibilityHidden(true)
-            }
-            Text("Copy on any computer.\nPaste on your iPhone.").font(.title2.weight(.heavy)).fontDesign(.rounded)
-                .foregroundStyle(Brand.ink).fixedSize(horizontal: false, vertical: true)
-            Text("Open ClipBubble on a nearby Mac, Windows or Linux computer, then link it to sync what you copy, both ways.")
-                .font(.subheadline.weight(.medium)).foregroundStyle(Brand.ink.opacity(0.72))
+        VStack(alignment: .leading, spacing: 16) {
+            PrintStrip(height: 134, caption: "KRNL   /   CLIPBUBBLE")
+            Text("Your clipboard").font(.label(30, relativeTo: .title)).tracking(-1.1)
+                .accessibilityAddTraits(.isHeader)
+            Text("Tap Add to save text, a photo or a file. Tap a saved item to copy it again.")
+                .font(.read(16)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
+            Divider().padding(.vertical, 4)
+            Label("Copy between devices", systemImage: "laptopcomputer.and.iphone")
+                .font(.label(17))
+            Text("Open ClipBubble on a nearby Mac, Windows or Linux computer to sync your clips.")
+                .font(.read(15, relativeTo: .subheadline)).foregroundStyle(Brand.muted)
                 .fixedSize(horizontal: false, vertical: true)
             Button(action: link) {
-                Label("Link a computer", systemImage: "plus").font(.body.weight(.bold)).fontDesign(.rounded)
-                    .foregroundStyle(.white).padding(.horizontal, 20).padding(.vertical, 12)
-                    .background(Brand.ink, in: Capsule())
-            }
-            .buttonStyle(Pressable())
-            .padding(.top, 2)
+                Label("Link a computer", systemImage: "plus").frame(maxWidth: .infinity)
+            }.buttonStyle(MobileButton())
         }
-        .padding(20)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Brand.gradient, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
-        .shadow(color: Brand.sky.opacity(0.35), radius: 20, y: 10)
-        .padding(.vertical, 4)
+        .foregroundStyle(Brand.text)
+        .padding(.vertical, 12)
     }
 }
 
-/// Linked computers as a row of cards you can scroll sideways, with a card to link another.
+/// Keep the clipboard in view. Expand the connection summary for individual machines.
 struct Computers: View {
     let hosts: [String]
     let statuses: [String: LinkState]
     let link: () -> Void
+    @State private var expanded = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 6) {
-                Circle().fill(live > 0 ? Color.green : .orange).frame(width: 7, height: 7)
-                Text(summary)
-                    .font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
-            }
-            .padding(.leading, 4)
-            .accessibilityElement(children: .combine)
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 10) {
-                    ForEach(hosts, id: \.self) { h in HostCard(row: HostRow(alias: h, state: statuses[h])) }
-                    Button(action: link) {
-                        VStack(spacing: 8) {
-                            Image(systemName: "plus").font(.title3.weight(.bold)).foregroundStyle(Brand.ink)
-                                .frame(width: 40, height: 40).background(Brand.sky, in: Circle())
-                            Text("Link").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                        }
-                        .frame(width: 78, height: 112)
-                        .background(Brand.card, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous)
-                            .strokeBorder(Brand.sky, style: StrokeStyle(lineWidth: 1.2, dash: [5, 4])))
-                    }
-                    .buttonStyle(Pressable())
-                    .accessibilityLabel("Link a computer")
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Button { expanded.toggle() } label: {
+                    HStack(spacing: 8) {
+                        Circle().fill(live > 0 ? Brand.success : Brand.tint).frame(width: 7, height: 7)
+                        Text(summary).font(.read(14, relativeTo: .subheadline))
+                            .multilineTextAlignment(.leading)
+                        Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 11, weight: .semibold))
+                        Spacer(minLength: 0)
+                    }.frame(minHeight: 44).contentShape(Rectangle())
                 }
-                .padding(.horizontal, 16).padding(.vertical, 2)
+                .foregroundStyle(Brand.muted)
+                .accessibilityHint(expanded ? "Hide computers" : "Show computers")
+                Button(action: link) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "plus").font(.system(size: 13, weight: .medium))
+                        Text("Link").font(.label(14, relativeTo: .subheadline)).fixedSize()
+                    }.frame(minWidth: 48, minHeight: 44).contentShape(Rectangle())
+                }.foregroundStyle(Brand.text).accessibilityLabel("Link a computer")
+            }.buttonStyle(.plain)
+            if expanded {
+                ForEach(hosts, id: \.self) { h in
+                    HostRow(alias: h, state: statuses[h])
+                }.padding(.bottom, 6)
             }
-            .padding(.horizontal, -16)
         }
     }
 
     private var live: Int { hosts.filter { statuses[$0]?.ok == true }.count }
 
     private var summary: String {
-        if live == hosts.count { return live == 1 ? "Syncing with 1 computer" : "Syncing with \(live) computers" }
+        if live == hosts.count, let first = hosts.first {
+            return live == 1 ? "Syncing with \(HostRow(alias: first, state: statuses[first]).name)" : "Syncing with \(live) computers"
+        }
         // Nothing linked directly can be reached: most often this iPhone is on another network.
         if live == 0, let offline = hosts.first(where: {
             if DirectPeers.isDirect($0), case .offline? = statuses[$0] { true } else { false }
@@ -1056,66 +1117,20 @@ struct TroubleBanner: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 14) {
-            IconTile(symbol: "exclamationmark.triangle.fill", color: Brand.peach, size: 40, filled: true).accessibilityHidden(true)
+            IconTile(symbol: "exclamationmark.triangle.fill", color: K.apricot, size: 40, filled: true).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
-                Text(trouble.title).font(.headline).fontDesign(.rounded)
-                Text(trouble.detail).font(.subheadline).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Text(trouble.title).font(.label(16))
+                Text(trouble.detail).font(.read(15, relativeTo: .subheadline)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
                 Button {
                     if trouble.relink { relink() } else { SyncEngine.shared.redial(trouble.alias) }
                 } label: {
-                    Text(trouble.relink ? "Link Again" : "Try Again").font(.subheadline.weight(.bold)).fontDesign(.rounded)
-                        .foregroundStyle(Brand.ink).padding(.horizontal, 14).padding(.vertical, 8)
-                        .background(Brand.sky, in: Capsule())
-                        .frame(minHeight: 44).contentShape(Rectangle())
+                    Text(trouble.relink ? "Link again" : "Try again")
                 }
-                .buttonStyle(Pressable())
+                .buttonStyle(MobileButton(compact: true))
             }
             Spacer(minLength: 0)
         }
         .brandCard()
-    }
-}
-
-struct HostCard: View {
-    let row: HostRow
-
-    var body: some View {
-        let ok = row.state?.ok == true
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .top) {
-                Image(systemName: row.icon).font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(Brand.ink)
-                    .frame(width: 40, height: 40)
-                    .background(ok ? Brand.sky : Brand.butter, in: Circle())
-                Spacer()
-                Circle().fill(ok ? Color.green : .orange).frame(width: 8, height: 8)
-                    .overlay(Circle().stroke((ok ? Color.green : .orange).opacity(0.3), lineWidth: 4))
-                    .padding(6)
-            }
-            Spacer(minLength: 10)
-            Text(row.name).font(.subheadline.weight(.bold)).fontDesign(.rounded).lineLimit(1)
-            Group {
-                if row.stuck {
-                    Button("Retry") { SyncEngine.shared.redial(row.alias) }.font(.caption.weight(.semibold))
-                        // A finger-sized target without growing the card.
-                        .padding(.vertical, 12).padding(.trailing, 20).contentShape(Rectangle())
-                        .padding(.vertical, -12).padding(.trailing, -20)
-                } else if case .offline? = row.state {
-                    TimelineView(.periodic(from: .now, by: 1)) { _ in Text(row.subtitle) }
-                } else {
-                    Text(row.subtitle)
-                }
-            }
-            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-        }
-        .padding(12)
-        .frame(width: 148, height: 112)
-        .background(Brand.card, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(Brand.hairline, lineWidth: 0.5))
-        .accessibilityElement(children: .combine)
-        .onChange(of: row.state) {
-            if !DirectPeers.isDirect(row.alias), case .live(let h) = row.state { HostRow.remember(h.name, for: row.alias) }
-        }
     }
 }
 
@@ -1125,9 +1140,9 @@ struct HostRow: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            IconTile(symbol: icon, color: state?.ok == true ? Brand.sky : Brand.butter, size: 36, filled: true)
+            IconTile(symbol: icon, color: state?.ok == true ? K.pearl : K.apricot, size: 30, filled: true)
             VStack(alignment: .leading, spacing: 2) {
-                Text(name).font(.subheadline.weight(.semibold))
+                Text(name).font(.label(15, relativeTo: .subheadline))
                 Group {
                     if case .offline? = state {
                         TimelineView(.periodic(from: .now, by: 1)) { _ in Text(subtitle) }
@@ -1135,16 +1150,15 @@ struct HostRow: View {
                         Text(subtitle)
                     }
                 }
-                .font(.caption).foregroundStyle(.secondary)
+                .font(.read(12, relativeTo: .caption)).foregroundStyle(Brand.muted)
             }
             Spacer()
             if stuck {
                 Button("Retry") { SyncEngine.shared.redial(alias) }.buttonStyle(.borderless).font(.caption.weight(.semibold))
                     .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
             }
-            Circle().fill(state?.ok == true ? Color.green : Color.orange).frame(width: 8, height: 8).accessibilityHidden(true)
+            Circle().fill(state?.ok == true ? Brand.success : Brand.tint).frame(width: 8, height: 8).accessibilityHidden(true)
         }
-        .padding(.vertical, 2)
         .accessibilityElement(children: .combine)
         .onChange(of: state) {
             if !DirectPeers.isDirect(alias), case .live(let h) = state { Self.remember(h.name, for: alias) }
@@ -1184,170 +1198,148 @@ struct ClipRow: View {
     let clip: Clip
     let device: String?
     var os: String?
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    private var title: String {
+        if clip.kind == "file" {
+            return clip.paths.map { ($0 as NSString).lastPathComponent }.joined(separator: ", ")
+        }
+        if clip.kind == "image" { return clip.source == "Screenshot" ? "Screenshot" : "Image" }
+        if let link = clip.webPreview { return link.host + link.path }
+        return clip.text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if let p = clip.imagePath, !clip.remote {
-                // The frame sets the size and the image fills it, so a wide screenshot can't push the row out.
-                FillThumb(p).frame(height: 170).frame(maxWidth: .infinity)
-                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-            } else {
-                Text(clip.kind == "file" ? clip.paths.map { ($0 as NSString).lastPathComponent }.joined(separator: ", ")
-                     : clip.kind == "image" ? "Image" : clip.text.trimmingCharacters(in: .whitespacesAndNewlines))
-                    .font(clip.look == .text && looksLikeCode ? .callout.monospaced() : .body.weight(.medium))
-                    .foregroundStyle(clip.look == .link ? Brand.tint : .primary)
-                    .lineLimit(3)
-                    .padding(.trailing, 30)
+        HStack(spacing: 11) {
+            if let path = clip.imagePath, !clip.remote {
+                FillThumb(path).frame(width: 38, height: 38)
+                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Brand.hairline, lineWidth: 0.7))
+            } else if !typeSize.isAccessibilitySize {
+                Image(systemName: looksLikeCode ? "chevron.left.forwardslash.chevron.right" : icon)
+                    .font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(clip.look == .link ? Brand.tint : Brand.text)
+                    .frame(width: 38, height: 38).background(Brand.wash, in: RoundedRectangle(cornerRadius: 9))
             }
-            HStack(spacing: 6) {
-                HStack(spacing: 4) {
-                    Image(systemName: icon)
-                    Text(clip.remote ? "On computer" : clip.look.name)
-                }
-                    .font(.caption.weight(.semibold)).foregroundStyle(Brand.ink)
-                    .padding(.horizontal, 8).padding(.vertical, 4)
-                    .background(pastel, in: Capsule())
-                if let from = device ?? (clip.source.isEmpty ? nil : clip.source) {
-                    HStack(spacing: 4) {
-                        if let os, os != "ios" { Image(systemName: ComputerOS.symbol(os)) }
-                        Text(from).lineLimit(1)
-                    }
-                    .font(.caption.weight(.medium)).foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 4)
-                Text(clip.created.formatted(.relative(presentation: .named, unitsStyle: .abbreviated)))
-                    .font(.caption).foregroundStyle(.tertiary).lineLimit(1)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).font(looksLikeCode ? .fact(14) : .label(16, relativeTo: .body))
+                    .tracking(looksLikeCode ? 0 : -0.35)
+                    .foregroundStyle(Brand.text).lineLimit(typeSize.isAccessibilitySize ? 4 : 2)
+                    .multilineTextAlignment(.leading)
+                (typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 1)) : AnyLayout(HStackLayout(spacing: 5))) {
+                    if !typeSize.isAccessibilitySize, let os, os != "ios" { Image(systemName: ComputerOS.symbol(os)) }
+                    Text(device ?? (clip.remote ? "On computer" : (clip.source.isEmpty || clip.source == title ? "This iPhone" : clip.source)))
+                        .lineLimit(1)
+                    if !typeSize.isAccessibilitySize { Text("·") }
+                    Text(clip.created, format: .relative(presentation: .named, unitsStyle: .abbreviated)).lineLimit(1).layoutPriority(1)
+                }.font(.read(13, relativeTo: .footnote)).foregroundStyle(Brand.muted)
             }
         }
+        .frame(minHeight: 44).padding(.vertical, 10)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(clip.spoken)
         .accessibilityValue([device ?? clip.source, clip.created.formatted(.relative(presentation: .named))].filter { !$0.isEmpty }.joined(separator: ", "))
         .accessibilityHint(clip.remote ? "Gets it from the computer" : "Copies it")
     }
 
-    /// Commands and code read better in a fixed-width font.
-    private var looksLikeCode: Bool {
-        let t = clip.text.prefix(200)
-        return ["git ", "npm ", "cd ", "ssh ", "sudo ", "brew ", "$ ", "{", "func ", "let ", "const ", "import "].contains { t.hasPrefix($0) }
-    }
+    private var looksLikeCode: Bool { clip.isCodeSnippet }
 
     private var icon: String { clip.remote ? "icloud.and.arrow.down" : clip.look.symbol }
-    private var pastel: Color { clip.remote ? Brand.mint : clip.look.pastel }
 }
 
 struct SettingsView: View {
     @EnvironmentObject var model: Model
-    @ObservedObject fileprivate var pro = Pro.shared
     @State private var confirmClear = false
     @State private var removing: String?
-    @AppStorage("appearance") private var appearance = Appearance.system
+    @AppStorage("appearance") private var appearance = Appearance.mixed
+    @Environment(\.dynamicTypeSize) private var size
+
+    private var themePicker: some View {
+        Picker("Appearance", selection: $appearance) {
+            ForEach(Appearance.allCases, id: \.self) { Text($0.rawValue) }
+        }
+        .accessibilityLabel("Appearance")
+    }
+
+    private var computers: some View {
+        Section {
+            ForEach(model.hosts, id: \.self) { h in HostRow(alias: h, state: model.statuses[h]) }
+                .onDelete { removing = $0.first.map { model.hosts[$0] } }
+                .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+            Button { model.requestLink() } label: {
+                Label { Text("Link a computer").foregroundStyle(Brand.text) } icon: {
+                    IconTile(symbol: "plus", color: K.pearl, filled: true)
+                }
+            }
+        } header: { Text("COMPUTERS").font(.fact(12)).tracking(0.5) } footer: {
+            Text(model.hosts.isEmpty ? "Open ClipBubble on a computer on the same Wi-Fi." : "Swipe left to remove a computer.").settingsNote()
+        }
+        .listRowBackground(Color.clear)
+    }
+
+    private var appearanceSection: some View {
+        Section {
+            if size.isAccessibilitySize {
+                themePicker.pickerStyle(.menu)
+            } else {
+                themePicker.pickerStyle(.segmented).labelsHidden()
+            }
+        } header: { Text("APPEARANCE").font(.fact(12)).tracking(0.5) }
+        .listRowBackground(Color.clear)
+    }
+
+    private var clipboardSettings: some View {
+        Section {
+            DisclosureGroup {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("In Settings, go to General → Keyboard → Keyboards → Add New Keyboard and choose ClipBubble.")
+                    Text("Enable Allow Full Access for history and sync. ClipBubble never records what you type.")
+                    Button { UIApplication.shared.open(URL(string: UIApplication.openSettingsURLString)!) } label: {
+                        Label("Open Settings", systemImage: "arrow.up.forward.app")
+                            .font(.label(15, relativeTo: .subheadline)).frame(minHeight: 44)
+                    }.buttonStyle(.borderless)
+                }.settingsNote()
+            } label: {
+                Label { Text("Set up the keyboard") } icon: { IconTile(symbol: "keyboard.fill", color: K.apricot, filled: true) }
+            }
+            Button(role: .destructive) { confirmClear = true } label: {
+                Label { Text("Clear history") } icon: { IconTile(symbol: "trash.fill", color: K.scarlet, filled: true) }
+            }
+        } header: { Text("CLIPBOARD").font(.fact(12)).tracking(0.5) }
+        .listRowBackground(Color.clear)
+    }
+
+    private var support: some View {
+        Section {
+            (size >= .xxLarge ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0)) : AnyLayout(HStackLayout(spacing: 20))) {
+                Link("Help and support", destination: URL(string: "https://clipbubble.krnl.studio/support")!)
+                    .frame(minHeight: 44)
+                Link("Privacy policy", destination: URL(string: "https://clipbubble.krnl.studio/privacy")!)
+                    .frame(minHeight: 44)
+            }
+            .font(.label(14, relativeTo: .subheadline)).buttonStyle(.borderless)
+            .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
+            .listRowSeparator(.hidden)
+        } footer: {
+            Text("ClipBubble \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "") · 7 days of local history").settingsNote()
+        }
+        .listRowBackground(Color.clear)
+    }
 
     var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    HStack(spacing: 14) {
-                        Mascot(size: 40)
-                            .frame(width: 60, height: 60)
-                            .background(.white.opacity(0.7), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("ClipBubble").font(.title3.weight(.heavy)).fontDesign(.rounded).foregroundStyle(Brand.ink)
-                            Text(model.hosts.isEmpty ? "No computers linked yet"
-                                 : model.hosts.count == 1 ? "1 computer linked" : "\(model.hosts.count) computers linked")
-                                .font(.subheadline.weight(.medium)).foregroundStyle(Brand.ink.opacity(0.7))
-                        }
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.vertical, 6)
-                    .accessibilityElement(children: .combine)
-                }
-                .listRowBackground(Brand.gradient)
-
-                Section {
-                    // Opens the upgrade screen, or for Pro what it includes.
-                    Button { model.paywall = .settings } label: {
-                        HStack {
-                            Label { VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 6) {
-                                    Text("ClipBubble Pro").foregroundStyle(Color.primary)
-                                    if pro.beta { ProBadge(beta: true) }
-                                }
-                                Text(proStatus).font(.caption).foregroundStyle(Color.secondary)
-                            } } icon: {
-                                IconTile(symbol: pro.unlocked ? "checkmark.seal.fill" : "sparkles", color: pro.beta ? Brand.mint : Brand.butter, filled: true)
-                            }
-                            Spacer()
-                            Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .accessibilityHint(pro.unlocked ? "Shows what Pro includes" : "Opens ClipBubble Pro")
-                }
-                .listRowBackground(Brand.card)
-                .animation(.snappy, value: pro.unlocked)
-
-                // What's linked comes first: it's what you check most often.
-                if !model.hosts.isEmpty {
-                    Section {
-                        ForEach(model.hosts, id: \.self) { h in HostRow(alias: h, state: model.statuses[h]) }
-                            .onDelete { removing = $0.first.map { model.hosts[$0] } }
-                    } header: { Text("Computers") } footer: {
-                        Text("Swipe left on a computer to remove it.")
-                    }
-                    .listRowBackground(Brand.card)
-                }
-
-                Section {
-                    Button { model.requestLink() } label: {
-                        Label { Text("Link a computer").foregroundStyle(.primary) } icon: { IconTile(symbol: "plus", color: Brand.sky, filled: true) }
-                    }
-                } footer: {
-                    Text("Link a nearby Mac, Windows or Linux computer running ClipBubble. Get the free app at clipbubble.krnl.studio.")
-                }
-                .listRowBackground(Brand.card)
-
-                Section {
-                    Label { Text("In the Settings app: General → Keyboard → Keyboards → Add New Keyboard → ClipBubble. Then turn on Allow Full Access so it can reach your computers.") }
-                        icon: { IconTile(symbol: "keyboard.fill", color: Brand.peach, filled: true) }
-                    Button { UIApplication.shared.open(URL(string: UIApplication.openSettingsURLString)!) } label: {
-                        Label { Text("Open the Settings app").foregroundStyle(.primary) } icon: { IconTile(symbol: "gearshape.fill", color: Brand.cloud, filled: true) }
-                    }
-                } header: { Text("Clipboard keyboard") } footer: {
-                    Text("Your history in any app: tap an item to type it. Full Access is what lets it reach your computers; ClipBubble never records what you type.")
-                }
-                .listRowBackground(Brand.card)
-
-                Section("Appearance") {
-                    Picker("Appearance", selection: $appearance) {
-                        ForEach(Appearance.allCases, id: \.self) { Text($0.rawValue) }
-                    }
-                    .pickerStyle(.segmented)
-                }
-                .listRowBackground(Brand.card)
-
-                Section {
-                    Button(role: .destructive) { confirmClear = true } label: {
-                        Label { Text("Clear history") } icon: { IconTile(symbol: "trash.fill", color: Brand.rose, filled: true) }
-                    }
-                } footer: {
-                    Text("Removes everything ClipBubble has kept, here and on your linked devices.")
-                }
-                .listRowBackground(Brand.card)
-
-                Section {
-                    Link(destination: URL(string: "https://clipbubble.krnl.studio/support")!) {
-                        Label { Text("Help and support").foregroundStyle(.primary) } icon: { IconTile(symbol: "questionmark", color: Brand.lavender, filled: true) }
-                    }
-                    Link(destination: URL(string: "https://clipbubble.krnl.studio/privacy")!) {
-                        Label { Text("Privacy policy").foregroundStyle(.primary) } icon: { IconTile(symbol: "hand.raised.fill", color: Brand.mint, filled: true) }
-                    }
-                } header: { Text("More") } footer: {
-                    Text("ClipBubble \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""). History stays on your devices and is deleted after 7 days.")
-                }
-                .listRowBackground(Brand.card)
+        Group {
+            List {
+                computers
+                appearanceSection
+                clipboardSettings
+                support
             }
+            .listStyle(.plain)
+            .listSectionSpacing(.compact)
+            .contentMargins(.horizontal, 2, for: .scrollContent)
+            .contentMargins(.top, 0, for: .scrollContent)
+            .environment(\.defaultMinListRowHeight, 50)
             .brandForm()
-            .navigationTitle("Settings")
             .toast(model.line)
             .confirmationDialog("Clear your history here and on your linked devices?", isPresented: $confirmClear, titleVisibility: .visible) {
                 Button("Clear history", role: .destructive) { model.clearHistory() }
@@ -1361,15 +1353,11 @@ struct SettingsView: View {
     }
 }
 
-extension SettingsView {
-    /// Under "ClipBubble Pro": what it costs, or why it's on.
-    fileprivate var proStatus: String {
-        switch pro.source {
-        case .beta?: return "On for TestFlight testers: every computer and all 7 days"
-        case .early?: return "Unlocked for early supporters. Thank you!"
-        case .purchase?: return "Unlocked. Thank you!"
-        case nil: return "Every computer and all 7 days, \(pro.price) once"
-        }
+private extension View {
+    func settingsNote() -> some View {
+        font(.read(14, relativeTo: .footnote))
+            .foregroundStyle(Brand.muted)
+            .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -1380,7 +1368,7 @@ struct LinkSheet: View {
 
     var body: some View {
         NavigationStack {
-            Form {
+            List {
                 Section {
                     if let verification = model.verification {
                         verificationCard(verification)
@@ -1401,42 +1389,45 @@ struct LinkSheet: View {
                         }
                     }
                 } header: {
-                    Text("Nearby Computers")
+                    Text("NEARBY COMPUTERS").font(.fact(12)).tracking(0.5).foregroundStyle(Brand.muted)
                 } footer: {
                     if !model.linking {
                         VStack(alignment: .leading, spacing: 8) {
-                            Label("Syncs when both are on the same Wi-Fi", systemImage: "wifi").fontWeight(.semibold)
-                            Text("Open ClipBubble on your Mac, Windows or Linux computer. Linking syncs new copies and the last 7 days of ClipBubble history between your devices.")
-                        }
+                            Label("Use the same Wi-Fi", systemImage: "wifi").font(.label(15, relativeTo: .subheadline)).foregroundStyle(Brand.text)
+                            Text("Open ClipBubble on your computer. Once linked, both devices share new clips and recent history.")
+                                .settingsNote()
+                        }.padding(.vertical, 4)
                     }
                 }
-                .listRowBackground(Brand.card)
+                .listRowBackground(Color.clear)
 
                 Section {
                     Button {
                         scanFailed = !DataScannerViewController.isSupported
                         scanning = !scanFailed
                     } label: {
-                        Label { Text("Scan QR Code").foregroundStyle(.primary) } icon: { IconTile(symbol: "qrcode.viewfinder", color: Brand.sky, filled: true) }
+                        Label { Text("Scan QR Code").foregroundStyle(.primary) } icon: { IconTile(symbol: "qrcode.viewfinder", color: K.pearl, filled: true) }
                     }
                     if scanFailed {
                         Text("Use the Camera app to scan the code, or allow camera access for ClipBubble in Settings.")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
-                }
-                .listRowBackground(Brand.card)
-                .disabled(model.linking)
-
-                Section {
-                    DisclosureGroup("Advanced (SSH)") {
+                    DisclosureGroup {
                         NavigationLink { ManualLink() } label: {
                             Label("Enter a user and address", systemImage: "terminal")
                         }
+                    } label: {
+                        Label { Text("Advanced (SSH)").foregroundStyle(Brand.text) } icon: { IconTile(symbol: "terminal", color: K.fog, filled: true) }
                     }
+                } header: {
+                    Text("OTHER WAYS TO LINK").font(.fact(12)).tracking(0.5).foregroundStyle(Brand.muted)
                 }
-                .listRowBackground(Brand.card)
+                .listRowBackground(Color.clear)
                 .disabled(model.linking)
             }
+            .listStyle(.plain)
+            .contentMargins(.horizontal, 4, for: .scrollContent)
+            .environment(\.defaultMinListRowHeight, 54)
             .brandForm()
             .navigationTitle("Link a computer")
             .navigationBarTitleDisplayMode(.inline)
@@ -1457,34 +1448,25 @@ struct LinkSheet: View {
         let linked = model.statuses[alias]?.ok == true
         return HStack(spacing: 12) {
             Image(systemName: ComputerOS.symbol(computer.os))
-                .font(.system(size: 18, weight: .semibold)).foregroundStyle(Brand.ink)
+                .font(.system(size: 18, weight: .medium)).foregroundStyle(Brand.text)
                 .frame(width: 44, height: 44)
-                .background(Brand.sky, in: Circle())
+                .background(Brand.wash, in: RoundedRectangle(cornerRadius: 9))
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
-                Text(computer.name).font(.body.weight(.semibold)).fontDesign(.rounded)
+                Text(computer.name).font(.label(16))
                 Text(ComputerOS.name(computer.os))
-                    .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
-                    .padding(.horizontal, 7).padding(.vertical, 2)
-                    .background(Brand.wash, in: Capsule())
+                    .font(.fact(12)).foregroundStyle(Brand.muted)
             }
             Spacer()
             if linked {
-                Label("Linked", systemImage: "checkmark.circle.fill").font(.caption.weight(.semibold)).foregroundStyle(.green)
+                Label("Linked", systemImage: "checkmark").font(.label(13)).foregroundStyle(Brand.success)
             } else {
-                Button { model.pairNearby(computer) } label: {
-                    Text("Link")
-                        .font(.subheadline.weight(.bold)).fontDesign(.rounded).foregroundStyle(Brand.ink)
-                        .padding(.horizontal, 16).padding(.vertical, 8)
-                        .background(Brand.sky, in: Capsule())
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                }
-                    .buttonStyle(Pressable())
+                Button("Link") { model.pairNearby(computer) }
+                    .buttonStyle(MobileButton(compact: true))
                     .accessibilityLabel("Link \(computer.name)")
             }
         }
-        .padding(.vertical, 6)
+        .padding(.vertical, 1)
     }
 
     private func verificationCard(_ verification: Model.Verification) -> some View {
@@ -1492,7 +1474,7 @@ struct LinkSheet: View {
             if let code = verification.code {
                 Text("Confirm this code on \(verification.name)").font(.headline)
                 Text(code)
-                    .font(.system(size: 44, weight: .heavy, design: .rounded).monospacedDigit())
+                    .font(.fact(40)).minimumScaleFactor(0.65).lineLimit(1)
                     .foregroundStyle(Brand.tint)
                     .accessibilityLabel(code.filter(\.isNumber).map(String.init).joined(separator: " "))
                 Text("Tap Allow on your computer.").foregroundStyle(.secondary)
@@ -1526,33 +1508,16 @@ struct LinkSheet: View {
     }
 }
 
-/// While nothing nearby has shown up: the mascot with rings rippling out from it.
 struct Searching: View {
-    @State private var on = false
-    @Environment(\.accessibilityReduceMotion) private var still
-
     var body: some View {
-        VStack(spacing: 14) {
-            ZStack {
-                ForEach(0..<3) { i in
-                    if still {
-                        // Reduce Motion: the same rings, resting, instead of ripples (which would otherwise vanish).
-                        Circle().stroke(Brand.sky, lineWidth: 1.5)
-                            .scaleEffect(1.25 + Double(i) * 0.4).opacity(0.7 - Double(i) * 0.22)
-                    } else {
-                        Circle().stroke(Brand.sky, lineWidth: 1.5)
-                            .scaleEffect(on ? 2.2 : 0.7).opacity(on ? 0 : 0.9)
-                            .animation(.easeOut(duration: 2.4).repeatForever(autoreverses: false).delay(Double(i) * 0.8), value: on)
-                    }
-                }
-                Mascot(size: 52, ring: false)
-            }
-            .frame(width: 52, height: 52).frame(height: 110)
-            Text("Looking for nearby computers…").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
+        HStack(spacing: 14) {
+            ClipBadge(size: 42)
+            Text("Looking for nearby computers…").font(.label(16))
+                .foregroundStyle(Brand.text).fixedSize(horizontal: false, vertical: true)
+            Spacer()
+            ProgressView().tint(Brand.tint)
         }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 6)
-        .onAppear { on = true }
+        .padding(.vertical, 12)
         .accessibilityElement(children: .combine)
     }
 }
@@ -1598,9 +1563,7 @@ struct ManualLink: View {
 
     private func add() {
         guard SSHTarget(trimmed) != nil else { return }
-        guard model.canLinkAnother else { return model.limitReached() }
         model.add(trimmed)
-        SyncEngine.shared.redial(trimmed)
         model.say("Linking with \(trimmed)…")
         alias = ""
     }

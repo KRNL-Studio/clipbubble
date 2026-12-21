@@ -15,6 +15,22 @@ struct RedactElement: Equatable {
     var area: CGFloat { rect.width * rect.height }
 }
 
+/// Explicit modes make word and picture selection discoverable without modifier keys.
+enum RedactScope: String, CaseIterable {
+    case items = "Items", words = "Words", images = "Images"
+
+    func targets(in elements: [RedactElement]) -> [RedactElement] {
+        switch self {
+        case .items: return elements
+        case .words:
+            return elements.filter { $0.kind == .text }.flatMap { line in
+                (line.words.isEmpty ? [line.rect] : line.words).map { RedactElement(kind: .text, rect: $0) }
+            }
+        case .images: return elements.filter { $0.kind != .text }
+        }
+    }
+}
+
 /// A redaction already on the screenshot.
 struct RedactCover: Equatable {
     var id: UUID
@@ -186,6 +202,13 @@ enum RedactPick {
             // A loose box around a row of icons or avatars: each one is offered on its own instead.
             if i >= tight.count, candidates.filter({ $0 != r && r.insetBy(dx: -2, dy: -2).contains($0) }).count >= 2 { continue }
             // A card or panel of text, or a button that's mostly label: its lines already cover it.
+            // Vision sometimes cuts a loose salient box through a headline. A partial
+            // label with lots of flat space around it is a bad target for a single click.
+            if i >= tight.count, text.contains(where: { line in
+                let part = line.rect.intersection(r)
+                return !part.isEmpty && part.width >= r.width * 0.6 && part.height >= line.rect.height * 0.7
+                    && part.height >= r.height * 0.18 && !r.insetBy(dx: -2, dy: -2).contains(line.rect)
+            }) { continue }
             let inside = text.filter { r.insetBy(dx: -2, dy: -2).contains($0.rect) }
             guard inside.count < 2, !inside.contains(where: { $0.area > r.width * r.height * 0.2 }) else { continue }
             let textArea = text.reduce(CGFloat(0)) { sum, t in

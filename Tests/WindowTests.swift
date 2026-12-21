@@ -1,12 +1,49 @@
-import Foundation
+import AppKit
 
 func windowTests() {
+    let prompt = MCP.setupPrompt(binary: "/Applications/ClipBubble.app/Contents/MacOS/ClipBubble")
+    check(prompt.contains("--mcp") && prompt.contains("listing the available tool names") &&
+          !prompt.contains("clipboard_history") && !prompt.contains("clipboard_get") && !prompt.contains("clipboard_set"),
+          "the setup prompt verifies available tools without reading or changing clips")
+    // An unordered panel receives no display frames. Its dismissal must still complete exactly once.
+    let floating = FloatingPanel(size: NSSize(width: 64, height: 64), keyable: false)
+    var finished = 0
+    floating.fade.to(0, over: 0.025) { finished += 1 }
+    RunLoop.main.run(until: Date().addingTimeInterval(0.07))
+    check(!floating.isVisible && floating.alphaValue == 0 && finished == 1,
+          "an inactive display cannot strand a fading panel")
+    floating.fade.to(0, over: 0.025) { finished += 1 }
+    floating.fade.to(1, over: 0)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.07))
+    check(floating.alphaValue == 1 && finished == 1,
+          "restoring a panel cancels the previous dismissal deadline")
+
     let nav = AppNav()
     nav.page = .capture
-    nav.sidebarSelection.wrappedValue = nil
-    check(nav.page == .capture, "clearing the list selection keeps the current page")
+    check(nav.page == .capture && AppPage.groups.flatMap(\.1).filter { $0 == nav.page }.count == 1,
+          "the current page has exactly one selected tab in the rail")
+    let glide = (-10...110).map { WindowGlide.progress(Double($0) / 100) }
+    check(glide.first == 0 && glide.last == 1 && glide == glide.sorted(),
+          "tile docking never overshoots the corner or reverses direction")
 
     let model = Model()
+    let prior = try? Data(contentsOf: Mascots.settings)
+    try? Data(#"{"mascot":"purple","other":42}"#.utf8).write(to: Mascots.settings)
+    check(Mascots.active().kind == "mark" && Mascots.builtins.map(\.id) == ["krnl"],
+          "retired faces migrate to the ClipBubble mark")
+    Mascots.setActive("krnl")
+    let kept = (try? Data(contentsOf: Mascots.settings)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+    check(kept?["other"] as? Int == 42, "choosing a tile preserves other settings")
+    if let prior { try? prior.write(to: Mascots.settings) }
+    else { try? FileManager.default.removeItem(at: Mascots.settings) }
+    var opened: [URL] = []
+    model.openRedactionEditor = { opened.append($0) }
+    var localImage = Clip(id: -1, kind: "file", text: "/tmp/example.png", file: nil, source: "Screenshot", created: Date())
+    model.redact(localImage)
+    localImage.remote = true
+    model.redact(localImage)
+    model.redact(Clip(id: -2, kind: "text", text: "/tmp/example.png", file: nil, source: "Notes", created: Date()))
+    check(opened == [URL(fileURLWithPath: "/tmp/example.png")], "Redact opens local images only")
     let browser = HistoryBrowser(model: model)
     let now = Date()
     let prefix = "history_%_page"
@@ -90,6 +127,10 @@ private func shotCardReplacementTest() {
     card.state.dragStarted()
     let finishFirstDrag = card.state.dragEnded
     card.show(second, beside: bubble, in: screen)
+    var redacting: URL?
+    card.onRedact = { redacting = $0 }
+    card.state.redact()
+    check(redacting == second, "Redact on the card uses the latest screenshot")
     finishFirstDrag(true)
     RunLoop.main.run(until: Date().addingTimeInterval(0.4))
     check(card.isVisible && card.state.url == second && hidden == 0, "an older drag cannot dismiss the replacement shot card")

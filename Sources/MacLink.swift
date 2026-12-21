@@ -101,7 +101,7 @@ final class DirectRuntime {
                     let alias = DirectPeers.alias(for: found.id)
                     guard enabled.contains(alias), engine.statuses[alias]?.ok != true,
                           DirectPeers.peer(id: found.id)?.fingerprint.hasPrefix(found.fingerprintPrefix) == true else { continue }
-                    engine.redial(alias)
+                    engine.discovered(alias)
                 }
             }
         } else {

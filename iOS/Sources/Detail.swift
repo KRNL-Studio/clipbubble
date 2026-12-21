@@ -4,10 +4,12 @@ import UniformTypeIdentifiers
 
 struct PolishImage: Identifiable {
     let url: URL
+    var redact = false
+    var onSaved: ((Clip) -> Void)?
     var id: URL { url }
 }
 
-private extension Clip {
+extension Clip {
     var polishImage: PolishImage? {
         guard !remote, let imagePath, FileManager.default.isReadableFile(atPath: imagePath) else { return nil }
         return PolishImage(url: URL(fileURLWithPath: imagePath))
@@ -44,16 +46,16 @@ extension Model {
     }
 
     /// The editor's Save to History: the new picture joins the top of Recent.
-    func savePolishedImage(_ png: Data) async -> Bool {
-        guard await Task.detached(priority: .userInitiated, operation: {
+    func savePolishedImage(_ png: Data, for request: PolishImage) async -> Bool {
+        guard let savedHash = await Task.detached(priority: .userInitiated, operation: {
             Inbox.savePNG(png, source: "Polish")
-        }).value != nil else {
+        }).value, let saved = clip(savedHash), saved.polishImage != nil else {
             UINotificationFeedbackGenerator().notificationOccurred(.error)
             return false
         }
-        withAnimation(.snappy) { reload() }
-        UINotificationFeedbackGenerator().notificationOccurred(.success)
-        say("Polished copy saved")
+        request.onSaved?(saved)
+        reload()
+        say("Edited copy saved")
         return true
     }
 }
@@ -77,6 +79,7 @@ struct ClipMenu: View {
             Button { model.get(clip) } label: { Label("Get from \(model.devices[clip.origin] ?? "computer")", systemImage: "icloud.and.arrow.down") }
         } else {
             if let image = clip.polishImage {
+                Button { model.polish(PolishImage(url: image.url, redact: true)) } label: { Label("Redact", systemImage: "eye.slash") }
                 Button { model.polish(image) } label: { Label("Edit", systemImage: "pencil") }
                 Button { model.polishAndCopy(image) } label: { Label("Polish and Copy", systemImage: "sparkles") }
                     .disabled(model.quickPolishing)
@@ -110,11 +113,11 @@ struct ClipPreview: View {
             FillThumb(p).frame(width: size.width, height: size.height)
         } else if clip.kind == "text" {
             Text(clip.text.trimmingCharacters(in: .whitespacesAndNewlines))
-                .font(.body).lineLimit(18)
+                .font(.read(17)).lineLimit(18)
                 .padding(18).frame(width: 340, alignment: .leading)
         } else {
             VStack(spacing: 10) {
-                Image(systemName: clip.remote ? "icloud.and.arrow.down" : "doc.fill").font(.system(size: 44)).foregroundStyle(clip.remote ? .teal : .orange)
+                Image(systemName: clip.remote ? "icloud.and.arrow.down" : "doc.fill").font(.system(size: 44)).foregroundStyle(Brand.tint)
                 Text(clip.names).font(.subheadline).multilineTextAlignment(.center).lineLimit(6)
             }
             .padding(24).frame(width: 300)
@@ -155,6 +158,7 @@ struct ClipDetail: View {
     /// Text this long already takes a while to scroll, and a megabyte of it freezes the app.
     private static let shownLength = 20_000
     private let item: Clip
+    @State private var currentHash: String
     @State private var confirmDelete = false
     /// Starts as the row's copy, so the screen never opens on "Item deleted"; the whole item replaces it at once.
     @State private var live: Clip?
@@ -164,6 +168,7 @@ struct ClipDetail: View {
 
     init(clip: Clip) {
         item = clip
+        _currentHash = State(initialValue: clip.hash)
         _live = State(initialValue: clip)
         _length = State(initialValue: clip.kind == "text" ? clip.text.count : 0)
     }
@@ -171,18 +176,19 @@ struct ClipDetail: View {
     var body: some View {
         Group {
             if let live {
-                detail(live)
+                detail(live).id(live.hash)
             } else {
                 ContentUnavailableView("Item deleted", systemImage: "trash",
                                        description: Text("This item is no longer in your ClipBubble history."))
             }
         }
         .background(Brand.background)
-        .navigationTitle(item.look.name)
+        .toolbar(.hidden, for: .tabBar)
+        .navigationTitle(currentHash != item.hash || live?.source == "Polish" ? "Edited image" : item.look.name)
         .navigationBarTitleDisplayMode(.inline)
         .toast(model.line)
         .onChange(of: model.revision, initial: true) {
-            live = model.clip(item.hash)
+            live = model.clip(currentHash)
             if live == nil { confirmDelete = false }
             // An item's text never changes, so the whole of it is counted once.
             if !counted, let live, live.kind == "text" { length = live.text.count; counted = true }
@@ -197,7 +203,7 @@ struct ClipDetail: View {
                 if dynamicTypeSize.isAccessibilitySize {
                     VStack { detailActions(clip, image: image, device: device, fitsRow: false) }
                 }
-                if let t = model.transfers[clip.hash] { TransferRow(hash: clip.hash, transfer: t).card() }
+                if let t = model.transfers[clip.hash] { TransferRow(hash: clip.hash, transfer: t).brandCard() }
                 content(clip, device: device)
                 details(clip, device: device)
             }
@@ -232,39 +238,38 @@ struct ClipDetail: View {
         }
     }
 
+    private func edit(_ image: PolishImage, redact: Bool = false) {
+        model.polish(PolishImage(url: image.url, redact: redact) { saved in
+            // Share, Copy, Delete and subsequent history refreshes must all address this exact export.
+            currentHash = saved.hash
+            live = saved
+            confirmDelete = false
+        })
+    }
+
     @ViewBuilder private func detailActions(_ clip: Clip, image: PolishImage?, device: String, fitsRow: Bool) -> some View {
+        if let image {
+            Button { edit(image, redact: true) } label: {
+                Label("Redact", systemImage: "eye.slash").fixedSize(horizontal: fitsRow, vertical: true)
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(MobileButton())
+            Menu {
+                Button { edit(image) } label: { Label("Edit image", systemImage: "pencil") }
+                Button { model.polishAndCopy(image) } label: { Label("Polish and copy", systemImage: "sparkles") }
+                    .disabled(model.quickPolishing)
+            } label: {
+                Label("Edit", systemImage: "slider.horizontal.3").fixedSize(horizontal: fitsRow, vertical: true)
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(MobileButton(primary: false))
+        }
         Button { model.copy(clip) } label: {
             Label(clip.remote ? "Get from \(device)" : "Copy", systemImage: clip.remote ? "icloud.and.arrow.down" : "doc.on.doc")
-                .fixedSize(horizontal: fitsRow && image != nil, vertical: false)
-                .frame(maxWidth: .infinity, minHeight: 44)
+                .fixedSize(horizontal: fitsRow && image != nil, vertical: true)
+                .frame(maxWidth: .infinity)
         }
-        .buttonStyle(GlowButton())
-        if let image {
-            Button { model.polish(image) } label: {
-                Label("Edit", systemImage: "pencil")
-                    .fixedSize(horizontal: fitsRow, vertical: !fitsRow)
-                    .frame(maxWidth: .infinity, minHeight: 44)
-            }
-            .buttonStyle(.bordered)
-            .buttonBorderShape(.capsule)
-            Button { model.polishAndCopy(image) } label: {
-                Label {
-                    Text("Polish and Copy")
-                } icon: {
-                    // The sparkles turn into a spinner while it renders, without the button changing size.
-                    ZStack {
-                        Image(systemName: "sparkles").opacity(model.quickPolishing ? 0 : 1)
-                        if model.quickPolishing { ProgressView().controlSize(.small) }
-                    }
-                }
-                .fixedSize(horizontal: fitsRow, vertical: !fitsRow)
-                .frame(maxWidth: .infinity, minHeight: 44)
-            }
-            .buttonStyle(.bordered)
-            .buttonBorderShape(.capsule)
-            .disabled(model.quickPolishing)
-            .animation(.snappy, value: model.quickPolishing)
-        }
+        .buttonStyle(MobileButton(primary: image == nil))
     }
 
     @ViewBuilder private func content(_ clip: Clip, device: String) -> some View {
@@ -273,16 +278,16 @@ struct ClipDetail: View {
         } else if clip.kind == "text" {
             VStack(alignment: .leading, spacing: 12) {
                 let shown = clip.text.prefix(Self.shownLength)
-                Text(String(shown)).font(.body).textSelection(.enabled)
+                Text(String(shown)).font(.read(17)).textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 if shown.endIndex < clip.text.endIndex {
                     Text("Showing the start of it. Copy and Share take all of it.").font(.footnote).foregroundStyle(.secondary)
                 }
                 if clip.look == .link, let url = URL(string: clip.text.trimmingCharacters(in: .whitespacesAndNewlines)) {
-                    Link(destination: url) { Label("Open link", systemImage: "safari") }.font(.body.weight(.medium))
+                    Link(destination: url) { Label("Open link", systemImage: "safari") }.font(.label(16))
                 }
             }
-            .card()
+            .brandCard()
         } else {
             VStack(alignment: .leading, spacing: 10) {
                 if clip.remote {
@@ -291,16 +296,16 @@ struct ClipDetail: View {
                 }
                 ForEach(clip.kind == "image" ? [clip.file ?? "Image"] : clip.paths, id: \.self) { p in
                     HStack(spacing: 12) {
-                        Image(systemName: "doc.fill").font(.title2).foregroundStyle(.orange)
+                        Image(systemName: "doc.fill").font(.title2).foregroundStyle(Brand.tint)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text((p as NSString).lastPathComponent).font(.body).lineLimit(2)
+                            Text((p as NSString).lastPathComponent).font(.read(17)).lineLimit(2)
                             if let size = fileSize(p) { Text(size).font(.caption).foregroundStyle(.secondary) }
                         }
                     }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .card()
+            .brandCard()
         }
     }
 
@@ -308,22 +313,22 @@ struct ClipDetail: View {
         VStack(spacing: 0) {
             row("From", device)
             Divider()
-            row("How", clip.source)
+            row("Source", clip.source)
             Divider()
-            row("When", clip.created.formatted(date: .abbreviated, time: .shortened))
+            row("Saved", clip.created.formatted(date: .abbreviated, time: .shortened))
             if clip.kind == "text" {
                 Divider()
                 row("Length", length == 1 ? "1 character" : "\(length.formatted()) characters")
             }
         }
-        .card(padding: 0)
+        .brandCard(padding: 0)
     }
 
     private func row(_ label: String, _ value: String) -> some View {
         HStack {
-            Text(label).foregroundStyle(.secondary)
+            Text(label).font(.read(14, relativeTo: .subheadline)).foregroundStyle(Brand.muted)
             Spacer()
-            Text(value).multilineTextAlignment(.trailing)
+            Text(value).font(.label(15, relativeTo: .subheadline)).foregroundStyle(Brand.text).multilineTextAlignment(.trailing)
         }
         .font(.subheadline)
         .padding(.horizontal, 16).padding(.vertical, 12)
@@ -455,13 +460,5 @@ struct TransferRow: View {
             .accessibilityElement(children: .combine)
             Button("Cancel") { SyncEngine.shared.cancelTransfer(hash) }.buttonStyle(.borderless).font(.subheadline)
         }
-    }
-}
-
-private extension View {
-    func card(padding: CGFloat = 16) -> some View {
-        self.padding(padding)
-            .background(Brand.card, in: RoundedRectangle(cornerRadius: Brand.radius, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: Brand.radius, style: .continuous).strokeBorder(Brand.hairline, lineWidth: 0.5))
     }
 }

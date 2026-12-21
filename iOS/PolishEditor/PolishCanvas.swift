@@ -123,12 +123,7 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
         var omega: CGFloat = 19
     }
 
-    // ClipBubble brand accent (#2F7FD8 light / #9CCBFF dark), self-contained for both app and action extension targets.
-    private static let brandAccent = UIColor { traits in
-        traits.userInterfaceStyle == .dark
-            ? UIColor(red: 0x9C / 255.0, green: 0xCB / 255.0, blue: 0xFF / 255.0, alpha: 1)
-            : UIColor(red: 0x2F / 255.0, green: 0x7F / 255.0, blue: 0xD8 / 255.0, alpha: 1)
-    }
+    private static let brandAccent = UIColor(Brand.tint)
 
     private nonisolated static let handleHitRadius: CGFloat = 26
     private nonisolated static let doubleTapZoomScale: CGFloat = 2.2
@@ -403,9 +398,7 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
     }
 
     private var accentForeground: UIColor {
-        traitCollection.userInterfaceStyle == .dark
-            ? UIColor(red: 0x17 / 255.0, green: 0x21 / 255.0, blue: 0x2E / 255.0, alpha: 1)
-            : .white
+        UIColor(Brand.onSelected).resolvedColor(with: traitCollection)
     }
 
     // MARK: - Drawing

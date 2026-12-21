@@ -27,7 +27,7 @@ elif [[ -z $ID ]]; then
 fi
 rm -rf $APP && mkdir -p $APP/Contents/MacOS $APP/Contents/Resources
 cp Info.plist $APP/Contents/
-cp Assets/AppIcon.icns $APP/Contents/Resources/
+cp Assets/AppIcon.icns Assets/KRNL/* $APP/Contents/Resources/
 # The Linux app ships inside, so Settings can set up Linux hosts over SSH.
 mkdir -p $APP/Contents/Resources/linux
 cp -R Linux/clipbubble Linux/extension Linux/install.sh Linux/clipbubble.service $APP/Contents/Resources/linux/

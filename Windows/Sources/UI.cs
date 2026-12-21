@@ -28,7 +28,7 @@ namespace ClipBubble;
 // MARK: - Model
 
 /// What changed in the model, so views redraw only the part they show.
-enum Change { Clips, Recent, Query, Filter, Selection, Previewing, ShowSettings, Unseen, Mascot, Prefs, Shown, Transfers, Sync }
+enum Change { Clips, Recent, Query, Filter, Selection, Previewing, ShowSettings, Unseen, Mascot, Prefs, Shown, Transfers, Sync, Upgrade }
 
 /// The app's state. Views subscribe to `Changed` and redraw the part named in it, like a SwiftUI ObservableObject.
 sealed class Model
@@ -51,6 +51,11 @@ sealed class Model
     public bool ShowSettings { get => showSettings; set { showSettings = value; Raise(Change.ShowSettings); } }
     public int Unseen { get => unseen; set { unseen = value; Raise(Change.Unseen); } }
     int unseen;
+    /// Items free ClipBubble keeps but doesn't show, older than its 24 hours (Pro.cs).
+    public int Locked { get; private set; }
+    /// The ClipBubble Pro page over the panel, and why it opened ("history", "devices" or "settings"); null when closed.
+    public string? Upgrade { get => upgrade; set { upgrade = value; Raise(Change.Upgrade); } }
+    string? upgrade;
     public Mascot Mascot { get; private set; } = Mascots.Active();
     public List<Mascot> AllMascots { get; private set; } = Mascots.All();
     /// Reads happen here on the UI thread; every write goes through `Writer`.
@@ -90,6 +95,7 @@ sealed class Model
         Raise(Change.Filter);
         Previewing = false;
         ShowSettings = false;
+        if (upgrade != null) Upgrade = null;
         Reload();
         Selection = Clips.FirstOrDefault()?.Id;
     }
@@ -98,7 +104,9 @@ sealed class Model
     {
         var kind = Store.ParseKind(Filter);
         var source = Filter switch { "shots" => "Screenshot", "downloads" => "Downloads", _ => null };
-        Clips = Db.Clips(kind: kind, source: source, query: Query).Where(c => !deleting.Contains(c.Id)).ToList();
+        var since = Tier.SinceHours;
+        Clips = Db.Clips(kind: kind, source: source, query: Query, sinceHours: since).Where(c => !deleting.Contains(c.Id)).ToList();
+        Locked = since is { } hours ? (int)Db.CountOlder(hours, kind, source, Query) : 0;
         if (Clips.Any(c => c.Origin.Length > 0)) Devices = Db.DeviceNames();
         if (!Clips.Any(c => c.Id == Selection)) selection = Clips.FirstOrDefault()?.Id;
         Thumbs.Prewarm(Clips.Take(40));
@@ -107,7 +115,7 @@ sealed class Model
 
     public void ReloadRecent()
     {
-        Recent = Db.Clips(limit: 3 + deleting.Count).Where(c => !deleting.Contains(c.Id)).Take(3).ToList();
+        Recent = Db.Clips(limit: 3 + deleting.Count, sinceHours: Tier.SinceHours).Where(c => !deleting.Contains(c.Id)).Take(3).ToList();
         Thumbs.Prewarm(Recent);
         Raise(Change.Recent);
     }
@@ -273,24 +281,19 @@ sealed class Thumb : Border
 /// Fonts, colors and motion copied from the Mac app's SwiftUI values.
 static class UI
 {
-    public static readonly FontFamily Text = new("Segoe UI Variable Text, Segoe UI");
+    public static readonly FontFamily Text = new("pack://application:,,,/ClipBubble;component/Fonts/#Geist, Segoe UI Variable Text, Segoe UI");
     public static readonly FontFamily Icons = new("Segoe Fluent Icons, Segoe MDL2 Assets");
-    public static readonly Color Panel = Color.FromRgb(0x21, 0x1F, 0x1C);   // sampled from Assets/press/panel.png
-    public static readonly Brush Primary = White(0.85), Secondary = White(0.55), Tertiary = White(0.25);
-    public static readonly Color Accent = AccentColor();
+    public static readonly Color Panel = Color.FromRgb(24, 24, 22), Accent = Color.FromRgb(237, 80, 23);
+    public static readonly Color Green = Color.FromRgb(124, 216, 186), Orange = Color.FromRgb(255, 146, 94);
+    public static readonly Brush Paper = Solid(245, 244, 237), Ink = Solid(22, 22, 20), Muted = Solid(102, 102, 94);
+    public static readonly Brush Wash = Solid(228, 226, 218), Primary = Paper, Secondary = Solid(187, 185, 175), Tertiary = Solid(165, 164, 156);
     public static readonly Brush AccentBrush = Freeze(new SolidColorBrush(Accent));
-    public static readonly Color Green = Color.FromRgb(0x30, 0xD1, 0x58), Orange = Color.FromRgb(0xFF, 0x9F, 0x0A);
 
-    public static Brush White(double opacity) => Freeze(new SolidColorBrush(Color.FromArgb((byte)Math.Round(opacity * 255), 255, 255, 255)));
+    public static Brush White(double opacity) => Freeze(new SolidColorBrush(Color.FromArgb((byte)Math.Round(opacity * 255), 245, 244, 237)));
+    static Brush Solid(byte r, byte g, byte b) => Freeze(new SolidColorBrush(Color.FromRgb(r, g, b)));
     static Brush Freeze(Brush b) { b.Freeze(); return b; }
 
-    /// The Windows accent color, like the Mac's system accent.
-    static Color AccentColor()
-    {
-        if (Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\DWM", "AccentColor", null) is int abgr)
-            return Color.FromRgb((byte)abgr, (byte)(abgr >> 8), (byte)(abgr >> 16));
-        return Color.FromRgb(0x0A, 0x84, 0xFF);
-    }
+    public static double Glide(double t) => 1 - Math.Pow(1 - Math.Min(1, Math.Max(0, t)), 3);
 
     public static string Glyph(int code) => ((char)code).ToString();
     public static readonly string
@@ -354,47 +357,8 @@ static class UI
         return inside && path.StartsWith(home, StringComparison.OrdinalIgnoreCase) ? "~" + path.Substring(home.Length) : path;
     }
 
-    /// A shallow curve: `up` is a "^" (happy eye); otherwise a smile, optionally closed into an open mouth.
-    public static System.Windows.Shapes.Path Arc(double w, double h, bool up, bool closed = false, Color? fill = null, Color? stroke = null, double thickness = 0)
-    {
-        var y0 = up ? h : 0;
-        var ctrl = up ? -h : h * 2;
-        var fig = new PathFigure { StartPoint = new Point(0, y0), IsClosed = closed, IsFilled = closed };
-        fig.Segments.Add(new QuadraticBezierSegment(new Point(w / 2, ctrl), new Point(w, y0), true));
-        return new System.Windows.Shapes.Path
-        {
-            Width = w, Height = h, Data = new PathGeometry(new[] { fig }),
-            Fill = fill is { } f ? new SolidColorBrush(f) : null,
-            Stroke = stroke is { } s ? new SolidColorBrush(s) : null,
-            StrokeThickness = thickness, StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round,
-        };
-    }
-
-    public static readonly IEasingFunction Cubic = new CubicEase { EasingMode = EasingMode.EaseInOut };
-
-    /// SwiftUI's `.spring(response:dampingFraction:)`, run for as long as the spring takes to settle.
-    /// `from` restarts the motion from a fixed value; without it, it continues from wherever the value is now.
-    public static void Spring(IAnimatable target, DependencyProperty prop, double to, double response, double damping, double? from = null)
-    {
-        var ease = new SpringEase(response, damping);
-        target.BeginAnimation(prop, new DoubleAnimation(to, new Duration(TimeSpan.FromSeconds(ease.Settle))) { From = from, EasingFunction = ease });
-    }
-
     public static void Fade(UIElement target, double to, double seconds, double? from = null) =>
         target.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(to, new Duration(TimeSpan.FromSeconds(seconds))) { From = from });
-
-    /// SwiftUI keyframe tracks: each step animates to `value` over `seconds` with its own curve.
-    public static DoubleAnimationUsingKeyFrames Keyframes(params (double Value, double Seconds, IEasingFunction Ease)[] steps)
-    {
-        var anim = new DoubleAnimationUsingKeyFrames();
-        var t = 0.0;
-        foreach (var (value, seconds, ease) in steps)
-        {
-            t += seconds;
-            anim.KeyFrames.Add(new EasingDoubleKeyFrame(value, KeyTime.FromTimeSpan(TimeSpan.FromSeconds(t)), ease));
-        }
-        return anim;
-    }
 
     /// A dark menu like macOS's: rounded, accent highlight on the hovered item.
     public static ContextMenu Menu()
@@ -444,31 +408,6 @@ static class UI
         separator.Seal();
         return (frameTemplate, item, separator);
     });
-}
-
-/// A damped spring with SwiftUI's parameters: `response` is the period, `damping` the damping fraction.
-sealed class SpringEase : EasingFunctionBase
-{
-    readonly double omega, zeta;
-    public readonly double Settle;
-
-    public SpringEase(double response, double damping)
-    {
-        omega = 2 * Math.PI / response;
-        zeta = damping;
-        Settle = Math.Min(2, -Math.Log(0.001) / (zeta * omega));
-        EasingMode = EasingMode.EaseIn;
-    }
-
-    protected override double EaseInCore(double normalized)
-    {
-        var t = normalized * Settle;
-        if (zeta >= 1) return 1 - (1 + omega * t) * Math.Exp(-omega * t);
-        var wd = omega * Math.Sqrt(1 - zeta * zeta);
-        return 1 - Math.Exp(-zeta * omega * t) * (Math.Cos(wd * t) + zeta * omega / wd * Math.Sin(wd * t));
-    }
-
-    protected override Freezable CreateInstanceCore() => new SpringEase(2 * Math.PI / omega, zeta);
 }
 
 /// Icons for files and apps from the Windows shell, with transparency intact.
@@ -825,7 +764,7 @@ static class Alert
             var b = new Border
             {
                 CornerRadius = new CornerRadius(5), Padding = new Thickness(12, 3, 12, 4), Margin = new Thickness(8, 0, 0, 0), Cursor = Cursors.Arrow,
-                Background = primary ? UI.AccentBrush : UI.White(0.14), Child = UI.Label(label, 12, primary ? Brushes.White : UI.Primary, FontWeights.Medium),
+                Background = primary ? UI.AccentBrush : UI.White(0.14), Child = UI.Label(label, 12, primary ? UI.Ink : UI.Primary, FontWeights.Medium),
             };
             b.MouseLeftButtonUp += (_, _) => { result = primary; dialog.Close(); };
             return b;
@@ -844,20 +783,18 @@ static class Alert
     }
 }
 
-// MARK: - Bubble face
+// MARK: - Floating tile
 
 /// The 64 x 64 bubble: glass circle, mascot, unseen badge and the ring that flashes on capture.
 sealed class BubbleView : Grid
 {
     readonly Model model;
-    readonly Ellipse ring;
-    readonly ScaleTransform ringScale = new(1, 1);
-    readonly ScaleTransform hoverScale = new(1, 1);
+    readonly Border plate;
     readonly Grid face;
     readonly Border badge;
     readonly TextBlock badgeText;
     MascotView mascot;
-    public readonly Ellipse HitArea;
+    public readonly Rectangle HitArea;
     /// What a click does; screen readers press the bubble through this too.
     public Action Pressed = () => { };
 
@@ -879,28 +816,28 @@ sealed class BubbleView : Grid
     {
         this.model = model;
         Width = Height = 64;
-        face = new Grid { Width = 46, Height = 46, RenderTransformOrigin = new Point(0.5, 0.5), RenderTransform = hoverScale };
-        face.Children.Add(Glass.ShadowOf(new Ellipse { Fill = Brushes.Black }, 10, 2, 0.35));
-        face.Children.Add(new Ellipse { Fill = new SolidColorBrush(Color.FromArgb(0xE6, UI.Panel.R, UI.Panel.G, UI.Panel.B)) });
-        ring = new Ellipse { Stroke = UI.AccentBrush, StrokeThickness = 2, Opacity = 0, RenderTransformOrigin = new Point(0.5, 0.5), RenderTransform = ringScale };
-        face.Children.Add(ring);
-        face.Children.Add(new Ellipse { Fill = new LinearGradientBrush(Color.FromArgb(41, 255, 255, 255), Colors.Transparent, new Point(0.5, 0), new Point(0.5, 0.5)) });
-        face.Children.Add(new Ellipse { StrokeThickness = 1, Stroke = new LinearGradientBrush(Color.FromArgb(115, 255, 255, 255), Color.FromArgb(20, 255, 255, 255), 90) });
+        face = new Grid { Width = 40, Height = 40 };
+        face.Children.Add(Glass.ShadowOf(new Border { CornerRadius = new CornerRadius(10), Background = Brushes.Black }, 6, 2, 0.24));
+        plate = new Border
+        {
+            CornerRadius = new CornerRadius(10), Background = new SolidColorBrush(UI.Panel),
+            BorderThickness = new Thickness(1), BorderBrush = UI.White(0.24),
+        };
+        face.Children.Add(plate);
         mascot = new MascotView(model.Mascot);
         face.Children.Add(mascot);
         Children.Add(face);
 
-        badgeText = new TextBlock { FontFamily = UI.Text, FontSize = 10, FontWeight = FontWeights.Bold, Foreground = Brushes.White, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+        badgeText = new TextBlock { FontFamily = UI.Text, FontSize = 11, FontWeight = FontWeights.Bold, Foreground = UI.Ink, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
         badge = new Border
         {
-            MinWidth = 18, Height = 18, Padding = new Thickness(5, 0, 5, 0), CornerRadius = new CornerRadius(9),
-            Background = UI.AccentBrush, BorderBrush = UI.White(0.35), BorderThickness = new Thickness(1), Child = badgeText,
+            MinWidth = 19, Height = 19, Padding = new Thickness(4, 0, 4, 0), CornerRadius = new CornerRadius(5),
+            Background = UI.AccentBrush, BorderBrush = UI.Ink, BorderThickness = new Thickness(1), Child = badgeText,
             HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top,
-            Margin = new Thickness(0, 9 - 5, 9 - 5, 0), Visibility = Visibility.Collapsed,
-            RenderTransformOrigin = new Point(0.5, 0.5), RenderTransform = new ScaleTransform(1, 1),
+            Margin = new Thickness(0, 6, 6, 0), Visibility = Visibility.Collapsed,
         };
         Children.Add(badge);
-        HitArea = new Ellipse { Width = 46, Height = 46, Fill = Brushes.Transparent };
+        HitArea = new Rectangle { Width = 64, Height = 64, RadiusX = 12, RadiusY = 12, Fill = Brushes.Transparent };
         Children.Add(HitArea);
         model.Changed += what =>
         {
@@ -919,35 +856,13 @@ sealed class BubbleView : Grid
     public void SetMood(bool hover, bool pressed, bool happy)
     {
         mascot.Update(hover, pressed, happy);
-        UI.Spring(hoverScale, ScaleTransform.ScaleXProperty, hover ? 1.06 : 1, 0.2, 0.7);
-        UI.Spring(hoverScale, ScaleTransform.ScaleYProperty, hover ? 1.06 : 1, 0.2, 0.7);
-    }
-
-    public void Wiggle() => mascot.Wiggle();
-
-    /// The mascot hops and the accent ring ripples out.
-    public void Pulse()
-    {
-        mascot.Hop();
-        var grow = new DoubleAnimation(1, 1.55, TimeSpan.FromSeconds(0.7)) { EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut } };
-        ringScale.BeginAnimation(ScaleTransform.ScaleXProperty, grow);
-        ringScale.BeginAnimation(ScaleTransform.ScaleYProperty, grow);
-        ring.BeginAnimation(OpacityProperty, new DoubleAnimation(0.8, 0, TimeSpan.FromSeconds(0.7)) { EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut } });
+        plate.BorderBrush = happy || pressed ? UI.AccentBrush : hover ? UI.Paper : UI.White(0.24);
     }
 
     void UpdateBadge()
     {
-        var show = model.Unseen > 0;
         badgeText.Text = Math.Min(model.Unseen, 99).ToString();
-        var scale = (ScaleTransform)badge.RenderTransform;
-        if (show && badge.Visibility != Visibility.Visible)
-        {
-            badge.Visibility = Visibility.Visible;
-            UI.Spring(scale, ScaleTransform.ScaleXProperty, 1, 0.25, 0.7, from: 0);
-            UI.Spring(scale, ScaleTransform.ScaleYProperty, 1, 0.25, 0.7, from: 0);
-            UI.Fade(badge, 1, 0.2, from: 0);
-        }
-        else if (!show) badge.Visibility = Visibility.Collapsed;
+        badge.Visibility = model.Unseen > 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 }
 
@@ -974,7 +889,8 @@ sealed class Row : Border
     readonly Model model;
     bool selected;
     TextBlock? hint;
-    readonly TextBlock subtitle;
+    readonly TextBlock title, subtitle;
+    readonly bool peek;
     readonly StackPanel side = new() { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
     Point? down;
 
@@ -982,7 +898,8 @@ sealed class Row : Border
     {
         this.clip = clip;
         this.model = model;
-        Height = 46;
+        peek = index < 0;
+        Height = 34;
         Padding = new Thickness(8, 0, 8, 0);
         CornerRadius = new CornerRadius(9);
         Cursor = Cursors.Arrow;
@@ -994,18 +911,17 @@ sealed class Row : Border
         var tile = new Tile(clip) { Margin = new Thickness(0, 0, 10, 0) };
         grid.Children.Add(tile);
 
-        var texts = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-        var title = UI.Label(Title(), 13, UI.Primary, FontWeights.Medium);
-        texts.Children.Add(title);
-        var meta = new DockPanel { Margin = new Thickness(0, 2, 0, 0), LastChildFill = true };
-        if (SourceIcon() is { } icon) { icon.Margin = new Thickness(0, 0, 4, 0); meta.Children.Add(icon); }
-        subtitle = UI.Label(Subtitle(), 11, UI.Secondary);
-        meta.Children.Add(subtitle);
-        texts.Children.Add(meta);
-        Grid.SetColumn(texts, 1);
-        grid.Children.Add(texts);
+        title = UI.Label(Title(), 13, UI.Ink, FontWeights.Medium);
+        title.VerticalAlignment = VerticalAlignment.Center;
+        Grid.SetColumn(title, 1);
+        grid.Children.Add(title);
 
         var trailing = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        subtitle = UI.Label("", 11, UI.Muted);
+        subtitle.MaxWidth = peek ? 46 : 108;
+        subtitle.Margin = new Thickness(6, 0, 6, 0);
+        subtitle.VerticalAlignment = VerticalAlignment.Center;
+        trailing.Children.Add(subtitle);
         trailing.Children.Add(side);
         if (index is >= 0 and < 9)
         {
@@ -1023,7 +939,7 @@ sealed class Row : Border
         if (clip.Kind == ClipKind.Image && clip.ImagePath is { } p && Thumbs.SizeOf(p) == null)
             Thumbs.Load(p, 64, _ => title.Text = Title());
 
-        MouseEnter += (_, _) => { if (!selected) Background = UI.White(0.06); };
+        MouseEnter += (_, _) => { if (!selected) Background = UI.Wash; };
         MouseLeave += (_, _) => { if (!selected) Background = Brushes.Transparent; down = null; };
         MouseLeftButtonDown += (_, e) => down = e.GetPosition(this);
         MouseMove += (_, e) =>
@@ -1061,8 +977,10 @@ sealed class Row : Border
         set
         {
             selected = value;
-            Background = selected ? UI.White(0.12) : IsMouseOver ? UI.White(0.06) : Brushes.Transparent;
-            if (hint != null) hint.Foreground = selected ? UI.Secondary : UI.Tertiary;
+            Background = selected ? UI.Ink : IsMouseOver ? UI.Wash : Brushes.Transparent;
+            title.Foreground = selected ? UI.Paper : UI.Ink;
+            subtitle.Foreground = selected ? UI.Secondary : UI.Muted;
+            if (hint != null) hint.Foreground = selected ? UI.Secondary : UI.Muted;
         }
     }
 
@@ -1070,7 +988,11 @@ sealed class Row : Border
     void UpdateTransfer()
     {
         side.Children.Clear();
-        subtitle.Text = Subtitle();
+        var age = UI.Ago(clip.Created);
+        var source = clip.Origin.Length > 0 ? DeviceName : clip.Source;
+        subtitle.Text = peek || clip.Remote || string.IsNullOrWhiteSpace(source) ? age :
+            Store.Head(source, 12) + (source.Length > 12 ? "…" : "") + "  " + age;
+        ToolTip = Subtitle();
         if (model.Transfers.TryGetValue(clip.Hash, out var t))
         {
             side.Children.Add(new ProgressBar { Width = 44, Height = 4, Value = t.Fraction, Maximum = 1, VerticalAlignment = VerticalAlignment.Center, Foreground = UI.AccentBrush, Background = UI.White(0.1), BorderThickness = new Thickness(0) });
@@ -1083,8 +1005,8 @@ sealed class Row : Border
         }
         else if (clip.Remote)
         {
-            var get = new Border { CornerRadius = new CornerRadius(5), Background = UI.White(0.1), Padding = new Thickness(8, 2, 8, 2), Cursor = Cursors.Hand, ToolTip = "Download it from the other machine" };
-            get.Child = UI.Label("Get", 11, UI.Primary, FontWeights.Medium);
+            var get = new Border { CornerRadius = new CornerRadius(5), Background = UI.Wash, Padding = new Thickness(8, 2, 8, 2), Cursor = Cursors.Hand, ToolTip = "Download it from the other machine" };
+            get.Child = UI.Label("Get", 11, UI.Ink, FontWeights.Medium);
             get.MouseLeftButtonUp += (_, e) => { e.Handled = true; model.Sync?.Get(clip.Hash); };
             side.Children.Add(get);
         }
@@ -1116,20 +1038,6 @@ sealed class Row : Border
         }
         menu.Items.Add(new Separator());
         Add("Delete", () => model.Delete(clip));
-    }
-
-    FrameworkElement? SourceIcon() => clip.Source switch
-    {
-        "Screenshot" => UI.Icon(UI.Camera, 9.5),
-        "Downloads" => UI.Icon(UI.Download, 9.5),
-        _ => Apps.ExePath(clip.Source) is { } exe ? Sized(Shell.IconImage(exe, 32), 12) : null,
-    };
-
-    static Image Sized(Image image, double size)
-    {
-        image.Width = image.Height = size;
-        image.VerticalAlignment = VerticalAlignment.Center;
-        return image;
     }
 
     /// Only the start of the text matters for a row, so long copies don't slow the list.
@@ -1185,15 +1093,15 @@ sealed class Tile : Border
 {
     public Tile(Clip clip)
     {
-        Width = Height = 30;
-        CornerRadius = new CornerRadius(7);
+        Width = Height = 22;
+        CornerRadius = new CornerRadius(5);
         ClipToBounds = true;
         BorderBrush = UI.White(0.08);
         BorderThickness = new Thickness(1);
         if (clip.ImagePath is { } img)
         {
             Child = new Thumb(img, 64);
-            Clip = new RectangleGeometry(new Rect(0, 0, 30, 30), 7, 7);
+            Clip = new RectangleGeometry(new Rect(0, 0, 22, 22), 5, 5);
         }
         else if (clip.Paths.FirstOrDefault() is { } p)
         {
@@ -1203,21 +1111,21 @@ sealed class Tile : Border
             Child = icon;
         }
         else if (UI.HexColor(clip.Text) is { } c) Background = new SolidColorBrush(c);
-        else if (UI.IsUrl(clip.Text)) Symbol(UI.Link, Color.FromRgb(0x0A, 0x84, 0xFF), angle: -45);   // SF Symbols' link is diagonal
+        else if (UI.IsUrl(clip.Text)) Symbol(UI.Link, Color.FromRgb(168, 60, 11), angle: -45);   // SF Symbols' link is diagonal
         else
         {
             // SF Symbols' text.alignleft: four rounded lines, heavier than the Fluent glyph.
-            Background = new SolidColorBrush(Color.FromArgb(31, 255, 255, 255));
+            Background = UI.Wash;
             var lines = new Canvas { Width = 12, Height = 10, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
             foreach (var (y, w) in new[] { (0.75, 12.0), (3.6, 8.0), (6.4, 12.0), (9.25, 7.0) })
-                lines.Children.Add(new Line { X1 = 0.75, X2 = w - 0.75, Y1 = y, Y2 = y, Stroke = UI.White(0.85), StrokeThickness = 1.5, StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round });
+                lines.Children.Add(new Line { X1 = 0.75, X2 = w - 0.75, Y1 = y, Y2 = y, Stroke = UI.Muted, StrokeThickness = 1.5, StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round });
             Child = lines;
         }
     }
 
     void Symbol(string glyph, Color tint, double angle = 0)
     {
-        Background = new SolidColorBrush(Color.FromArgb(31, tint.R, tint.G, tint.B));
+        Background = UI.Wash;
         Child = new TextBlock
         {
             Text = glyph, FontFamily = UI.Icons, FontSize = 12, FontWeight = FontWeights.SemiBold,
@@ -1240,23 +1148,23 @@ sealed class PanelView : Grid
     readonly Grid listArea = new();
     readonly ListBox list;
     readonly Grid main = new();
-    readonly TranslateTransform lift = new();
+    readonly LockedRow locked;
     SettingsView? settings;
+    UpgradeView? upgrade;
 
     public PanelView(Model model, Func<SettingsView> makeSettings)
     {
         this.model = model;
-        Width = 420;
-        Height = 470;
-        RenderTransform = lift;
-        foreach (var h in new[] { 50, 0, 1, -1, 1, 36 })
+        Width = 400;
+        Height = 410;
+        foreach (var h in new[] { 40, 0, 0, -1, 0, 32 })
             main.RowDefinitions.Add(new RowDefinition { Height = h < 0 ? new GridLength(1, GridUnitType.Star) : h == 0 ? GridLength.Auto : new GridLength(h) });
 
         var header = new Grid { Margin = new Thickness(16, 0, 16, 0) };
         header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        header.Children.Add(UI.Icon(UI.Search, 16.5, UI.Secondary));
+        header.Children.Add(ClipMark.Design(21));
         search = new TextBox
         {
             FontFamily = UI.Text, FontSize = 16, Foreground = UI.Primary, CaretBrush = UI.Primary, Background = Brushes.Transparent,
@@ -1278,19 +1186,25 @@ sealed class PanelView : Grid
         search.TextChanged += (_, _) => { model.Query = search.Text; placeholder.Visibility = search.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed; };
         Add(header, 0);
 
-        var filterRow = new Grid { Margin = new Thickness(12, 0, 12, 8) };
+        var filterRow = new Grid { Margin = new Thickness(12, 0, 12, 0) };
         filterRow.Children.Add(filters);
         var tab = UI.Label("tab", 10, UI.Tertiary, FontWeights.Medium);
         tab.HorizontalAlignment = HorizontalAlignment.Right;
         tab.VerticalAlignment = VerticalAlignment.Center;
         filterRow.Children.Add(tab);
         Add(filterRow, 1);
-        Add(UI.Divider(), 2);
-
         list = LazyList();
         listArea.Children.Add(list);
-        Add(listArea, 3);
-        Add(UI.Divider(), 4);
+        // Below the list, the row that stands in for history free doesn't show.
+        var listColumn = new Grid();
+        listColumn.RowDefinitions.Add(new RowDefinition());
+        listColumn.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        listColumn.Children.Add(listArea);
+        locked = new LockedRow(model);
+        Grid.SetRow(locked, 1);
+        listColumn.Children.Add(locked);
+        Add(new Border { CornerRadius = new CornerRadius(11), Background = UI.Paper,
+            Margin = new Thickness(8, 0, 8, 0), Padding = new Thickness(3, 1, 3, 1), Child = listColumn }, 3);
         Add(Footer(), 5);
         Children.Add(main);
 
@@ -1311,6 +1225,7 @@ sealed class PanelView : Grid
                     if (model.ShowSettings) { settings = makeSettings(); Children.Add(settings); main.Visibility = Visibility.Hidden; }
                     else { if (settings != null) Children.Remove(settings); settings = null; main.Visibility = Visibility.Visible; search.Focus(); }
                     break;
+                case Change.Upgrade: ShowUpgrade(); break;
                 case Change.Shown: Opened(); break;
             }
         };
@@ -1320,12 +1235,22 @@ sealed class PanelView : Grid
 
     void Add(UIElement e, int row) { Grid.SetRow(e, row); main.Children.Add(e); }
 
+    /// ClipBubble Pro's page covers the list or Settings, whichever is showing, and gives it back when it closes.
+    void ShowUpgrade()
+    {
+        if (upgrade != null) Children.Remove(upgrade);
+        upgrade = model.Upgrade is { } reason ? new UpgradeView(model, reason) : null;
+        if (upgrade != null) Children.Add(upgrade);
+        var covered = upgrade != null;
+        if (settings != null) settings.Visibility = covered ? Visibility.Hidden : Visibility.Visible;
+        main.Visibility = covered || settings != null ? Visibility.Hidden : Visibility.Visible;
+        if (!covered) { if (settings != null) Keyboard.Focus(settings); else search.Focus(); }
+    }
+
     void Opened()
     {
         search.Focus();
         Keyboard.Focus(search);
-        lift.Y = 6;
-        UI.Spring(lift, TranslateTransform.YProperty, 0, 0.2, 0.9);
         if (list.Items.Count > 0) list.ScrollIntoView(list.Items[0]);
     }
 
@@ -1359,9 +1284,9 @@ sealed class PanelView : Grid
             var on = model.Filter == tag;
             var pill = new Border
             {
-                Padding = new Thickness(7, 4, 7, 4), CornerRadius = new CornerRadius(10), Margin = new Thickness(0, 0, 2, 0),
-                Background = on ? UI.White(0.14) : Brushes.Transparent,
-                Child = UI.Label(title, 11.5, on ? UI.Primary : UI.Secondary, FontWeights.Medium),
+                Padding = new Thickness(6, 5, 6, 5), CornerRadius = new CornerRadius(8, 8, 0, 0), Margin = new Thickness(0, 0, 2, 0),
+                Background = on ? UI.Paper : Brushes.Transparent,
+                Child = UI.Label(title, 12, on ? UI.Ink : UI.Secondary, FontWeights.SemiBold),
             };
             pill.MouseLeftButtonUp += (_, _) => model.Filter = tag;
             filters.Children.Add(pill);
@@ -1376,15 +1301,16 @@ sealed class PanelView : Grid
         listArea.Children.Clear();
         listArea.Children.Add(list);
         list.ItemsSource = model.Clips.Select((c, i) => new RowItem(c, i, i == model.Clips.Count - 1, model)).ToList();
+        locked.Update();
         if (backToTop && list.Items.Count > 0) list.ScrollIntoView(list.Items[0]);
         backToTop = false;
         if (model.Clips.Count == 0)
         {
             var empty = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
-            var icon = UI.Icon(UI.Clipboard, 26, UI.Tertiary);
+            var icon = UI.Icon(UI.Clipboard, 26, UI.Muted);
             icon.HorizontalAlignment = HorizontalAlignment.Center;
             empty.Children.Add(icon);
-            var text = UI.Label(model.Query.Length == 0 ? "Copy anything — it lands here" : "No matches", 12, UI.Secondary);
+            var text = UI.Label(model.Query.Length == 0 ? "Copy anything — it lands here" : "No matches", 13, UI.Muted);
             text.Margin = new Thickness(0, 8, 0, 0);
             text.HorizontalAlignment = HorizontalAlignment.Center;
             empty.Children.Add(text);
@@ -1501,9 +1427,8 @@ sealed class PeekView : StackPanel
     void Render()
     {
         Children.Clear();
-        // The Mac peek's header sits 8 pt lower than its padding suggests (measured from Assets/press/peek.png).
-        var header = new Grid { Margin = new Thickness(8, 12, 8, 3) };
-        header.Children.Add(UI.Tracked("RECENT", 10, 0.6, UI.Tertiary, FontWeights.SemiBold));
+        var header = new Grid { Margin = new Thickness(10, 1, 10, 7) };
+        header.Children.Add(UI.Tracked("RECENT", 11, 0.6, UI.Paper, FontWeights.SemiBold));
         var hint = UI.Label($"{hotkey()} for all", 10, UI.Tertiary);
         hint.HorizontalAlignment = HorizontalAlignment.Right;
         header.Children.Add(hint);
@@ -1514,14 +1439,17 @@ sealed class PeekView : StackPanel
             empty.Margin = new Thickness(8);
             Children.Add(empty);
         }
-        foreach (var c in model.Recent) Children.Add(new Row(c, -1, false, model) { Margin = new Thickness(0, 1, 0, 0) });
+        if (model.Recent.Count == 0) return;
+        var rows = new StackPanel();
+        foreach (var c in model.Recent) rows.Children.Add(new Row(c, -1, false, model));
+        Children.Add(new Border { CornerRadius = new CornerRadius(10), Background = UI.Paper, Padding = new Thickness(4), Child = rows });
     }
 }
 
 // MARK: - Settings
 
 /// Settings, shown in place of the list (gear in the footer, Esc to go back).
-sealed class SettingsView : Grid
+sealed partial class SettingsView : Grid
 {
     readonly Model model;
     readonly App app;
@@ -1570,8 +1498,17 @@ sealed class SettingsView : Grid
         ticker.Tick += (_, _) => { if (Folders() != shown) Render(); };
         Action<Change> changed = what => { if (what is Change.Prefs or Change.Mascot or Change.Sync) Render(); };
         Action updated = Render;
-        Loaded += (_, _) => { ticker.Start(); model.Changed += changed; Updater.Shared.Changed += updated; Keyboard.Focus(this); };
-        Unloaded += (_, _) => { ticker.Stop(); model.Changed -= changed; Updater.Shared.Changed -= updated; };
+        Action proChanged = () => Dispatcher.BeginInvoke(new Action(Render));
+        Loaded += (_, _) =>
+        {
+            ticker.Start(); model.Changed += changed; Updater.Shared.Changed += updated; Keyboard.Focus(this);
+            if (ProStore.Shared is { } pro) pro.Changed += proChanged;
+        };
+        Unloaded += (_, _) =>
+        {
+            ticker.Stop(); model.Changed -= changed; Updater.Shared.Changed -= updated;
+            if (ProStore.Shared is { } pro) pro.Changed -= proChanged;
+        };
     }
 
     (string Shots, bool ShotsOk, string? Downloads, bool DownloadsOk) shown;
@@ -1587,13 +1524,14 @@ sealed class SettingsView : Grid
     /// Rebuilt whole (it's small) when something it shows changes.
     void Render()
     {
+        var refocusKey = ProKeyFocused();
         shown = Folders();
         content.Children.Clear();
 
-        var bubble = Section("Bubble");
-        bubble.Children.Add(Row(UI.Hide, "Hide bubble until needed", $"Shows up when you copy something or press {app.BubbleKey.Text}.",
+        var bubble = Section("Floating tile");
+        bubble.Children.Add(Row(UI.Hide, "Hide tile until needed", $"Shows up when you copy something or press {app.BubbleKey.Text}.",
             Switch(App.HideBubble, on => Save(() => { app.SetHideBubble(on); Render(); }))));
-        if (App.HideBubble) bubble.Children.Add(Row(UI.Keyboard, "Show or hide bubble", null, HotkeyBox(app.BubbleKey)));
+        if (App.HideBubble) bubble.Children.Add(Row(UI.Keyboard, "Show or hide tile", null, HotkeyBox(app.BubbleKey)));
 
         var save = Section("Save to history");
         foreach (var c in Prefs.Categories.Where(c => c.Key is not ("screenshots" or "downloads")))
@@ -1620,19 +1558,19 @@ sealed class SettingsView : Grid
 
         RenderSync();
 
-        var mascots = Section("Mascot");
+        var mascots = Section("Tile artwork");
         var grid = new WrapPanel { Width = 7 * 50 };
         foreach (var m in model.AllMascots)
         {
             var active = m.Id == model.Mascot.Id;
             var cell = new Grid { Width = 42, Height = 42, Margin = new Thickness(0, 0, 8, 8), Background = Brushes.Transparent, ToolTip = m.Name };
-            cell.Children.Add(new Ellipse { Fill = new SolidColorBrush(Color.FromRgb(23, 23, 23)), Stroke = active ? UI.AccentBrush : UI.White(0.1), StrokeThickness = active ? 2 : 1 });
+            cell.Children.Add(new Rectangle { RadiusX = 10, RadiusY = 10, Fill = UI.Ink, Stroke = active ? UI.AccentBrush : UI.White(0.1), StrokeThickness = active ? 2 : 1 });
             cell.Children.Add(new MascotView(m) { LayoutTransform = new ScaleTransform(0.8, 0.8) });
             cell.MouseLeftButtonUp += (_, _) => { if (Save(() => Mascots.SetActive(m.Id))) model.LoadMascots(); };
             grid.Children.Add(cell);
         }
         var plus = new Grid { Width = 42, Height = 42, Margin = new Thickness(0, 0, 8, 8), Background = Brushes.Transparent, ToolTip = "Add your own (PNG, GIF, SVG)" };
-        plus.Children.Add(new Ellipse { Stroke = UI.White(0.18), StrokeThickness = 1, StrokeDashArray = new DoubleCollection { 3, 3 } });
+        plus.Children.Add(new Rectangle { RadiusX = 10, RadiusY = 10, Stroke = UI.White(0.35), StrokeThickness = 1, StrokeDashArray = new DoubleCollection { 3, 3 } });
         var plusIcon = UI.Icon(UI.Plus, 14, UI.Secondary);
         plusIcon.HorizontalAlignment = HorizontalAlignment.Center;
         plus.Children.Add(plusIcon);
@@ -1641,7 +1579,7 @@ sealed class SettingsView : Grid
         mascots.Children.Add(grid);
 
         var agents = Section("AI agents (MCP)");
-        var blurb = UI.Label("Let Claude Code, Codex, Cursor and other agents search your history, see your screenshots, put things on your clipboard and design mascots.", 12, UI.Secondary);
+        var blurb = UI.Label("Let Claude Code, Codex, Cursor and other agents search your history, see your screenshots, put things on your clipboard and customize the tile.", 12, UI.Secondary);
         blurb.TextWrapping = TextWrapping.Wrap;
         blurb.Margin = new Thickness(0, 0, 0, 6);
         agents.Children.Add(blurb);
@@ -1658,6 +1596,8 @@ sealed class SettingsView : Grid
         };
         agents.Children.Add(copy);
         agents.Children.Add(Note("Paste it into your agent and it connects itself.", top: 4));
+
+        RenderPro(refocusKey);
 
         var general = Section("General");
         general.Children.Add(UpdateRow());
@@ -1717,8 +1657,14 @@ sealed class SettingsView : Grid
         foreach (var h in hosts)
         {
             var state = paused && enabled.Contains(h) ? "Paused" : model.Sync?.Statuses.TryGetValue(h, out var st) == true ? st!.Text : null;
-            sync.Children.Add(Row(UI.Network, h, state, Switch(enabled.Contains(h), on => Save(() => SetHost(h, on)))));
+            sync.Children.Add(Row(UI.Network, h, state, Switch(enabled.Contains(h), on =>
+            {
+                // Free links one device: switching on another host opens ClipBubble Pro instead.
+                if (on && !Tier.MayLink(LinkedDevices.Ssh(h))) { model.Upgrade = "devices"; return false; }
+                return Save(() => SetHost(h, on));
+            })));
         }
+        RenderLinkedPhones(sync);
         sync.Children.Add(Row(UI.Pause, "Pause sync", null, Switch(paused, on => Save(() => SetPaused(on)))));
         var linked = model.Sync?.Linked.Select(p => p.Name).ToList() ?? new List<string>();
         sync.Children.Add(Note($"This PC shows up as {model.Sync?.Name ?? Environment.MachineName}." +
@@ -1746,6 +1692,7 @@ sealed class SettingsView : Grid
                     Pairing.SetUp();
                 }
                 var p = new Pairing(name, note => Show(null, note));
+                p.OnLimit = () => Dispatcher.BeginInvoke(new Action(() => model.Upgrade = "devices"));
                 Dispatcher.BeginInvoke(new Action(() => pairing = p));
                 Show(p.Link, "Scan with the iPhone's Camera, or in ClipBubble on the iPhone. It needs the same Wi-Fi as this PC.\n\n" +
                              $"Linking another computer instead? In its Add a computer…, enter {p.TypedAddress} and the code {p.ShortCodeShown}.");
@@ -1998,7 +1945,7 @@ sealed class SettingsView : Grid
     /// Picks an image or GIF and makes it the mascot.
     void AddMascot()
     {
-        var open = new OpenFileDialog { Filter = "Images|*.png;*.gif;*.jpg;*.jpeg;*.svg;*.webp;*.heic", Title = "Pick an image or GIF for your mascot. Square with a transparent background looks best." };
+        var open = new OpenFileDialog { Filter = "Images|*.png;*.gif;*.jpg;*.jpeg;*.svg;*.webp;*.heic", Title = "Pick an image or GIF for the tile. Square with a transparent background looks best." };
         if (app.Modal(() => open.ShowDialog(app.PanelWindow)) != true) return;
         try
         {
@@ -2008,7 +1955,7 @@ sealed class SettingsView : Grid
         }
         catch (Exception e) when (e is MascotException or IOException or UnauthorizedAccessException)
         {
-            model.ShowError("Couldn't add that mascot", e.Message);
+            model.ShowError("Couldn’t add that artwork", e.Message);
         }
     }
 
@@ -2023,7 +1970,7 @@ sealed class SettingsView : Grid
 
 sealed class App : Application
 {
-    const double IdleAlpha = 0.4, Margin = 10, HideAfter = 3;
+    const double IdleAlpha = 0.82, Margin = 10, HideAfter = 3;
     readonly Model model = new();
     /// Tests make an App only to host Settings. WPF still starts it on the first dispatcher pump; this keeps the bubble, capture and sync from starting.
     public bool Headless { get; init; }
@@ -2055,6 +2002,9 @@ sealed class App : Application
         DispatcherUnhandledException += (_, x) => { Log.Error(x.Exception); x.Handled = true; };
         AppDomain.CurrentDomain.UnhandledException += (_, x) => { if (x.ExceptionObject is Exception ex) Log.Error(ex); };
         ShutdownMode = ShutdownMode.OnExplicitShutdown;
+        var pro = ProLaunch.Install();
+        pro.Changed += () => Dispatcher.BeginInvoke(new Action(model.Refresh));
+        DirectServer.RefusedForLimit = _ => Dispatcher.BeginInvoke(new Action(() => { if (!panel.IsVisible) ShowPanel(); model.Upgrade = "devices"; }));
         model.Writer.Write(db => db.Prune());   // storage only: lists already leave out anything older than 7 days
         model.Refresh();
 
@@ -2071,7 +2021,7 @@ sealed class App : Application
         if (HideBubble) bubble.Hide();
 
         var panelView = new PanelView(model, () => new SettingsView(model, this));
-        panel = new FloatingWindow(420 + 2 * Glass.Shadow, 470 + 2 * Glass.Shadow, keyable: true) { Content = Glass.Wrap(panelView, 16) };
+        panel = new FloatingWindow(panelView.Width + 2 * Glass.Shadow, panelView.Height + 2 * Glass.Shadow, keyable: true) { Content = Glass.Wrap(panelView, 16) };
         panel.Deactivated += (_, _) => { if (!modal) HidePanel(); };
         panel.PreviewKeyDown += HandleKey;
 
@@ -2110,6 +2060,10 @@ sealed class App : Application
             : FolderWatcher.DownloadsFolder ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
         var sync = new Engine();
         model.Sync = sync;
+        void UpdateLinks() => sync.SetSinglePeer(!Tier.IsPro);
+        if (ProStore.Shared is { } license) license.Changed += UpdateLinks;
+        UpdateLinks();
+        LinkedDevices.DirectIds = () => sync.Direct?.Peers.All().Select(p => p.Id) ?? Enumerable.Empty<string>();
         sync.Apply = c => Dispatcher.BeginInvoke(new Action(() => ApplySynced(c)));
         // Many items arrive at once when a link first reconciles: one refresh covers them all.
         sync.Received = () => { if (Interlocked.Exchange(ref receivedPending, 1) == 0) Dispatcher.BeginInvoke(new Action(() => { receivedPending = 0; RefreshLists(); })); };
@@ -2119,6 +2073,7 @@ sealed class App : Application
         Microsoft.Win32.SystemEvents.PowerModeChanged += (_, x) => { if (x.Mode == Microsoft.Win32.PowerModes.Resume) sync.Redial(); };
         sync.Start();
         Updater.Shared.Start();
+        ProStore.Shared?.Start();
     }
 
     /// A fresh copy from another machine goes on this clipboard. Capture then sees it as ours and leaves history alone.
@@ -2202,7 +2157,7 @@ sealed class App : Application
         Win.UnregisterHotKey(messages.Handle, BubbleKey.Id);
     }
 
-    /// The panel's shortcut always, the bubble's only while Hide bubble until needed is on.
+    /// The panel's shortcut always, the bubble's only while Hide tile until needed is on.
     void RegisterHotkeys()
     {
         RegisterHotkey(PanelKey);
@@ -2341,6 +2296,11 @@ sealed class App : Application
 
     void HandleKey(object sender, KeyEventArgs e)
     {
+        if (model.Upgrade != null)
+        {
+            if (e.Key == Key.Escape) { model.Upgrade = null; e.Handled = true; }
+            return;
+        }
         if (model.ShowSettings)
         {
             if (e.Key == Key.Escape && (Keyboard.FocusedElement as FrameworkElement)?.Tag is not SettingsView.Recording) { model.ShowSettings = false; e.Handled = true; }
@@ -2373,7 +2333,7 @@ sealed class App : Application
 
     // MARK: Corner magnet
 
-    /// Moves the bubble to the nearest screen corner (or the saved one when not dragging), with a little overshoot.
+    /// Move the tile to the nearest corner or return it to the saved one.
     void Snap(bool animated, Win.POINT? around = null)
     {
         var f = Win.Frame(bubble);
@@ -2391,8 +2351,8 @@ sealed class App : Application
         int w = f.Right - f.Left, h = f.Bottom - f.Top, m = (int)Math.Round(Margin * scale);
         var x = corner.EndsWith("l") ? area.Left + m : area.Right - w - m;
         var y = corner.StartsWith("t") ? area.Top + m : area.Bottom - h - m;
-        if (!animated) { Win.Move(bubble, x, y); return; }
-        Animate(bubble, f.Left, f.Top, x, y, 0.32, RestBubble);
+        if (!animated || !SystemParameters.ClientAreaAnimation) { Win.Move(bubble, x, y); if (animated) RestBubble(); return; }
+        Animate(bubble, f.Left, f.Top, x, y, 0.17, RestBubble);
     }
 
     EventHandler? snapping;
@@ -2403,7 +2363,7 @@ sealed class App : Application
         snapping = null;
     }
 
-    /// Moves a window along cubic-bezier(0.3, 1.35, 0.5, 1), the Mac's overshoot curve.
+    /// Ease out without overshooting the corner.
     void Animate(Window w, int x0, int y0, int x1, int y1, double seconds, Action done)
     {
         StopSnap();
@@ -2411,22 +2371,13 @@ sealed class App : Application
         snapping = (_, _) =>
         {
             var t = Math.Min(1, (DateTime.Now - start).TotalSeconds / seconds);
-            var k = Bezier(t, 0.3, 1.35, 0.5, 1);
+            var k = UI.Glide(t);
             Win.Move(w, (int)Math.Round(x0 + (x1 - x0) * k), (int)Math.Round(y0 + (y1 - y0) * k));
             if (t < 1) return;
             StopSnap();
             done();
         };
         CompositionTarget.Rendering += snapping;
-    }
-
-    static double Bezier(double t, double x1, double y1, double x2, double y2)
-    {
-        double X(double s) => 3 * (1 - s) * (1 - s) * s * x1 + 3 * (1 - s) * s * s * x2 + s * s * s;
-        double Y(double s) => 3 * (1 - s) * (1 - s) * s * y1 + 3 * (1 - s) * s * s * y2 + s * s * s;
-        double lo = 0, hi = 1;
-        for (var i = 0; i < 30; i++) { var mid = (lo + hi) / 2; if (X(mid) < t) lo = mid; else hi = mid; }
-        return Y((lo + hi) / 2);
     }
 
     // MARK: Bubble mouse
@@ -2474,7 +2425,6 @@ sealed class App : Application
 
     void SetBubbleHover(bool on)
     {
-        if (on && !bubbleHover) face.Wiggle();
         bubbleHover = on;
         RefreshMood();
         UpdatePeek();
@@ -2484,7 +2434,7 @@ sealed class App : Application
 
     void SetAlpha(double to) => UI.Fade(bubble, to, 0.25);
 
-    /// The mascot hops and the bubble flashes opaque whenever something is captured.
+    /// A copy briefly highlights the tile edge.
     void Captured() => Captured(pulseOnly: false);
 
     void Captured(bool pulseOnly)
@@ -2496,7 +2446,6 @@ sealed class App : Application
         }
         pulse = true;
         RefreshMood();
-        face.Pulse();
         SetAlpha(1);
         pulseWork?.Stop();
         pulseWork = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1.1) };
@@ -2513,7 +2462,7 @@ sealed class App : Application
 
     bool BubbleNeeded => panel.IsVisible || peek.IsVisible || bubbleHover || pulse || dragging || pressed;
 
-    /// Nothing needs the bubble now: dim it and, in Hide bubble until needed, start the countdown.
+    /// Nothing needs the bubble now: dim it and, in Hide tile until needed, start the countdown.
     void RestBubble()
     {
         hideWork?.Stop();

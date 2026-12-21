@@ -173,6 +173,37 @@ private func simultaneousDialTests() {
     }
 }
 
+private func singlePeerTests() {
+    let engine = SyncEngine.shared
+    var pipes: [Pipe] = []
+    func connect(_ id: String) -> Session {
+        let input = Pipe(), output = Pipe()
+        pipes += [input, output]
+        let session = Session(input: input.fileHandleForReading, output: output.fileHandleForWriting, engine: engine)
+        engine.begin(session)
+        engine.handle(.hello(Hello(proto: Sync.proto, device: id, name: id, os: "ios", version: "test",
+                                  clock: Date().timeIntervalSince1970)), from: session)
+        return session
+    }
+    let (first, second) = engine.queue.sync { (connect("one"), connect("two")) }
+    engine.setSinglePeer(true)
+    let replacement = engine.queue.sync {
+        check(!first.closed && second.closed, "switching to a single device keeps the first connection")
+        check(connect("two").closed, "a second saved peer cannot immediately reconnect")
+        let reconnect = connect("one")
+        check(first.closed && !reconnect.closed, "the same peer can still reconnect after sleep")
+        return reconnect
+    }
+    engine.setSinglePeer(false)
+    engine.queue.sync {
+        let restored = connect("two")
+        check(!restored.closed && !replacement.closed, "restoring unlimited links works without re-pairing")
+        restored.close()
+        replacement.close()
+    }
+    withExtendedLifetime(pipes) {}
+}
+
 func linkTests() {
     check(safeFileName("../../.ssh/authorized_keys") == "_.._.ssh_authorized_keys", "names can't climb out of their folder")
     check(safeFileName("...hidden") == "hidden", "names can't hide")
@@ -190,6 +221,7 @@ func linkTests() {
     receivedFileTests()
     sessionCloseTests()
     simultaneousDialTests()
+    singlePeerTests()
 
     let peerHome = testHome.appendingPathComponent("peer")
     try? FileManager.default.createDirectory(at: peerHome, withIntermediateDirectories: true)

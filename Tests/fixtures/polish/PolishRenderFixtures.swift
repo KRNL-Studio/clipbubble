@@ -78,7 +78,8 @@ enum PolishRenderFixtures {
                                 style: PolishStyle(background: .blurred, padding: 0.16, radius: 0.045,
                                                    shadow: 0.6, frame: .dark, size: .x))
         privacy.crop = CGRect(x: 9, y: 12, width: 395, height: 251)
-        for (index, mode) in Mark.Redaction.allCases.enumerated() {
+        // Preserve the three original columns of the reference PNG.
+        for (index, mode) in [Mark.Redaction.pixelate, .blur, .solid].enumerated() {
             let x = CGFloat(24 + index * 123)
             var mask = mark(.redact, [point(x, 49), point(x + 114, 226)], 0x101820)
             mask.redaction = mode

@@ -114,6 +114,7 @@ func polishTests() {
     }
     // Pixelate blocks are big: a whole row of pixels across one block is one color.
     doc.marks = [Mark(.redact, [CGPoint(x: 0, y: 0), CGPoint(x: 120, y: 120)])]
+    doc.marks[0].redaction = .pixelate
     if let img = PolishRenderer.render(doc, source: src) {
         let row = (0..<50).map { pixel(img, $0, 10) }
         check(Set(row.map { "\($0.r),\($0.g),\($0.b)" }).count == 1, "a pixelate block is one flat color")
@@ -362,6 +363,7 @@ private func renderRegressionTests(in dir: URL) {
         }, "a solid mask stays solid under \(mode) in preview and export")
     }
     redactionSamplingChecks(doc)
+    opaqueCoverChecks(url)
     solid.points = full.points
     doc.marks = [solid]
     doc.style = PolishStyle(background: .blurred, padding: 0.2, radius: 0, shadow: 0)
@@ -375,6 +377,7 @@ private func renderRegressionTests(in dir: URL) {
 
     doc.style = plain
     doc.marks = [full]
+    doc.marks[0].redaction = .pixelate
     // Repeatedly release the sources so the allocator can reuse their addresses.
     let ownPatches = (0..<128).allSatisfy { i in
         autoreleasepool {
@@ -463,6 +466,66 @@ private func renderRegressionTests(in dir: URL) {
                 pixel($0, 0, 0).a == 255 && pixel($0, $0.width - 1, $0.height - 1).a == 255
         } == true, "1× output keeps opaque edges at \(w)×\(h)")
     }
+}
+
+/// Vary ONLY the content underneath a cover. The final PNG must stay identical even when an
+/// overlapping effect, a fractional crop or decorative blurred padding samples the screenshot.
+private func opaqueCoverChecks(_ url: URL) {
+    let size = CGSize(width: 160, height: 120)
+    let full = CGRect(origin: .zero, size: size)
+    let hidden = CGRect(x: 31, y: 39, width: 90, height: 32)
+    func image(_ color: RGBA) -> CGImage {
+        makeImage(width: 160, height: 120) { ctx in
+            ctx.setFillColor(RGBA(hex: 0xA9D7C4).cg)
+            ctx.fill(full)
+            ctx.setFillColor(color.cg)
+            ctx.fill(hidden)
+        }
+    }
+    let sourceA = image(.white), sourceB = image(.black)
+    let a = CGPoint(x: 31.2, y: 39.7), b = CGPoint(x: 120.1, y: 70.3)
+    let cover = Mark(.redact, [a, b])
+    check(cover.redaction == .solid && cover.color == Mark.inkColor && Ink().redaction == .solid,
+          "Ink is the default for new covers")
+    for mode in Mark.Redaction.covers {
+        var doc = PolishDoc(source: url, size: size, style: .plain)
+        doc.marks = [cover]
+        doc.marks[0].redaction = mode
+        doc.marks[0].color.a = 0.02
+        func output(_ img: CGImage, _ scale: CGFloat = 1) -> Data? {
+            PolishRenderer.render(doc, source: img, scale: scale, reuseRedactions: false).flatMap(PolishRenderer.png)
+        }
+        let png = output(sourceA)
+        check(png != nil && png == output(sourceB), "\(mode) PNG contains no information from under the cover")
+        if let result = png.flatMap({ NSBitmapImageRep(data: $0)?.cgImage }) {
+            let p = pixel(result, 80, 60)
+            check(p.a == 255, "\(mode) is opaque even with a translucent annotation color")
+            if mode == .match { check(p == (169, 215, 196, 255), "Match restores a flat surrounding color") }
+            if mode == .paper { check(p == (245, 244, 237, 255), "Paper uses KRNL ivory") }
+            if mode == .hatch { check((50...80).contains { pixel(result, $0, 60) != p }, "Hatch has a visible printed pattern") }
+        }
+        doc.crop = CGRect(x: 1.1, y: 4.2, width: 147.25, height: 103.5)
+        doc.style = PolishStyle(background: .blurred, padding: 0.16, radius: 0.03, shadow: 0.4)
+        for effect in Mark.Redaction.effects {
+            var patch = Mark(.redact, [CGPoint(x: 15, y: 20), CGPoint(x: 130, y: 86)])
+            patch.redaction = effect
+            doc.marks = [doc.marks[0], patch]
+            let before = output(sourceA, 0.5)
+            check(before != nil && before == output(sourceB, 0.5), "\(mode) is applied before \(effect), resize and blurred padding")
+            check(doc.forTextRecognition.marks.allSatisfy { $0.redaction == .solid && $0.color == .black },
+                  "Copy Text uses opaque coverage for \(mode) and \(effect)")
+        }
+        let first = doc.marks[0]
+        doc.replaceEffectsWithInk()
+        check(doc.effectCount == 0 && doc.marks[0] == first && doc.marks.last?.color == Mark.inkColor,
+              "Replacing effects preserves \(mode) and geometry")
+    }
+    var match = Mark(.redact, [.zero, CGPoint(x: 160, y: 120)])
+    match.redaction = .match
+    let fallback = MarkPainter.redactions([match], in: full, source: sourceA)
+    check(fallback.first?.color == Mark.inkColor, "Match falls back to opaque ink with no exposed edge")
+    let neighbours = MarkPainter.redactions([match, cover], in: full, source: sourceB)
+    check(neighbours.first?.color == Mark.inkColor, "No sampling from another cover")
 }
 
 private func redactionSamplingChecks(_ original: PolishDoc) {

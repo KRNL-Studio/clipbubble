@@ -18,6 +18,7 @@ namespace ClipBubble
             if (args.Contains("--peer")) return Relay.Run();
             if (args.Contains("--mcp"))
             {
+                ProLaunch.Install();
                 Mcp.Run();
                 return 0;
             }

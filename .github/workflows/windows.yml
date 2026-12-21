@@ -50,7 +50,15 @@ jobs:
         with:
           name: ClipBubble-Windows
       # The bare exe is what the README and website link to; the zip stays for older links.
-      - run: unzip -o ClipBubble-Windows.zip && gh release upload "$TAG" ClipBubble.exe ClipBubble-Windows.zip --clobber --repo "$GITHUB_REPOSITORY"
+      # Leave verified downloads already attached to a draft in place.
+      - run: |
+          unzip -o ClipBubble-Windows.zip
+          assets=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[].name')
+          for file in ClipBubble.exe ClipBubble-Windows.zip; do
+            if ! grep -Fxq "$file" <<< "$assets"; then
+              gh release upload "$TAG" "$file" --repo "$GITHUB_REPOSITORY"
+            fi
+          done
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.release.tag_name }}

@@ -278,7 +278,7 @@ final class AccessibilityDragPanel: NSPanel {
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         isMovableByWindowBackground = true
 
-        let container = glass(frame: frame, radius: 18, material: .popover, blendingMode: .behindWindow)
+        let container = panelContainer(frame: frame, radius: 18)
         let host = ClickThroughHostingView(rootView: AccessibilityDragCard(dismiss: dismiss))
         host.frame = container.bounds
         host.autoresizingMask = [.width, .height]
@@ -341,8 +341,7 @@ private struct AppBundleDragTile: View {
 
     var body: some View {
         VStack(spacing: 3) {
-            Image(nsImage: NSApp.applicationIconImage).resizable().aspectRatio(contentMode: .fit)
-                .frame(width: 64, height: 64)
+            ClipBadge(size: 55).frame(width: 64, height: 64)
             Text(Self.name).font(.system(size: 11, weight: .medium)).lineLimit(1)
         }
         .frame(width: width, height: 91)
@@ -359,7 +358,7 @@ private struct AccessibilityDragArrow: View {
     var body: some View {
         Image(systemName: "arrow.right")
             .font(.system(size: size, weight: .semibold))
-            .foregroundStyle(Color.accentColor)
+            .foregroundStyle(K.attention)
             .accessibilityHidden(true)
     }
 }
@@ -379,12 +378,13 @@ private struct AccessibilityDragCard: View {
                 Label("Waiting for access…", systemImage: "clock")
                     .font(.system(size: 10, weight: .medium)).foregroundStyle(.secondary)
                     .padding(.horizontal, 7).padding(.vertical, 3)
-                    .background(Color.primary.opacity(0.07), in: Capsule())
+                    .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 6))
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.horizontal, 16)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(K.frame).foregroundStyle(K.chalk).environment(\.colorScheme, .dark)
         .overlay {
             RoundedRectangle(cornerRadius: 18).strokeBorder(Color.primary.opacity(0.14))
                 .allowsHitTesting(false)
@@ -413,13 +413,11 @@ struct OnboardingView: View {
     @AppStorage(Screencapture.replacementKey) private var replaceThumbnail = true
     @State private var loginEnabled = LoginItem.on
     @State private var loginNote: String?
-    @State private var heroHover = false
-    @State private var heroTicks = 0
+    @AppStorage(ClipAppearance.key) private var look = ClipAppearance.mixed
 
     var body: some View {
         VStack(spacing: 0) {
-            stepIndicator.padding(.top, 38).padding(.bottom, 18)
-            Divider()
+            stepIndicator.padding(.top, 40).padding(.bottom, 22)
             ScrollView {
                 Group {
                     switch state.step {
@@ -437,10 +435,17 @@ struct OnboardingView: View {
                 .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: state.step)
             }
             .defaultScrollAnchor(.top)
-            Divider()
+            .background(look.page, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .foregroundStyle(look.text)
+            .tint(look.tint)
+            .environment(\.colorScheme, look.scheme)
+            .padding(.horizontal, 12)
             footer
+                .foregroundStyle(look.frameText)
+                .environment(\.colorScheme, look.frameScheme)
         }
-        .background(Color(nsColor: .windowBackgroundColor))
+        .font(.read(13))
+        .background(look.frame.ignoresSafeArea())
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             state.refreshAccessibility()
             loginEnabled = LoginItem.on
@@ -449,111 +454,54 @@ struct OnboardingView: View {
     }
 
     private var stepIndicator: some View {
-        HStack(spacing: 0) {
+        HStack(spacing: 6) {
             ForEach(OnboardingState.Step.allCases, id: \.self) { step in
                 let active = state.step == step
                 let passed = state.step.rawValue > step.rawValue
-                if step != .welcome {
-                    Rectangle()
-                        .fill(passed || active ? Color.accentColor.opacity(0.35) : Color.primary.opacity(0.12))
-                        .frame(height: 1)
-                        .padding(.bottom, 17)
-                        .accessibilityHidden(true)
-                }
-                VStack(spacing: 5) {
-                    ZStack {
-                        Circle().fill(active || passed ? Color.accentColor : Color.primary.opacity(0.08))
-                        if passed {
-                            Image(systemName: "checkmark").transition(.scale(scale: 0.5).combined(with: .opacity))
-                        } else {
-                            Text("\(step.rawValue + 1)").transition(.opacity)
-                        }
+                if step != .welcome { Rectangle().fill(look.divider).frame(maxWidth: 28, maxHeight: 1) }
+                HStack(spacing: 5) {
+                    if passed {
+                        Image(systemName: "checkmark").font(.system(size: 10, weight: .bold))
+                    } else {
+                        Text("0\(step.rawValue + 1)").font(.fact(10))
                     }
-                    .scaleEffect(active && !reduceMotion ? 1.1 : 1)
-                    .font(.system(size: 10, weight: .semibold, design: .rounded))
-                    .foregroundStyle(active || passed ? Color.white : Color.secondary)
-                    .frame(width: 20, height: 20)
-                    Text(step.label)
-                        .font(.system(size: 11, weight: active ? .semibold : .regular))
-                        .foregroundStyle(active ? .primary : .secondary)
+                    Text(step.label).font(.label(12))
                 }
-                .frame(width: 65)
+                .fixedSize()
+                .foregroundStyle(active ? look.frameText : look.quiet)
+                .overlay(alignment: .bottom) {
+                    if active { Rectangle().fill(K.attention).frame(height: 2).offset(y: 8) }
+                }
             }
         }
-        .frame(maxWidth: 372)
-        // The dots and the line between them follow the step, so moving on reads as progress rather than a swap.
-        .animation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.8), value: state.step)
+        .padding(.horizontal, 12)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Step \(state.step.rawValue + 1) of 4, \(state.step.label)")
     }
 
     private var welcome: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 16) {
-                ZStack {
-                    Circle().fill(LinearGradient(colors: [.indigo.opacity(0.85), Color(white: 0.12)],
-                                                 startPoint: .topLeading, endPoint: .bottomTrailing))
-                        .shadow(color: .indigo.opacity(0.25), radius: 10, y: 4)
-                    mascot(model.mascot, hover: heroHover, happyTicks: heroTicks)
-                        .scaleEffect(1.75)
-                }
-                .frame(width: 78, height: 78)
-                .onHover { heroHover = $0 }
-                .accessibilityHidden(true)
-                heading("Welcome to ClipBubble", "Seven days of clipboard history, always within reach.")
+        VStack(alignment: .leading, spacing: 17) {
+            PrintStrip(height: 114, caption: "KRNL   /   CLIPBUBBLE")
+                .overlay(alignment: .topTrailing) { ClipBadge(size: 52).padding(13) }
+            heading("Welcome to ClipBubble", "Keep seven days of text, links, files and screenshots on this Mac. Link other devices whenever you want.")
+            HStack(spacing: 9) {
+                ShortcutKey(text: Shortcut.panel.label)
+                Text("Open history").font(.read(13))
+                Spacer()
+                ShortcutKey(text: "↑ ↓")
+                Text("Select").font(.read(13))
+                Spacer()
+                ShortcutKey(text: "↩")
+                Text("Paste").font(.read(13))
             }
-            Text("Find copied items, screenshots and downloads, then paste them instantly. Keep your history private on this Mac or sync it with your iPhone and other devices.")
-                .font(.system(size: 13)).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            SettingsCard(title: "Pick your bubble mascot") {
-                ScrollView(.horizontal) {
-                    HStack(alignment: .top, spacing: 5) {
-                        ForEach(model.mascots) { choice in mascotChoice(choice) }
-                    }
-                    .padding(.vertical, 4).padding(.horizontal, 2)
-                }
-            }
-
             SettingsCard {
-                ToggleRow(icon: "power", tint: .green, title: "Open at login", detail: loginNote,
+                ToggleRow(icon: "power", title: "Open at login", detail: loginNote,
                           isOn: Binding(get: { loginEnabled }, set: {
                               loginNote = LoginItem.set($0)
                               loginEnabled = LoginItem.on
                           }))
             }
         }
-    }
-
-    private func mascotChoice(_ choice: Mascot) -> some View {
-        let selected = choice.id == model.mascot.id
-        return Button {
-            Mascots.setActive(choice.id)
-            model.loadMascots()
-            heroTicks += 1
-        } label: {
-            VStack(spacing: 4) {
-                ZStack {
-                    Circle().fill(Color(white: 0.12))
-                    mascot(choice).scaleEffect(0.82)
-                }
-                .frame(width: 40, height: 40)
-                .overlay(Circle().strokeBorder(selected ? Color.accentColor : .clear, lineWidth: 2))
-                Text(choice.name).font(.system(size: 10, weight: selected ? .semibold : .regular))
-                    .lineLimit(1)
-            }
-            .frame(width: 52)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help(choice.name)
-        .accessibilityLabel(choice.name)
-        .accessibilityAddTraits(selected ? .isSelected : [])
-    }
-
-    private func mascot(_ choice: Mascot, hover: Bool = false, happy: Bool = false, happyTicks: Int = 0) -> some View {
-        MascotView(mascot: choice, hover: hover, pressed: false, happy: happy, hoverTicks: 0,
-                   happyTicks: reduceMotion ? 0 : happyTicks)
     }
 
     private var accessibility: some View {
@@ -563,10 +511,7 @@ struct OnboardingView: View {
             if state.accessibility == true {
                 SettingsCard {
                     HStack(spacing: 12) {
-                        mascot(model.mascot, happy: true, happyTicks: 1)
-                            .frame(width: 38, height: 38)
-                            .background(Color(white: 0.12), in: Circle())
-                            .accessibilityHidden(true)
+                        ClipBadge(size: 38)
                         VStack(alignment: .leading, spacing: 4) {
                             status("Allowed", symbol: "checkmark.circle.fill", tint: .green)
                             Text(state.autoPaste ? "Auto-paste is on. You’re ready for the next step." : "Auto-paste is off.")
@@ -581,7 +526,7 @@ struct OnboardingView: View {
                 dragCard
                 HStack {
                     Button("Open Accessibility Settings", action: openAccessibilitySettings)
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(ClipButton(primary: true))
                     Spacer()
                     status("Waiting for access", symbol: "clock", tint: .secondary)
                 }
@@ -692,8 +637,8 @@ struct OnboardingView: View {
             }
             SettingsCard(title: "A few shortcuts") {
                 shortcut("⌃⌥V", "Open clipboard history anywhere")
-                shortcut("Hover", "Move over the bubble for a quick peek")
-                shortcut("⌘E / ✨", "Polish a screenshot from history")
+                shortcut("Hover", "Move over the tile for a quick peek")
+                shortcut("⇧⌘X", "Redact an image in history")
             }
             HStack(spacing: 16) {
                 Button { finish(.devices) } label: { Label("Link your iPhone", systemImage: "iphone") }
@@ -726,8 +671,8 @@ struct OnboardingView: View {
 
     private func heading(_ title: String, _ subtitle: String) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(title).font(.system(size: 26, weight: .semibold)).accessibilityAddTraits(.isHeader)
-            Text(subtitle).font(.system(size: 13)).foregroundStyle(.secondary)
+            Text(title).font(.label(27)).tracking(-1.05).accessibilityAddTraits(.isHeader)
+            Text(subtitle).font(.read(14)).foregroundStyle(look.muted).lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -741,7 +686,7 @@ struct OnboardingView: View {
 
     private var footer: some View {
         HStack(spacing: 10) {
-            if state.step != .welcome { Button("Back") { state.back() } }
+            if state.step != .welcome { Button("Back") { state.back() }.buttonStyle(ClipButton()) }
             Spacer()
             if state.step != .ready {
                 if state.step == .welcome || state.step == .folders || state.accessibility != true {
@@ -749,10 +694,10 @@ struct OnboardingView: View {
                         .buttonStyle(.borderless)
                 }
                 Button("Continue") { state.next() }
-                    .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                    .buttonStyle(ClipButton(primary: true)).keyboardShortcut(.defaultAction)
             } else {
                 Button("Start using ClipBubble") { finish(.history) }
-                    .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                    .buttonStyle(ClipButton(primary: true)).keyboardShortcut(.defaultAction)
             }
         }
         .controlSize(.large)

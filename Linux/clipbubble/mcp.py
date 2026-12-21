@@ -5,20 +5,20 @@ import sys
 import time
 
 from .engine import VERSION
-from .store import DB
+from . import pro
+from .store import DB, RETENTION
 
 INSTRUCTIONS = (
-    "ClipBubble keeps the user's last 7 days of clipboard history: text, images and files copied on this machine, "
+    "ClipBubble shows the user's available clipboard history: text, images and files copied on this machine, "
     "plus everything synced from their other machines (their Mac and others). When they mention something they "
     "copied, a screenshot they took or \"that thing from earlier\", look it up with clipboard_history (use query, kind "
     "or source to narrow it) and read it in full with clipboard_get, which returns images so you can see them. Use "
-    "clipboard_set to hand the user something to paste. The mascot_* tools change the little character in their "
-    "ClipBubble bubble."
+    "clipboard_set to hand the user something to paste. The mascot_* tools manage custom tile artwork."
 )
 
 TOOLS = [
     {"name": "clipboard_history",
-     "description": "List the user's recent clipboard items (last 7 days, newest first): text, images and files copied "
+     "description": "List the user's recent clipboard items (newest first, 24 hours on Free or 7 days on Pro): text, images and files copied "
                     "here or synced from their other machines. Use limit 1 for the latest copy. Returns ids for clipboard_get.",
      "inputSchema": {"type": "object", "properties": {
          "limit": {"type": "integer", "description": "Max items, default 20, max 100"},
@@ -34,15 +34,14 @@ TOOLS = [
      "description": "Put content on the user's clipboard so they can paste it: either new text, or an existing history item by id.",
      "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}, "id": {"type": "integer"}}}},
     {"name": "mascot_list",
-     "description": "List the mascots available for the user's ClipBubble bubble (built-in and custom) and which one is active.",
+     "description": "List available ClipBubble tile designs and which one is active.",
      "inputSchema": {"type": "object", "properties": {}}},
     {"name": "mascot_set",
-     "description": "Switch the bubble's mascot by id (from mascot_list). The bubble updates live.",
+     "description": "Switch the tile by id from mascot_list. Use krnl to restore the default.",
      "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}},
     {"name": "mascot_add",
-     "description": "Create a custom mascot for the bubble and (by default) switch to it. It shows at about 34px inside a "
-                    "dark circle; it tilts when hovered, squishes when clicked and hops when something is copied. Three "
-                    "kinds: \"blob\" = the built-in creature recolored (pass color as hex); \"emoji\" = idle/hover/active "
+     "description": "Create optional artwork for the square tile and switch to it by default. The legacy "
+                    "\"blob\" kind sets a custom accent (hex color), \"emoji\" idle/hover/active "
                     "are emoji; \"image\" = idle/hover/active are file paths (PNG, JPG, SVG) or inline SVG markup. For "
                     "images use a square canvas with a transparent background. hover and active fall back to idle.",
      "inputSchema": {"type": "object", "properties": {
@@ -105,10 +104,19 @@ class Server:
 
     def call(self, name, a):
         devices = self.db.device_names()
+        window = pro.since_hours() or RETENTION / 3600
+
+        def visible(item_id):
+            clip = self.db.clip(id=item_id) if isinstance(item_id, int) else None
+            return clip if clip and clip.created >= time.time() - window * 3600 else None
+
         if name == "clipboard_history":
             limit = max(1, min(int(a.get("limit") or 20), 100))
+            hours = a.get("since_hours")
+            if isinstance(hours, (int, float)) and 0 < hours < window:
+                window = hours
             clips = self.db.clips(limit=limit, kind=a.get("kind"), source=a.get("source"), query=a.get("query"),
-                                  since_hours=a.get("since_hours"))
+                                  since_hours=window)
             if not clips:
                 return text("No clipboard items match.")
             out = []
@@ -117,7 +125,7 @@ class Server:
                 out.append(self.header(c, devices) + "\n" + body)
             return text("\n\n".join(out))
         if name == "clipboard_get":
-            c = self.db.clip(id=a.get("id")) if isinstance(a.get("id"), int) else None
+            c = visible(a.get("id"))
             if not c:
                 return text("No item with that id.", True)
             limit = 200_000
@@ -142,7 +150,7 @@ class Server:
                     return text("Couldn't reach the clipboard.", True)
                 self.db.upsert("text", t, None, "Agent", "t:" + sha(t))
                 return text("Copied text to the clipboard.")
-            c = self.db.clip(id=a.get("id")) if isinstance(a.get("id"), int) else None
+            c = visible(a.get("id"))
             if not c:
                 return text("Pass text or a valid id.", True)
             if c.remote or not board.write(self.shell, c):

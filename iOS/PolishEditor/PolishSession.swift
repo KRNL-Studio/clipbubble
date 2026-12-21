@@ -80,7 +80,8 @@ enum PolishTool: String, CaseIterable, Identifiable {
     var id: Self { self }
     var title: String {
         switch self {
-        case .pick: "Tap to Redact"
+        case .pick: "Tap to redact"
+        case .redact: "Draw cover"
         case .highlight: "Spotlight"
         default: rawValue.capitalized
         }
@@ -170,7 +171,7 @@ struct PolishInk: Codable, Equatable {
     private var redactionMode: Mark.Redaction?
 
     var redaction: Mark.Redaction {
-        get { redactionMode ?? .pixelate }
+        get { redactionMode ?? .solid }
         set { redactionMode = newValue }
     }
 
@@ -212,23 +213,30 @@ final class PolishSession: ObservableObject {
     @Published var hideFaces: Bool { didSet { preferences.hideFaces = hideFaces } }
     @Published var findingTapTargets = false
     @Published var tapScanFailed = false
+    @Published var scope = RedactScope.items {
+        didSet { tapTargets = allTargets.map(scope.targets) }
+    }
+    var allTargets: [RedactElement]?
     @Published var tapTargets: [RedactElement]?
     var cancelInteraction: (() -> Void)?
     /// The document as it opened. Getting back to it, by undo or by hand, leaves nothing to lose.
     let baseline: PolishDoc
 
-    init(input: PolishInput, preferences: PolishPreferences, memoryLimited: Bool = false) {
+    init(input: PolishInput, preferences: PolishPreferences, memoryLimited: Bool = false, redactOnOpen: Bool = false) {
         self.input = input
         self.preferences = preferences
         vision = PolishVision(input: input, memoryLimited: memoryLimited)
         sensitiveKinds = preferences.sensitiveKinds
         hideFaces = preferences.hideFaces
-        let initial = PolishDoc(source: input.url, size: input.previewSize, style: preferences.lastStyle)
+        let initial = PolishDoc(source: input.url, size: input.previewSize, style: redactOnOpen ? .plain : preferences.lastStyle)
         doc = initial
         baseline = initial
-        ink = preferences.ink
+        var savedInk = preferences.ink
+        if !savedInk.redaction.isOpaque { savedInk.redaction = .solid }
+        ink = savedInk
         savedPresets = preferences.savedPresets
         retina = preferences.retina
+        if redactOnOpen { use(.pick) }
     }
 
     var sourceBounds: CGRect { CGRect(origin: .zero, size: input.previewSize) }
@@ -262,7 +270,7 @@ final class PolishSession: ObservableObject {
         case .step: mark.number = doc.nextStep
         case .redact:
             mark.redaction = ink.redaction
-            mark.color = RGBA(hex: 0x1C1C1E)
+            mark.color = Mark.inkColor
         case .measure:
             mark.width = 2 * inkUnit
             mark.size = 22 * inkUnit

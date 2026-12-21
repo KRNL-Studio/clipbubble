@@ -17,8 +17,8 @@ namespace ClipBubble;
 sealed class Updater
 {
     public static readonly Updater Shared = new();
-    public const string Releases = "https://github.com/rohit3a/clipbubble/releases/latest";
-    const string Latest = "https://api.github.com/repos/rohit3a/clipbubble/releases/latest";
+    public const string Releases = "https://github.com/KRNL-Studio/clipbubble/releases/latest";
+    const string Latest = "https://api.github.com/repos/KRNL-Studio/clipbubble/releases/latest";
 
     public sealed record Release(string Version, string Exe, string Page);
 

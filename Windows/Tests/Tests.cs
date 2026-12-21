@@ -17,7 +17,7 @@ namespace ClipBubble.Tests;
 
 /// A tiny runner with no test framework, so the repo stays dependency-free. Exit code is the number of failures.
 /// `--snapshots <dir>` renders the panel, peek and settings with the press-image data for a side-by-side with the Mac.
-static class Program
+static partial class Program
 {
     static readonly string Home = Path.Combine(Path.GetTempPath(), "clipbubble-tests-" + Guid.NewGuid().ToString("N").Substring(0, 8));
 
@@ -30,7 +30,7 @@ static class Program
         {
             if (args.Length == 2 && args[0] == "--snapshots") { Snapshots.Run(args[1]); return 0; }
             var failures = 0;
-            foreach (var (name, test) in All())
+            foreach (var (name, test) in All().Concat(ProTests()))
             {
                 try { Reset(); test(); Console.WriteLine("ok   " + name); }
                 catch (Exception e) { failures++; Console.WriteLine("FAIL " + name + "\n     " + e.Message); }
@@ -51,7 +51,10 @@ static class Program
         foreach (var c in Prefs.Categories) Prefs.SetOn(c.Key, true);
         File.Delete(Path.Combine(Paths.Dir, "forgotten.json"));
         if (Directory.Exists(Mascots.Dir)) Directory.Delete(Mascots.Dir, true);
-        Mascots.SetActive("blob");
+        Mascots.SetActive("krnl");
+        // Lists show everything unless a test is about free ClipBubble (ProTests.cs).
+        Tier.Set(true);
+        ProStore.Shared = null;
     }
 
     static void Check(bool ok, string what) { if (!ok) throw new Exception(what); }
@@ -67,7 +70,7 @@ static class Program
         }),
         ("an update is the release's exe", () =>
         {
-            var r = Updater.Parse(@"{""tag_name"": ""v1.7.0"", ""html_url"": ""https://github.com/rohit3a/clipbubble/releases/tag/v1.7.0"",
+            var r = Updater.Parse(@"{""tag_name"": ""v1.7.0"", ""html_url"": ""https://github.com/KRNL-Studio/clipbubble/releases/tag/v1.7.0"",
                 ""assets"": [{""name"": ""ClipBubble-Windows.zip"", ""browser_download_url"": ""https://example.com/z""},
                              {""name"": ""ClipBubble.exe"", ""browser_download_url"": ""https://example.com/ClipBubble.exe""}]}");
             Check(r.Version == "1.7.0", "the tag's v is dropped");
@@ -328,6 +331,12 @@ static class Program
             Check(Capture.Read(new FakeClipboard(new[] { DataFormats.UnicodeText }, f => f == DataFormats.UnicodeText ? "hello" : null))?.Text == "hello", "plain text still read");
         }),
 
+        ("MCP setup checks registration without requesting private clips", () =>
+        {
+            var prompt = ClipBubble.Mcp.SetupPrompt(@"C:\Program Files\ClipBubble\ClipBubble.exe");
+            Check(prompt.Contains("--mcp") && prompt.Contains("listing the available tool names"), "verifies tool availability");
+            Check(!prompt.Contains("clipboard_history") && !prompt.Contains("clipboard_get") && !prompt.Contains("clipboard_set"), "leaves clips alone");
+        }),
         ("MCP history keeps its 1 to 100 limit for any number", () =>
         {
             using var db = new Db();
@@ -372,6 +381,17 @@ static class Program
             Check(!Prefs.On("text"), "a locked file doesn't reset hidden categories to visible");
         }),
 
+        ("retired faces use the static square tile", () =>
+        {
+            foreach (var old in new[] { "blob", "cat", "classic" })
+            {
+                Mascots.SetActive(old);
+                Check(Mascots.ActiveId() == "krnl", "resolved " + old);
+            }
+            Check(Mascots.Builtins.Length == 1, "only one default");
+            var mark = (System.Windows.Controls.Viewbox)ClipMark.Design(40);
+            Check(((System.Windows.Controls.Canvas)mark.Child).Children.Count == 2, "the bundled mark has both paths");
+        }),
         ("mascot files keep the Mac JSON shape; remove deletes only its own files", () =>
         {
             var fox = Mascots.Add("Fox", "image", null, new() { ["idle"] = Svg });
@@ -383,8 +403,8 @@ static class Program
             Mascots.SetActive("fox");
             Check(Mascots.Remove("fox"), "removed");
             Check(File.Exists(Path.Combine(Mascots.Dir, "fox-2-idle.svg")) && File.Exists(Path.Combine(Mascots.Dir, "fox-2.json")), "fox-2 untouched");
-            Check(Mascots.ActiveId() == "blob", "active falls back to blob");
-            Check(!Mascots.Remove("cat"), "built-ins stay");
+            Check(Mascots.ActiveId() == "krnl", "active falls back to the KRNL mark");
+            Check(!Mascots.Remove("krnl"), "built-ins stay");
         }),
 
         ("removing a mascot never deletes files another mascot owns", () =>
@@ -507,13 +527,10 @@ static class Program
             Check(Colorful(Glyphs.Load(svg, 34)), "svg");
         }),
 
-        ("spring easing settles at the target and overshoots when underdamped", () =>
+        ("the tile never overshoots its corner", () =>
         {
-            var bouncy = new SpringEase(0.2, 0.45);
-            Check(Math.Abs(bouncy.Ease(1) - 1) < 0.01, "settles");
-            Check(Enumerable.Range(0, 100).Any(i => bouncy.Ease(i / 100.0) > 1.05), "overshoots");
-            var stiff = new SpringEase(0.2, 1);
-            Check(Enumerable.Range(0, 100).All(i => stiff.Ease(i / 100.0) <= 1.0001), "critically damped never overshoots");
+            var p = Enumerable.Range(-10, 121).Select(i => UI.Glide(i / 100.0)).ToList();
+            Check(p.First() == 0 && p.Last() == 1 && p.SequenceEqual(p.OrderBy(x => x)), "glide stays in bounds");
         }),
 
         ("a picture that fails to decode in an unexpected way still finishes loading", () =>
@@ -627,12 +644,12 @@ static class Program
             Check(detail?.StartsWith("Another app is using") == true, "a locked database is put in plain words: " + detail);
         }),
 
-        ("Settings starts with Hide bubble until needed: off, saved, and with its shortcut only while on", () =>
+        ("Settings starts with Hide tile until needed: off, saved, and with its shortcut only while on", () =>
         {
             var settings = new SettingsView(new Model(), TestApp.Value);
             List<string> Words() => Descendants(settings).OfType<System.Windows.Controls.TextBlock>().Select(t => t.Text).ToList();
             Check(!App.HideBubble, "off by default");
-            Check(Words().IndexOf("Hide bubble until needed") is >= 0 and var at && at < Words().IndexOf("Copied text"), "first in Settings");
+            Check(Words().IndexOf("Hide tile until needed") is >= 0 and var at && at < Words().IndexOf("Copied text"), "first in Settings");
             Check(!Words().Contains("Show or hide bubble"), "no shortcut row while it's off");
             Click(Switches(settings).First());
             Check(App.HideBubble, "switched on");
@@ -854,7 +871,7 @@ static class Program
             var model = new Model();
             model.Refresh();
             var panel = new PanelView(model, () => new SettingsView(model, TestApp.Value));
-            var host = new Window { Content = panel, Width = 420, Height = 470, Left = -20000, Top = -20000, ShowActivated = false, ShowInTaskbar = false, WindowStyle = WindowStyle.None };
+            var host = new Window { Content = panel, Width = panel.Width, Height = panel.Height, Left = -20000, Top = -20000, ShowActivated = false, ShowInTaskbar = false, WindowStyle = WindowStyle.None };
             host.Show();
             Snapshots.Pump(0.3);
             try
@@ -1422,10 +1439,10 @@ static class Snapshots
 
         var panel = new PanelView(model, () => new SettingsView(model, app));
         model.Selection = model.Clips[1].Id;
-        Save(Framed(panel, 16, 420, 470), Path.Combine(dir, "panel.png"));
+        Save(Framed(panel, 16, 400, 410), Path.Combine(dir, "panel.png"));
         model.ShowSettings = true;
         Pump(0.3);
-        Save(Framed(panel, 16, 420, 470), Path.Combine(dir, "settings.png"));
+        Save(Framed(panel, 16, 400, 410), Path.Combine(dir, "settings.png"));
         model.ShowSettings = false;
 
         var peek = new PeekView(model, () => "Ctrl+Shift+Space");
@@ -1436,7 +1453,7 @@ static class Snapshots
         {
             set();
             Pump(0.6);
-            Save(Framed(panel, 16, 420, 470), Path.Combine(dir, name + ".png"));
+            Save(Framed(panel, 16, 400, 410), Path.Combine(dir, name + ".png"));
             reset();
         }
         foreach (var (name, pick) in new (string, Func<Clip, bool>)[] { ("preview-image", c => c.Kind == ClipKind.Image), ("preview-file", c => c.Text.EndsWith(".pdf")), ("preview-text", c => c.Text.StartsWith("func")) })

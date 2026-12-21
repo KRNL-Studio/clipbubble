@@ -77,7 +77,6 @@ final class KeyboardModel: ObservableObject {
     @Published var compact = false
     @Published var note: Note?
     /// Kept items older than free ClipBubble shows.
-    @Published var locked = 0
     /// Counts each time the keyboard comes up.
     @Published var opened = 0
 
@@ -145,7 +144,7 @@ final class KeyboardModel: ObservableObject {
             engine.onStatus = { [weak self] in self?.reload() }
             engine.start()
         } else {
-            SyncEngine.enabledHosts.forEach(engine.redial)
+            if !viaApp { SyncEngine.enabledHosts.forEach(engine.discovered) }
         }
     }
 
@@ -162,13 +161,10 @@ final class KeyboardModel: ObservableObject {
             browser?.stop()
             browser = nil
         }
-        if viaApp && watching == nil {
+        if watching == nil {
             watching = .scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in Task { @MainActor in self?.checkApp() } }
-        } else if !viaApp {
-            watching?.invalidate()
-            watching = nil
-            reload()
         }
+        if was != viaApp || viaApp { reload() }
     }
 
     func disappear() {
@@ -180,9 +176,7 @@ final class KeyboardModel: ObservableObject {
     }
 
     func reload() {
-        let since = Tier.sinceHours
-        clips = db.clips(limit: 60, sinceHours: since, preview: true)
-        locked = since.map { db.count(olderThanHours: $0) } ?? 0
+        clips = db.clips(limit: 60, preview: true)
         if let h = fetching, let c = clips.first(where: { $0.hash == h && !$0.remote }) {
             fetching = nil
             deliver(c)
@@ -442,6 +436,7 @@ struct KeyboardView: View {
             .padding(.horizontal, 3)
             .padding(.bottom, 2)
         }
+        .background(KeyColor.background.ignoresSafeArea())
     }
 
     // MARK: Status
@@ -450,20 +445,20 @@ struct KeyboardView: View {
         HStack(spacing: 7) {
             if let note = model.note {
                 Image(systemName: note.ok ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
-                    .foregroundStyle(note.ok ? Color.green : Color.orange)
+                    .foregroundStyle(note.ok ? Brand.success : Brand.tint)
                 Text(note.text).foregroundStyle(.primary)
             } else {
-                Mascot(size: 17, ring: false)
+                ClipBadge(size: 21)
                     .overlay(alignment: .bottomTrailing) {
-                        Circle().fill(model.linked ? Color.green : Color.orange).frame(width: 6, height: 6)
+                        Circle().fill(model.linked ? Brand.success : Brand.tint).frame(width: 6, height: 6)
                             .overlay(Circle().stroke(KeyColor.background, lineWidth: 1.5))
                             .offset(x: 2, y: 1)
                     }
-                Text(model.fullAccess ? model.status : "ClipBubble").foregroundStyle(.secondary)
+                Text(model.fullAccess ? model.status : "ClipBubble").foregroundStyle(Brand.muted)
             }
             Spacer(minLength: 0)
         }
-        .font(.footnote.weight(.semibold)).lineLimit(1)
+        .font(.custom("Geist-SemiBold", fixedSize: 13)).lineLimit(1)
         .padding(.horizontal, 9)
         .frame(height: model.compact ? 26 : 30)
         .transition(.opacity)
@@ -474,9 +469,9 @@ struct KeyboardView: View {
     private var recentStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
-                Mascot(size: 17, ring: false)
+                ClipBadge(size: 21)
                     .overlay(alignment: .bottomTrailing) {
-                        Circle().fill(model.linked ? Color.green : Color.orange).frame(width: 6, height: 6)
+                        Circle().fill(model.linked ? Brand.success : Brand.tint).frame(width: 6, height: 6)
                             .overlay(Circle().stroke(KeyColor.background, lineWidth: 1.5))
                             .offset(x: 2, y: 1)
                     }
@@ -485,11 +480,11 @@ struct KeyboardView: View {
                 ForEach(model.clips.filter { $0.kind == "text" }.prefix(8), id: \.hash) { c in
                     Button { model.tap(c) } label: {
                         Text(c.text.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\n", with: " "))
-                            .font(.subheadline).lineLimit(1)
-                            .foregroundStyle(c.look == .link ? Brand.tint : Color(.label))
+                            .font(.custom("Geist-Medium", fixedSize: 14)).lineLimit(1)
+                            .foregroundStyle(c.look == .link ? Brand.tint : Brand.text)
                             .frame(maxWidth: 170)
                             .padding(.horizontal, 12).frame(height: model.compact ? 28 : 34)
-                            .background(KeyColor.chip, in: Capsule())
+                            .background(KeyColor.chip, in: RoundedRectangle(cornerRadius: 7))
                             .shadow(color: KeyColor.shadow, radius: 0, x: 0, y: 1)
                     }
                     .buttonStyle(ChipPress())
@@ -510,7 +505,7 @@ struct KeyboardView: View {
                 Image(systemName: model.hasComputers ? "doc.on.clipboard" : "laptopcomputer.and.iphone")
                     .font(.title2).foregroundStyle(Brand.tint)
                 Text(emptyText)
-                    .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    .font(.footnote).foregroundStyle(Brand.muted).multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .padding(.horizontal, 28)
@@ -526,11 +521,6 @@ struct KeyboardView: View {
                         }
                     }
                     .padding(.horizontal, 3).padding(.top, 2)
-                    if model.locked > 0 {
-                        Label("Showing the last 24 hours. ClipBubble Pro shows all 7 days.", systemImage: "lock.fill")
-                            .font(.caption).foregroundStyle(.secondary)
-                            .padding(.vertical, 10).padding(.horizontal, 12)
-                    }
                 }
                 .scrollIndicators(.hidden)
                 .crispEdges()
@@ -544,7 +534,6 @@ struct KeyboardView: View {
 
     private var emptyText: String {
         if !model.hasComputers { return "Link a computer in the ClipBubble app, and what you copy there shows up here." }
-        if model.locked > 0 { return "Nothing from the last 24 hours. ClipBubble Pro shows all 7 days." }
         return "Nothing copied yet. Copy something on your computer and it shows up here."
     }
 
@@ -564,7 +553,7 @@ struct KeyboardView: View {
                     Text("Turn on Allow Full Access in ClipBubble's keyboard settings.")
                         .lineLimit(2).minimumScaleFactor(0.8)
                 }
-                .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                .font(.caption).foregroundStyle(Brand.muted).multilineTextAlignment(.center)
                 .padding(.horizontal, 12).frame(maxHeight: .infinity)
             } else {
                 Spacer(minLength: 0)
@@ -614,7 +603,7 @@ struct KeyboardView: View {
         let shown = model.shift && !model.symbols ? s.uppercased() : s
         return KeyCap(kind: .letter, slot: slot, visual: visual, align: align, height: row,
                       popup: model.compact ? nil : shown, onUp: { model.type(shown) }) {
-            Text(shown).font(.system(size: model.symbols ? 22 : 23, weight: .regular))
+            Text(shown).font(.custom("Geist-Medium", fixedSize: model.symbols ? 22 : 23))
         }
         .accessibilityLabel(shown)
     }
@@ -717,13 +706,13 @@ private struct KeyCap<Label: View>: View {
         let shape = RoundedRectangle(cornerRadius: 8.5, style: .continuous)
         ZStack {
             shape.fill(fill).shadow(color: KeyColor.shadow, radius: 0, x: 0, y: 1)
-            label.foregroundStyle(kind == .action ? Color.white : Color(.label))
+            label.foregroundStyle(kind == .action ? Brand.onSelected : Brand.text)
         }
         .overlay(alignment: .top) {
             if pressed, let popup, let drawn, drawn > Self.gap {
                 let w = drawn - Self.gap
                 let h = max(0, height - Self.vgap)
-                Text(popup).font(.system(size: 32, weight: .regular)).foregroundStyle(Color(.label))
+                Text(popup).font(.system(size: 32, weight: .regular)).foregroundStyle(Brand.text)
                     .frame(width: w + 14, height: h * 1.2)
                     .background(KeyColor.letter, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .shadow(color: .black.opacity(0.22), radius: 3, y: 1)
@@ -772,7 +761,7 @@ private struct KeyCap<Label: View>: View {
 
     private var fill: Color {
         switch kind {
-        case .action: return pressed ? KeyColor.pressed : Color(.systemBlue)
+        case .action: return pressed ? Brand.tint : Brand.selected
         case .function: return pressed ? KeyColor.pressed : selected ? KeyColor.letter : KeyColor.function
         case .letter: return pressed && popup == nil ? KeyColor.pressed : KeyColor.letter
         }
@@ -793,26 +782,19 @@ private struct KeyCap<Label: View>: View {
     }
 }
 
-/// The system keyboard's colors, so ClipBubble sits right next to it in light and dark.
+/// Warm neutrals retain a clear difference between type, modifier and return keys.
 private enum KeyColor {
-    static let letter = Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 0.42, alpha: 1) : .white })
-    /// A key while it's held, and the system's darker keys before iOS 26.
-    static let pressed = Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 0.27, alpha: 1) : UIColor(red: 0.67, green: 0.70, blue: 0.74, alpha: 1) })
-    /// Since iOS 26 every key is the same color.
-    static var function: Color {
-        if #available(iOS 26, *) { return letter }
-        return pressed
-    }
-    static let chip = Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 0.26, alpha: 1) : .white })
-    static let shadow = Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor.black.withAlphaComponent(0.45) : UIColor(red: 0.53, green: 0.54, blue: 0.56, alpha: 0.6) })
-    static let background = Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 0.17, alpha: 1) : UIColor(red: 0.82, green: 0.83, blue: 0.85, alpha: 1) })
+    static let letter = Brand.card
+    static let pressed = Brand.hairline
+    static let function = Brand.wash
+    static let chip = Brand.card
+    static let shadow = Brand.text.opacity(0.16)
+    static let background = Brand.canvas
 }
 
-/// Items dip when touched.
 private struct ChipPress: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect(configuration.isPressed ? 0.97 : 1)
             .brightness(configuration.isPressed ? -0.06 : 0)
             .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
     }
@@ -837,14 +819,14 @@ struct KeyboardChip: View {
                     .clipped()
                     .overlay(alignment: .bottomLeading) {
                         meta.padding(.horizontal, 6).padding(.vertical, 3)
-                            .background(.ultraThinMaterial, in: Capsule())
+                            .background(Brand.background, in: RoundedRectangle(cornerRadius: 5))
                             .padding(5)
                     }
             } else {
                 VStack(alignment: .leading, spacing: 0) {
                     Text(title)
-                        .font(clip.look == .text && !clip.remote ? .footnote : .footnote.weight(.medium))
-                        .foregroundStyle(clip.look == .link ? Brand.tint : Color(.label))
+                        .font(.custom("Geist-Medium", fixedSize: 13))
+                        .foregroundStyle(clip.look == .link ? Brand.tint : Brand.text)
                         .lineLimit(compact ? 1 : 2).multilineTextAlignment(.leading)
                     Spacer(minLength: 2)
                     meta
@@ -876,10 +858,10 @@ struct KeyboardChip: View {
     private var meta: some View {
         HStack(spacing: 4) {
             Image(systemName: clip.remote ? "icloud.and.arrow.down" : clip.look.symbol)
-                .font(.system(size: 8, weight: .bold)).foregroundStyle(Brand.ink)
+                .font(.system(size: 8, weight: .bold)).foregroundStyle(K.ink)
                 .frame(width: 15, height: 15)
-                .background(clip.remote ? Brand.mint : clip.look.pastel, in: Circle())
-            Text(Self.age(clip.created)).font(.caption2.weight(.medium)).foregroundStyle(.secondary)
+                .background(clip.remote ? K.pearl : clip.look.pastel, in: RoundedRectangle(cornerRadius: 4))
+            Text(Self.age(clip.created)).font(.custom("GeistMono-Medium", fixedSize: 11)).foregroundStyle(Brand.muted)
         }
     }
 

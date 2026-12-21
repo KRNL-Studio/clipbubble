@@ -11,7 +11,7 @@ namespace ClipBubble.SyncTests;
 
 /// The Windows sync code on any OS: the shared wire fixtures, the store's sync side, and a live session with the
 /// Mac engine (the Swift tests binary). Exit code is the number of failures.
-static class Program
+static partial class Program
 {
     static readonly string Root = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../.."));
     static readonly string Home = Path.Combine(Path.GetTempPath(), "clipbubble-synctests-" + Guid.NewGuid().ToString("N").Substring(0, 8));
@@ -25,7 +25,7 @@ static class Program
         var failures = 0;
         try
         {
-            foreach (var (name, test) in All().Concat(DirectTests.All()))
+            foreach (var (name, test) in All().Concat(DirectTests.All()).Concat(ProTests()))
             {
                 try { test(); Console.WriteLine("ok   " + name); }
                 catch (Exception e) { failures++; Console.WriteLine("FAIL " + name + "\n     " + e.Message); }

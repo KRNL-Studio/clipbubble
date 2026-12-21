@@ -661,6 +661,7 @@ private func editorBaseKeyChecks(_ dir: URL) {
 
     let bare = key()
     doc.marks = [Mark(.redact, [CGPoint(x: 40, y: 40), CGPoint(x: 80, y: 80)])]
+    doc.marks[0].redaction = .pixelate
     let added = key()
     doc.marks[0] = doc.marks[0].moved(by: CGSize(width: 25, height: 0))
     let moved = key()

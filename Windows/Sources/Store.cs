@@ -241,6 +241,22 @@ sealed partial class Db : IDisposable
 
     public List<Clip> Clips(int limit = 300, ClipKind? kind = null, string? source = null, string? query = null, double? sinceHours = null)
     {
+        var (tail, args) = Filter(kind, source, query, sinceHours);
+        tail += " ORDER BY created DESC LIMIT ?";
+        args.Add(limit);
+        return Select(tail, args.ToArray());
+    }
+
+    /// How many items matching these filters are kept from before the last `hours`: what free ClipBubble hides.
+    public long CountOlder(double hours, ClipKind? kind = null, string? source = null, string? query = null)
+    {
+        var (tail, args) = Filter(kind, source, query, null);
+        args.Add(Now - hours * 3600);
+        return Scalar("SELECT count(*) FROM clips " + tail + " AND created < ?", args.ToArray());
+    }
+
+    (string Tail, List<object?> Args) Filter(ClipKind? kind, string? source, string? query, double? sinceHours)
+    {
         var tail = "WHERE created >= ?";
         var args = new List<object?> { Now - (sinceHours.HasValue ? sinceHours.Value * 3600 : Retention) };
         if (kind == ClipKind.Image)
@@ -264,9 +280,7 @@ sealed partial class Db : IDisposable
             args.Add(q);
         }
         tail += Prefs.HiddenSql;
-        tail += " ORDER BY created DESC LIMIT ?";
-        args.Add(limit);
-        return Select(tail, args.ToArray());
+        return (tail, args);
     }
 
     /// Switched-off categories stay hidden here too, so an agent can't fetch them by id.
@@ -559,6 +573,8 @@ static class Prefs
     /// The MCP server calls this before each query so it sees switches flipped in the running app. If the file
     /// can't be read, the last known switches stay, so a hidden category never briefly reappears.
     public static void Reload() => values = Load() ?? values;
+
+    public static IEnumerable<string> Keys => values.Keys;
 
     public static T Get<T>(string key, T fallback) => values.TryGetValue(key, out var v) && v is T t ? t : fallback;
 

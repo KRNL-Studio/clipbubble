@@ -1,14 +1,9 @@
+import json
 import unittest
+from pathlib import Path
 
 from clipbubble import mascots
 from clipbubble.mcp import Server
-
-try:
-    import cairo  # noqa: F401
-    HAS_CAIRO = True
-except ImportError:
-    HAS_CAIRO = False
-
 
 class Mascots(unittest.TestCase):
     def tool(self, tool, **a):
@@ -23,12 +18,12 @@ class Mascots(unittest.TestCase):
         self.assertIn("pink-pal · Pink Pal · blob · custom · #FF6AD5  ← active", out)
         self.assertTrue(self.tool("mascot_add", name="Bad", kind="blob", color="pink")[1], "a blob needs a hex color")
         self.assertTrue(self.tool("mascot_set", id="nope")[1])
-        self.assertFalse(self.tool("mascot_set", id="cat")[1])
-        self.assertEqual(mascots.active_id(), "cat")
-        self.assertTrue(self.tool("mascot_remove", id="blob")[1], "built-ins stay")
+        self.assertFalse(self.tool("mascot_set", id="krnl")[1])
+        self.assertEqual(mascots.active_id(), "krnl")
+        self.assertTrue(self.tool("mascot_remove", id="krnl")[1], "built-ins stay")
         self.tool("mascot_set", id="pink-pal")
         self.assertFalse(self.tool("mascot_remove", id="pink-pal")[1])
-        self.assertEqual(mascots.active_id(), "blob", "removing the active one falls back to Blob")
+        self.assertEqual(mascots.active_id(), "krnl", "removing the active one restores the mark")
 
     def test_image_mascot_from_svg(self):
         svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><circle cx="5" cy="5" r="5"/></svg>'
@@ -37,9 +32,18 @@ class Mascots(unittest.TestCase):
         self.assertTrue(mascots.remove("dot"))
         self.assertFalse((mascots.FOLDER / "dot-idle.svg").exists())
 
-    @unittest.skipUnless(HAS_CAIRO, "needs pycairo")
-    def test_blob_frames_are_drawn_once(self):
-        f = mascots.frames(mascots.BUILTINS[0])
-        self.assertEqual(set(f), {"idle", "hover", "active", "blink"})
-        self.assertEqual(open(f["idle"], "rb").read(8), b"\x89PNG\r\n\x1a\n")
-        self.assertEqual(mascots.frames(mascots.BUILTINS[0]), f)
+    def test_legacy_tiles_use_the_static_krnl_mark(self):
+        for earlier in ("blob", "cat", "classic", "unknown"):
+            mascots.SETTINGS.write_text(json.dumps({"mascot": earlier, "other": 17}))
+            self.assertEqual(mascots.active_id(), "krnl")
+            self.assertEqual(mascots.frames(), {"idle": str(mascots.MARK)})
+        self.assertIn("#ED5017", mascots.MARK.read_text())
+        mascots.set_active("krnl")
+        self.assertEqual(mascots.settings()["other"], 17)
+
+    def test_custom_color_preserves_the_krnl_mark_and_stays_still(self):
+        m = {"kind": "blob", "color": "#FF6AD5"}
+        result = mascots.frames(m)
+        self.assertEqual(set(result), {"idle"})
+        self.assertEqual(Path(result["idle"]).read_text(), mascots.MARK.read_text().replace("#ED5017", "#FF6AD5"))
+        self.assertEqual(mascots.frames(m), result)

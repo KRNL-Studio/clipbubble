@@ -50,7 +50,7 @@ private final class Rig {
         d.setUpWindows(keyable: false)
         windows = NSApp.windows.filter { !before.contains(ObjectIdentifier($0)) }
         bubble = windows.first { $0.contentView is BubbleView }!
-        panel = windows.first { $0.frame.width == 420 }!
+        panel = windows.first { $0.frame.size == PanelMetrics.panel }!
         view = bubble.contentView as! BubbleView
         d.pointer = { [unowned self] in pointer }
         d.clipboardCount = { [board] in board.changeCount }
@@ -110,6 +110,17 @@ func shortcutTests() {
 }
 
 func bubbleTests() {
+    check(PanelMetrics.panel == NSSize(width: 400, height: 384), "nine rows plus a compact toolbar and even margins")
+    check(PanelMetrics.tile == 40 && PanelMetrics.target == 64 && PanelMetrics.tileInset == 12, "compact tile retains the full pointer target")
+    func display(_ file: String, from source: String = "Screenshot") -> String {
+        Clip(id: 1, kind: "file", text: "/Desktop/" + file, file: nil, source: source, created: Date()).quickTitle
+    }
+    let day = Date.now.formatted(Date.ISO8601FormatStyle(timeZone: .current).year().month().day())
+    check(display("Screenshot \(day) at 6.43.19\u{202f}PM.png") == "Screenshot · 6:43:19 PM", "keep the screenshot time and omit today's date")
+    check(display("Screenshot 2021-12-31 at 18.43.19.png") == "Screenshot · 2021-12-31 · 18:43:19", "older files stay distinguishable after recopy")
+    check(display("Screenshot notes.png") == "Screenshot notes.png", "custom filenames are intact")
+    check(display("Screenshot \(day) at 6.43.19 PM.png", from: "Downloads") == "Screenshot \(day) at 6.43.19 PM.png", "downloads keep their full name")
+
     _ = NSApplication.shared
     NSApp.setActivationPolicy(.accessory)
     let keys = ["hideBubble", "bubbleHotkey", "corner", "cornerDisplay"]
@@ -204,6 +215,20 @@ func bubbleTests() {
     check(until { !bubble.isVisible }, "then it hides again")
     unlinkPeer(peer)
 
+    // Disabled hover must never display recent clipboard contents, including a pending peek.
+    let show = r.d.model.previewOnHover
+    let previousCount = r.d.model.showCount
+    r.d.model.showCount = false
+    check(!Model().showCount, "count preference survives re-opening the app")
+    r.d.model.showCount = previousCount
+    let shown = r.d.model.shown
+    r.d.reveal()
+    r.view.onHover(true)
+    r.d.model.previewOnHover = false
+    pump(0.6)
+    check(r.d.model.shown == shown && !r.windows.contains { $0.isVisible && $0.frame.width == PanelMetrics.peekWidth },
+          "turning hover previews off cancels a pending peek")
+    r.d.model.previewOnHover = show
     // Whatever's in use keeps it.
     r.d.reveal()
     r.view.onHover(true)

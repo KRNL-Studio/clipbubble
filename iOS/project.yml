@@ -25,6 +25,12 @@ targetTemplates:
         TARGETED_DEVICE_FAMILY: "1"
     sources:
       - Shared
+      - ../Sources/KRNLTokens.swift
+      - ../Sources/ClipMark.swift
+      - ../Sources/ClipDesign.swift
+      - path: ../Assets/KRNL
+        excludes: ["*.png"]
+        buildPhase: resources
       - ../Sources/Sync.swift
       - ../Sources/Store.swift
       - ../Sources/Link.swift
@@ -50,11 +56,16 @@ targets:
     templates: [Synced]
     sources:
       - Sources
+      - ../Assets/KRNL/KRNLPrint.png
+      - ../Assets/KRNL/krnl.png
+      - ../Assets/KRNL/krnl-on-paper.png
+      - ../Tools/Review/SampleReceipt.swift
       - PolishEditor
       - ../Sources/Polish.swift
       - ../Sources/Marks.swift
       - ../Sources/Redact.swift
       - ../Sources/RedactPick.swift
+      - ../Sources/RedactionControls.swift
     dependencies:
       - target: ClipBubbleShare
       - target: ClipBubbleKeyboard
@@ -62,6 +73,7 @@ targets:
     info:
       path: Info.plist
       properties:
+        UIAppFonts: [Geist-Medium.ttf, Geist-SemiBold.ttf, GeistMono-Medium.ttf]
         CFBundleDisplayName: ClipBubble
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
@@ -76,9 +88,7 @@ targets:
         CFBundleURLTypes:
           - CFBundleURLName: studio.krnl.clipbubble
             CFBundleURLSchemes: [clipbubble]
-    # Run from Xcode buys Pro from ClipBubble.storekit instead of the App Store.
     scheme:
-      storeKitConfiguration: ClipBubble.storekit
       testTargets: [PolishRenderTests]
     settings:
       base:
@@ -109,15 +119,24 @@ targets:
       - PolishAction
       - PolishEditor
       - Shared/PrivacyInfo.xcprivacy
+      - Shared/Theme.swift
+      - ../Sources/KRNLTokens.swift
+      - ../Sources/ClipMark.swift
+      - ../Sources/ClipDesign.swift
+      - path: ../Assets/KRNL
+        excludes: ["*.png"]
+        buildPhase: resources
       - ../Sources/Polish.swift
       - ../Sources/Marks.swift
       - ../Sources/Redact.swift
       - ../Sources/RedactPick.swift
+      - ../Sources/RedactionControls.swift
     info:
       path: PolishAction/Info.plist
       properties:
-        CFBundleDisplayName: Polish
-        CFBundleSymbolName: sparkles
+        UIAppFonts: [Geist-Medium.ttf, Geist-SemiBold.ttf, GeistMono-Medium.ttf]
+        CFBundleDisplayName: Polish & Redact
+        CFBundleSymbolName: eye.slash
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         PolishAppGroup: group.studio.krnl.clipbubble
@@ -147,6 +166,7 @@ targets:
     info:
       path: Share/Info.plist
       properties:
+        UIAppFonts: [Geist-Medium.ttf, Geist-SemiBold.ttf, GeistMono-Medium.ttf]
         CFBundleDisplayName: ClipBubble
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
@@ -177,6 +197,7 @@ targets:
     info:
       path: Keyboard/Info.plist
       properties:
+        UIAppFonts: [Geist-Medium.ttf, Geist-SemiBold.ttf, GeistMono-Medium.ttf]
         CFBundleDisplayName: ClipBubble
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)

@@ -19,7 +19,7 @@ final class PolishActionViewController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = PolishTheme.uiBackground
+        view.backgroundColor = Brand.uiBackground
         host.view.backgroundColor = .clear
 
         addChild(host)
@@ -193,7 +193,7 @@ private struct PolishActionRootView: View {
 
     var body: some View {
         ZStack {
-            PolishTheme.background.ignoresSafeArea()
+            Brand.background.ignoresSafeArea()
 
             switch state.phase {
             case .loading:
@@ -217,23 +217,23 @@ private struct PolishActionRootView: View {
                 Color.clear
             }
         }
-        .fontDesign(.rounded)
-        .tint(PolishTheme.tint)
+
+        .tint(Brand.tint)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: state.phase.transitionKey)
     }
 
     private var loadingView: some View {
         VStack(spacing: 18) {
-            PolishIconTile(symbol: "sparkles", color: PolishTheme.sky, size: 52, filled: true)
+            ClipBadge(size: 52)
 
             VStack(spacing: 6) {
                 HStack(spacing: 10) {
                     ProgressView()
-                        .tint(PolishTheme.tint)
-                    Text("Opening Image…")
-                        .font(.headline.weight(.bold))
+                        .tint(Brand.tint)
+                    Text("Opening image…")
+                        .font(.label(17))
                 }
-                Text("Staging your screenshot for Polish")
+                Text("Preparing a copy to edit")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -247,9 +247,9 @@ private struct PolishActionRootView: View {
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 20)
                     .padding(.vertical, 10)
-                    .background(PolishTheme.wash, in: Capsule())
+                    .background(Brand.wash, in: RoundedRectangle(cornerRadius: 9))
             }
-            .buttonStyle(PolishScaleButtonStyle())
+            .buttonStyle(PolishPressStyle())
             .frame(minHeight: 44)
         }
         .padding(24)
@@ -260,13 +260,13 @@ private struct PolishActionRootView: View {
 
     private func failureView(_ message: String) -> some View {
         VStack(spacing: 18) {
-            PolishIconTile(symbol: "photo.badge.exclamationmark", color: PolishTheme.rose, size: 56, filled: true)
+            IconTile(symbol: "photo.badge.exclamationmark", color: K.scarlet, size: 56, filled: true)
 
             VStack(spacing: 6) {
-                Text("Couldn’t Open Image")
-                    .font(.title3.weight(.bold))
+                Text("Couldn’t open image")
+                    .font(.label(21, relativeTo: .title3))
                 Text(message)
-                    .font(.subheadline)
+                    .font(.read(15, relativeTo: .subheadline))
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
             }
@@ -275,7 +275,7 @@ private struct PolishActionRootView: View {
                 PolishHaptics.soft()
                 close()
             }
-            .buttonStyle(PolishGlowButtonStyle())
+            .buttonStyle(MobileButton())
             .frame(minHeight: 44)
         }
         .padding(24)

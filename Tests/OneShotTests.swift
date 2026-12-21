@@ -53,7 +53,7 @@ private func checkOneShot() throws {
         editorBoard.releaseGlobally()
     }
     guard let clip = app.model.db.clip(hash: clipHash), let image = PolishRenderer.load(source),
-          let panel = windows.first(where: { $0.frame.width == 420 }) else {
+          let panel = windows.first(where: { $0.frame.size == PanelMetrics.panel }) else {
         check(false, "one-shot source and panel are ready")
         return
     }
@@ -114,7 +114,7 @@ private func checkOneShot() throws {
     check(!app.shotCard.isVisible, "a failed one-shot doesn't show the card")
 
     defaults.set(false, forKey: "polish.export1x")
-    let gradient = editorPNG(style: PolishPreset.gradient.style)
+    let clean = editorPNG(style: PolishPreset.clean.style)
     PolishPreset.last = PolishPreset.builtIn[0].style
     check(PolishPreset.last.isPlain, "the starting style can be set to None")
     app.screenshotAdded(source, at: Date())
@@ -127,7 +127,7 @@ private func checkOneShot() throws {
     app.shotCard.state.copyFeedback = .copied
     check(waitForOneShot { app.shotCard.state.polishStatus == .copied }, "the card confirms the copy")
     check(writes == 2, "the card ignores repeat clicks")
-    check(matchesGradient(board.data(forType: .png), gradient), "the card uses Gradient for a plain style")
+    check(matchesStartingStyle(board.data(forType: .png), clean), "the card uses Clean for a plain style")
     check(app.shotCard.isVisible && app.shotCard.state.url == source && app.shotCard.state.polishedThumbnail != nil,
           "the card keeps the original URL and displays the polished thumbnail")
     check(Set(NSApp.windows.map(ObjectIdentifier.init)) == before, "the card's Polish action opens no window")
@@ -167,7 +167,7 @@ private func checkOneShot() throws {
     defaults.removeObject(forKey: "polish.last")
     app.model.polish(clip)
     check(waitForOneShot { writes == 3 }, "a missing starting preference still copies")
-    check(matchesGradient(board.data(forType: .png), gradient), "a missing starting preference uses the built-in Gradient")
+    check(matchesStartingStyle(board.data(forType: .png), clean), "a missing starting preference uses the built-in Clean style")
     let files = try FileManager.default.contentsOfDirectory(atPath: folder.path)
     check(files == [source.lastPathComponent],
           "one-shot leaves the screenshot and editor output folders untouched")
@@ -410,12 +410,12 @@ private func draggedFile(_ item: NSPasteboardWriting) -> URL? {
     return url
 }
 
-private func matchesGradient(_ actual: Data?, _ expected: Data?) -> Bool {
+private func matchesStartingStyle(_ actual: Data?, _ expected: Data?) -> Bool {
     guard let actual, let expected, let result = NSBitmapImageRep(data: actual),
           let reference = NSBitmapImageRep(data: expected) else { return false }
     let width = reference.pixelsWide, height = reference.pixelsHigh
     guard result.pixelsWide == width, result.pixelsHigh == height else { return false }
-    // Core Graphics can vary the shadow between exports. Sample the gradient and original away from it.
+    // Core Graphics can vary the shadow between exports. Sample the background and original away from it.
     return [(0, 0), (width - 1, height - 1), (width / 2, height / 2)].allSatisfy { x, y in
         result.colorAt(x: x, y: y) == reference.colorAt(x: x, y: y)
     }

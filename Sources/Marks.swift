@@ -28,9 +28,43 @@ struct Mark: Codable, Equatable, Identifiable {
     }
     enum Fill: String, Codable, CaseIterable { case stroke, fill, both }
     enum Redaction: String, Codable, CaseIterable {
-        case pixelate, blur, solid
-        var title: String { rawValue.capitalized }
+        case solid, paper, match, hatch, pixelate, blur
+        static let covers: [Self] = [.solid, .paper, .match, .hatch]
+        static let effects: [Self] = [.pixelate, .blur]
+        var isOpaque: Bool { self != .pixelate && self != .blur }
+        var title: String {
+            switch self {
+            case .solid: return "Ink"
+            case .paper: return "Paper"
+            case .match: return "Match"
+            case .hatch: return "Hatch"
+            case .pixelate: return "Pixelate"
+            case .blur: return "Blur"
+            }
+        }
+        var symbol: String {
+            switch self {
+            case .solid: return "rectangle.fill"
+            case .paper: return "rectangle"
+            case .match: return "eyedropper"
+            case .hatch: return "rectangle.pattern.checkered"
+            case .pixelate: return "square.grid.3x3.fill"
+            case .blur: return "drop.halffull"
+            }
+        }
+        var explanation: String {
+            switch self {
+            case .solid: return "Replace the area with solid ink."
+            case .paper: return "Cover the area with warm white."
+            case .match: return "Fill from the surrounding background. Uneven edges fall back to ink."
+            case .hatch: return "Replace the area with a printed stripe pattern."
+            case .pixelate, .blur: return "Visual effect only. Details may remain readable. Use an opaque cover for private information."
+            }
+        }
     }
+
+    static let inkColor = RGBA(hex: 0x161614)
+    static let paperColor = RGBA(hex: 0xF5F4ED)
 
     var id = UUID()
     var kind: Kind
@@ -47,7 +81,7 @@ struct Mark: Codable, Equatable, Identifiable {
     /// Text sits on a rounded pill of its color.
     var pill = false
     var doubleHead = false
-    var redaction: Redaction = .pixelate
+    var redaction: Redaction = .solid
     /// Added by auto-redact, so a second run can replace its own marks and keep yours.
     var auto = false
     private var storedRotation: CGFloat?
@@ -60,6 +94,7 @@ struct Mark: Codable, Equatable, Identifiable {
     init(_ kind: Kind, _ points: [CGPoint]) {
         self.kind = kind
         self.points = points
+        if kind == .redact { color = Self.inkColor }
     }
 
     var a: CGPoint { points.first ?? .zero }
@@ -543,13 +578,55 @@ enum MarkPainter {
         let bounds = crop.intersection(CGRect(x: 0, y: 0, width: source.width, height: source.height))
         // Keep minimum blur and pixelation strength in original-pixel units.
         let previewScale = 1 / max(1, sqrt(originalUnits.width * originalUnits.height))
-        return marks.compactMap { mark in
-            guard mark.kind == .redact, !mark.rect.isEmpty else { return nil }
-            let rect = mark.rect.integral.intersection(bounds)
+        let regions: [(Mark, CGRect)] = marks.compactMap { mark in
+            guard mark.kind == .redact, mark.rect.hasFiniteBounds, !mark.rect.isEmpty else { return nil }
+            // Cover entire source pixels even where a crop cuts through a pixel.
+            let rect = mark.rect.integral.intersection(bounds.integral)
             guard !rect.isEmpty else { return nil }
-            return Redaction(rect: rect, mode: mark.redaction, color: mark.redaction == .solid ? mark.color.alpha(1) : nil,
-                             previewScale: previewScale)
+            return (mark, rect)
         }
+        return regions.map { mark, rect in
+            let color: RGBA?
+            switch mark.redaction {
+            case .solid: color = mark.color.alpha(1)
+            case .paper: color = Mark.paperColor
+            case .match: color = surroundingColor(source, rect: rect, bounds: bounds, excluding: regions) ?? Mark.inkColor
+            case .hatch: color = Mark.inkColor
+            case .pixelate, .blur: color = nil
+            }
+            return Redaction(rect: rect, mode: mark.redaction, color: color, previewScale: previewScale)
+        }
+    }
+
+    /// Match never averages the hidden region. Sample only intact 1-pixel strips outside *every*
+    /// mask and inside the crop. A flat background should win a clear majority, otherwise use ink.
+    private static func surroundingColor(_ image: CGImage, rect r: CGRect, bounds: CGRect,
+                                         excluding regions: [(Mark, CGRect)]) -> RGBA? {
+        let edges = [
+            CGRect(x: r.minX, y: r.minY - 3, width: r.width, height: 1),
+            CGRect(x: r.minX, y: r.maxY + 2, width: r.width, height: 1),
+            CGRect(x: r.minX - 3, y: r.minY, width: 1, height: r.height),
+            CGRect(x: r.maxX + 2, y: r.minY, width: 1, height: r.height)
+        ]
+        var votes = [UInt32: Int](), total = 0
+        for strip in edges where bounds.contains(strip) {
+            guard !regions.contains(where: { !$0.1.intersection(strip).isEmpty }),
+                  let sample = image.cropping(to: strip) else { continue }
+            let w = min(64, sample.width), h = min(64, sample.height)
+            guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                      space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue),
+                  let bytes = ctx.data?.assumingMemoryBound(to: UInt8.self) else { continue }
+            ctx.interpolationQuality = .none
+            ctx.draw(sample, in: CGRect(x: 0, y: 0, width: w, height: h))
+            for i in stride(from: 0, to: w * h * 4, by: 4) where bytes[i + 3] == 255 {
+                let rgb = UInt32(bytes[i]) << 16 | UInt32(bytes[i + 1]) << 8 | UInt32(bytes[i + 2])
+                votes[rgb, default: 0] += 1
+                total += 1
+            }
+        }
+        guard total >= 4, let best = votes.max(by: { $0.value < $1.value }), best.value * 5 >= total * 3 else { return nil }
+        return RGBA(hex: best.key)
     }
 
     static func redactedCrop(_ cropped: CGImage, source: CGImage, bounds: CGRect, redactions: [Redaction],
@@ -570,8 +647,8 @@ enum MarkPainter {
 
     private static func paintRedactions(_ masks: [Redaction], source: CGImage, in ctx: CGContext, reuse: Bool = true,
                                        place: (CGRect) -> CGRect) {
-        let solids = masks.filter { $0.mode == .solid }
-        for mask in masks where mask.mode != .solid {
+        let solids = masks.filter { $0.mode.isOpaque }
+        for mask in masks where !mask.mode.isOpaque {
             paintPatch(mask, sampling: source, solids: solids, in: place(mask.rect), ctx: ctx, reuse: reuse)
         }
         // Solid coverage still wins in the final image.
@@ -579,9 +656,28 @@ enum MarkPainter {
     }
 
     private static func fillSolid(_ mask: Redaction, in dest: CGRect, ctx: CGContext) {
-        guard let color = mask.color else { return }
-        ctx.setFillColor(color.cg)
+        // The full rectangle is always replaced before any decorative ink is added.
+        ctx.saveGState()
+        defer { ctx.restoreGState() }
+        ctx.setShouldAntialias(false)
+        ctx.setBlendMode(.copy)
+        ctx.setFillColor((mask.color ?? Mark.inkColor).alpha(1).cg)
         ctx.fill(dest)
+        guard mask.mode == .hatch else { return }
+        ctx.setShouldAntialias(true)
+        ctx.setBlendMode(.normal)
+        ctx.clip(to: dest)
+        let scale = dest.width / max(1, mask.rect.width)
+        let step = max(3, 9 * mask.previewScale * scale)
+        ctx.setLineWidth(step * 0.31)
+        ctx.setStrokeColor(RGBA(hex: 0x56564F).cg)
+        var x = dest.minX - dest.height
+        while x < dest.maxX {
+            ctx.move(to: CGPoint(x: x, y: dest.maxY))
+            ctx.addLine(to: CGPoint(x: x + dest.height, y: dest.minY))
+            x += step
+        }
+        ctx.strokePath()
     }
 
     private static func paintPatch(_ mask: Redaction, sampling source: CGImage, solids: [Redaction], in dest: CGRect,
@@ -619,11 +715,11 @@ enum MarkPainter {
         return ctx.makeImage()
     }
 
-    /// The covered pixels. Pixelate keeps a handful of big blocks; blur is heavy enough that text can't be read back.
+    /// Cosmetic effects retain information from the original. Never use them as the privacy default.
     private static func redacted(_ crop: CGImage, _ mode: Mark.Redaction, previewScale: CGFloat) -> CGImage? {
         let width = CGFloat(crop.width), height = CGFloat(crop.height)
         switch mode {
-        case .solid: return nil
+        case .solid, .paper, .match, .hatch: return nil
         case .pixelate:
             // Blocks at least as tall as half the region: one or two rows over a line of text.
             let block = max(10 * previewScale, min(width, height) / 2)

@@ -5,11 +5,11 @@ enum MCP {
     static let db = DB()
 
     static let instructions = """
-        ClipBubble keeps the user's last 7 days of clipboard history on their Mac: text, images, files, screenshots, \
+        ClipBubble shows the user's available clipboard history on their Mac: text, images, files, screenshots, \
         downloads and copies from their iPhone. When they mention something they copied, a screenshot they took, a file \
         they downloaded or "that thing from earlier", look it up with clipboard_history (use query, kind or source to \
         narrow it) and read it in full with clipboard_get, which returns images so you can see them. Use clipboard_set to \
-        hand the user something to paste. The mascot_* tools change the little character in their ClipBubble bubble.
+        hand the user something to paste. The mascot_* tools manage optional custom tile artwork.
         """
 
     /// A prompt the user pastes into any agent so it registers this server itself.
@@ -25,16 +25,15 @@ enum MCP {
         - Cursor, Claude Desktop, Windsurf or anything with a JSON MCP config: add
           "clipbubble": { "command": "\(binary)", "args": ["--mcp"] } under "mcpServers"
 
-        Then check it works by calling clipboard_history with limit 3 (restart or reload MCP servers first if you need to), \
-        and tell me what you found. Tools: clipboard_history, clipboard_get, clipboard_set, mascot_list, mascot_set, \
-        mascot_add, mascot_remove.
+        Verify the registration by listing the available tool names. Reload MCP servers if needed. \
+        Leave my clipboard and history untouched during setup.
         """
     }
 
     static let tools: [[String: Any]] = [
         [
             "name": "clipboard_history",
-            "description": "List the user's recent clipboard items (last 7 days, newest first): text, images and files copied on this Mac or from their iPhone, plus screenshots. Use limit 1 for the latest copy. Returns ids for clipboard_get.",
+            "description": "List the user's recent clipboard items (newest first, 24 hours on Free or 7 days on Pro): text, images and files copied on this Mac or from their iPhone, plus screenshots. Use limit 1 for the latest copy. Returns ids for clipboard_get.",
             "inputSchema": ["type": "object", "properties": [
                 "limit": ["type": "integer", "description": "Max items, default 20, max 100"],
                 "kind": ["type": "string", "enum": ["text", "image", "file"]],
@@ -57,20 +56,19 @@ enum MCP {
         ],
         [
             "name": "mascot_list",
-            "description": "List the mascots available for the user's ClipBubble bubble (built-in and custom) and which one is active.",
+            "description": "List ClipBubble tile designs, including custom artwork and the active design.",
             "inputSchema": ["type": "object", "properties": [String: Any]()] as [String: Any],
         ],
         [
             "name": "mascot_set",
-            "description": "Switch the bubble's mascot by id (from mascot_list). The bubble updates live.",
+            "description": "Switch the floating tile design by id from mascot_list. Use krnl to restore the default.",
             "inputSchema": ["type": "object", "properties": ["id": ["type": "string"]], "required": ["id"]] as [String: Any],
         ],
         [
             "name": "mascot_add",
             "description": """
-                Create a custom mascot for the bubble and (by default) switch to it. It shows at about 34pt inside a dark \
-                circle; it tilts when hovered, squishes when clicked and hops when something is copied. Three kinds: \
-                "blob" = the built-in creature recolored (pass color as hex); "emoji" = idle/hover/active are emoji; \
+                Add a design for the 46pt square ClipBubble tile. Three kinds are supported. \
+                "blob" sets the accent on the ClipBubble mark, "emoji" takes text for each state, and \
                 "image" = idle/hover/active are file paths (PNG, GIF, JPG, SVG) or inline SVG markup. For images use a \
                 square canvas with a transparent background; animated GIFs play only while hovered or clicked. \
                 hover and active fall back to idle.
@@ -87,7 +85,7 @@ enum MCP {
         ],
         [
             "name": "mascot_remove",
-            "description": "Delete a custom mascot by id. Built-in mascots can't be removed.",
+            "description": "Delete custom artwork by id. The default design is permanent.",
             "inputSchema": ["type": "object", "properties": ["id": ["type": "string"]], "required": ["id"]] as [String: Any],
         ],
     ]
@@ -106,7 +104,7 @@ enum MCP {
             case "initialize":
                 reply(id, ["protocolVersion": params["protocolVersion"] as? String ?? "2025-06-18",
                            "capabilities": ["tools": [String: Any]()],
-                           "serverInfo": ["name": "clipbubble", "version": "2.0.0"],
+                           "serverInfo": ["name": "clipbubble", "version": "2.1.0"],
                            "instructions": instructions])
             case "tools/list": reply(id, ["tools": tools])
             case "tools/call": reply(id, call(params["name"] as? String ?? "", params["arguments"] as? [String: Any] ?? [:]))
@@ -124,20 +122,24 @@ enum MCP {
             let from = c.origin.isEmpty ? "" : " · from \(devices[c.origin] ?? "another device")" + (c.remote ? " (not downloaded yet)" : "")
             return "#\(c.id) · \(c.kind) · \(c.source)\(from) · \(fmt.string(from: c.created))"
         }
+        func visible(_ id: Int64) -> Clip? {
+            guard let clip = db.clip(id: id), clip.created >= Date().addingTimeInterval(-3600 * Tier.historyHours()) else { return nil }
+            return clip
+        }
         func int(_ k: String) -> Int64? { (a[k] as? NSNumber)?.int64Value }
 
         switch name {
         case "clipboard_history":
             let clips = db.clips(limit: max(1, min(Int(int("limit") ?? 20), 100)), kind: a["kind"] as? String,
                                  source: a["source"] as? String, query: a["query"] as? String,
-                                 sinceHours: (a["since_hours"] as? NSNumber)?.doubleValue)
+                                 sinceHours: Tier.historyHours((a["since_hours"] as? NSNumber)?.doubleValue))
             if clips.isEmpty { return text("No clipboard items match.") }
             return text(clips.map { c in
                 let body = c.kind == "image" ? (c.file ?? "") : String(c.text.prefix(300)) + (c.text.count > 300 ? "…" : "")
                 return header(c) + "\n" + body
             }.joined(separator: "\n\n"))
         case "clipboard_get":
-            guard let id = int("id"), let c = db.clip(id: id) else { return text("No item with that id.", error: true) }
+            guard let id = int("id"), let c = visible(id) else { return text("No item with that id.", error: true) }
             // Very long text is cut so one item can't flood the agent's context.
             let limit = 200_000
             let body = c.kind == "image" ? (c.file ?? "")
@@ -147,7 +149,7 @@ enum MCP {
             return ["content": content]
         case "clipboard_set":
             if let t = a["text"] as? String { Board.writeText(t); return text("Copied text to the clipboard.") }
-            guard let id = int("id"), let c = db.clip(id: id) else { return text("Pass text or a valid id.", error: true) }
+            guard let id = int("id"), let c = visible(id) else { return text("Pass text or a valid id.", error: true) }
             guard !c.remote, Board.write(c) else { return text("Item #\(id)'s image or files aren't on this Mac.", error: true) }
             return text("Copied item #\(id) to the clipboard.")
         case "mascot_list":

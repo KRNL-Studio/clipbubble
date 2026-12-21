@@ -8,7 +8,6 @@
 import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
-import Graphene from 'gi://Graphene';
 import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
 import St from 'gi://St';
@@ -51,7 +50,7 @@ const IFACE = `<node>
 </node>`;
 
 const CLIPBOARD = Meta.SelectionType.SELECTION_CLIPBOARD;
-const SIZE = 64, FACE = 46, MARGIN = 10, IDLE = 102;
+const SIZE = 64, TILE = 40, ART = 32, MARGIN = 10, IDLE = 210;
 
 export default class ClipBubbleShell extends Extension {
     enable() {
@@ -277,8 +276,6 @@ export default class ClipBubbleShell extends Extension {
         this._happy = true;
         this._render();
         this._root.ease({opacity: 255, duration: 120});
-        this._face.ease({translation_y: -9, duration: 140, mode: Clutter.AnimationMode.EASE_OUT_QUAD,
-            onComplete: () => this._face?.ease({translation_y: 0, duration: 260, mode: Clutter.AnimationMode.EASE_OUT_BOUNCE})});
         this._cancel(this._happyId);
         this._happyId = this._after(1100, () => {
             this._happy = false;
@@ -289,36 +286,30 @@ export default class ClipBubbleShell extends Extension {
 
     _buildBubble() {
         this._root = new St.Widget({width: SIZE, height: SIZE, reactive: true, track_hover: true, opacity: IDLE});
-        this._disc = new St.Widget({
-            x: (SIZE - FACE) / 2, y: (SIZE - FACE) / 2, width: FACE, height: FACE,
-            style: `border-radius: ${FACE / 2}px; background-color: rgba(24,24,28,0.94);` +
-                'border: 1px solid rgba(255,255,255,0.28); box-shadow: 0 2px 8px rgba(0,0,0,0.45);',
+        this._plate = new St.Widget({
+            x: (SIZE - TILE) / 2, y: (SIZE - TILE) / 2, width: TILE, height: TILE,
+            style: 'border-radius: 10px; background-color: #181816;' +
+                'border: 1px solid #494942; box-shadow: 0 2px 6px rgba(0,0,0,0.24);',
         });
-        this._face = new St.Bin({width: 34, height: 34, x: (SIZE - 34) / 2, y: (SIZE - 34) / 2, pivot_point: new Graphene.Point({x: 0.5, y: 1})});
-        this._icon = new St.Icon({icon_size: 34});
+        this._art = new St.Bin({width: ART, height: ART, x: (SIZE - ART) / 2, y: (SIZE - ART) / 2});
+        this._icon = new St.Icon({icon_size: ART});
         this._emoji = new St.Label({style: 'font-size: 24px;', x_align: Clutter.ActorAlign.CENTER, y_align: Clutter.ActorAlign.CENTER});
         this._badge = new St.Label({
             x: SIZE - 24, y: 2, visible: false,
-            style: 'background-color: #6E62F5; color: white; font-size: 10px; font-weight: bold; border-radius: 9px;' +
-                'padding: 1px 5px; border: 1px solid rgba(255,255,255,0.35);',
+            style: 'background-color: #ED5017; color: #161614; font-size: 11px; font-weight: bold; border-radius: 5px;' +
+                'padding: 1px 5px; border: 1px solid #181816;',
         });
         this._pause = new St.Label({text: '⏸', x: 2, y: SIZE - 20, visible: false,
-            style: 'color: white; background-color: #F59E0B; border-radius: 8px; font-size: 9px; padding: 1px 4px;'});
-        for (const a of [this._disc, this._face, this._badge, this._pause])
+            style: 'color: #161614; background-color: #F5F4ED; border-radius: 5px; font-size: 9px; padding: 1px 4px;'});
+        for (const a of [this._plate, this._art, this._badge, this._pause])
             this._root.add_child(a);
         Main.layoutManager.addChrome(this._root, {trackFullscreen: true});
 
         this._root.connect('notify::hover', () => {
-            const on = this._root.hover;
-            if (on && !this._dragging) {
-                this._face.ease({rotation_angle_z: -13, duration: 90, mode: Clutter.AnimationMode.EASE_OUT_QUAD,
-                    onComplete: () => this._face?.ease({rotation_angle_z: 0, duration: 340, mode: Clutter.AnimationMode.EASE_OUT_ELASTIC})});
-            }
             this._render();
             this._hoverChanged();
         });
         this._root.connect('button-press-event', (_a, e) => this._press(e));
-        this._blinkLoop();
     }
 
     _destroyBubble() {
@@ -330,7 +321,7 @@ export default class ClipBubbleShell extends Extension {
         this._stageId = 0;
         this._hidePeek();
         this._root?.destroy();
-        this._root = this._disc = this._face = this._icon = this._emoji = this._badge = this._pause = null;
+        this._root = this._plate = this._art = this._icon = this._emoji = this._badge = this._pause = null;
         this._shown = null;
         this._placed = false;
         if (this._state)
@@ -340,8 +331,6 @@ export default class ClipBubbleShell extends Extension {
     _mood() {
         if (this._happy || this._pressed)
             return 'active';
-        if (this._blink)
-            return 'blink';
         return this._root?.hover ? 'hover' : 'idle';
     }
 
@@ -356,32 +345,16 @@ export default class ClipBubbleShell extends Extension {
             // A frame is a picture's path, or text: and an emoji to draw.
             if (path.startsWith('text:')) {
                 this._emoji.text = path.slice(5);
-                this._face.set_child(this._emoji);
+                this._art.set_child(this._emoji);
             } else {
                 this._icon.gicon = Gio.FileIcon.new(Gio.File.new_for_path(path));
-                this._face.set_child(this._icon);
+                this._art.set_child(this._icon);
             }
         }
         const n = this._state.badge ?? 0;
         this._badge.visible = n > 0;
         this._badge.text = String(Math.min(n, 99));
         this._pause.visible = !!this._state.paused;
-    }
-
-    _blinkLoop() {
-        this._after(2500 + Math.random() * 3000, () => {
-            if (!this._root)
-                return;
-            if (this._state.frames?.blink && this._mood() === 'idle') {
-                this._blink = true;
-                this._render();
-                this._after(110, () => {
-                    this._blink = false;
-                    this._render();
-                });
-            }
-            this._blinkLoop();
-        });
     }
 
     _rest() {
@@ -412,7 +385,7 @@ export default class ClipBubbleShell extends Extension {
             this._root.set_position(x, y);
             return;
         }
-        this._root.ease({x, y, duration: 320, mode: Clutter.AnimationMode.EASE_OUT_BACK, onComplete: () => this._rest()});
+        this._root.ease({x, y, duration: 165, mode: Clutter.AnimationMode.EASE_OUT_CUBIC, onComplete: () => this._rest()});
         this._emit('BubbleMoved', '(s)', [c]);
     }
 
@@ -423,7 +396,6 @@ export default class ClipBubbleShell extends Extension {
         const [bx, by] = this._root.get_position();
         this._pressed = true;
         this._render();
-        this._face.ease({scale_x: 1.14, scale_y: 0.84, duration: 90});
         this._stageId = global.stage.connect('captured-event', (_s, ev) => {
             const t = ev.type();
             if (t === Clutter.EventType.MOTION) {
@@ -441,7 +413,6 @@ export default class ClipBubbleShell extends Extension {
                 global.stage.disconnect(this._stageId);
                 this._stageId = 0;
                 this._pressed = false;
-                this._face.ease({scale_x: 1, scale_y: 1, duration: 260, mode: Clutter.AnimationMode.EASE_OUT_ELASTIC});
                 this._render();
                 if (this._dragging) {
                     this._dragging = false;
@@ -491,43 +462,47 @@ export default class ClipBubbleShell extends Extension {
         this._peekBox?.destroy();
         const box = new St.BoxLayout({
             vertical: true, reactive: true, track_hover: true, width: 300,
-            style: 'background-color: rgba(28,28,32,0.97); border-radius: 14px; border: 1px solid rgba(255,255,255,0.1);' +
+            style: 'background-color: #181816; border-radius: 14px; border: 1px solid #494942;' +
                 'padding: 6px; box-shadow: 0 4px 18px rgba(0,0,0,0.5);',
         });
         const head = new St.BoxLayout({style: 'padding: 4px 8px 3px 8px;'});
         head.add_child(new St.Label({text: 'RECENT', x_expand: true,
-            style: 'font-size: 10px; font-weight: bold; color: rgba(255,255,255,0.4); letter-spacing: 0.6px;'}));
-        head.add_child(new St.Label({text: this._peekHint ?? '', style: 'font-size: 10px; color: rgba(255,255,255,0.4);'}));
+            style: 'font-size: 11px; font-weight: bold; color: #F5F4ED; letter-spacing: 0.6px;'}));
+        head.add_child(new St.Label({text: this._peekHint ?? '', style: 'font-size: 10px; color: #A5A49C;'}));
         box.add_child(head);
         if (!this._peekRows.length) {
-            box.add_child(new St.Label({text: 'Nothing copied yet', style: 'font-size: 12px; color: rgba(255,255,255,0.6); padding: 8px;'}));
+            box.add_child(new St.Label({text: 'Nothing copied yet', style: 'font-size: 12px; color: #BBB9AF; padding: 8px;'}));
         }
+        const rows = new St.BoxLayout({vertical: true, style: 'background-color: #F5F4ED; border-radius: 10px; padding: 4px;'});
+        if (this._peekRows.length)
+            box.add_child(rows);
         this._peekRows.forEach((r, i) => {
+            const rowStyle = 'border-radius: 8px; padding: 6px 8px;';
             const row = new St.Button({reactive: true, track_hover: true, x_expand: true,
-                style_class: 'cb-peek-row', style: 'border-radius: 9px; padding: 6px 8px;'});
+                style_class: 'cb-peek-row', style: rowStyle});
             row.connect('notify::hover', () => {
-                row.style = `border-radius: 9px; padding: 6px 8px; background-color: rgba(255,255,255,${row.hover ? 0.08 : 0});`;
+                row.style = row.hover ? rowStyle + 'background-color: #E4E2DA;' : rowStyle;
             });
-            const line = new St.BoxLayout({x_expand: true, style: 'spacing: 10px;'});
-            if (r.icon) {
-                line.add_child(new St.Icon({gicon: Gio.FileIcon.new(Gio.File.new_for_path(r.icon)), icon_size: 30,
-                    style: 'border-radius: 6px;'}));
-            }
-            const text = new St.BoxLayout({vertical: true, x_expand: true});
-            const title = new St.Label({text: r.title ?? '', style: 'font-size: 13px; font-weight: 500; color: white;'});
+            const line = new St.BoxLayout({x_expand: true, style: 'spacing: 9px;'});
+            const center = Clutter.ActorAlign.CENTER;
+            const icon = r.icon
+                ? new St.Icon({gicon: Gio.FileIcon.new(Gio.File.new_for_path(r.icon)), icon_size: 22})
+                : new St.Icon({icon_name: r.symbol ?? 'text-x-generic-symbolic', icon_size: 15, style: 'color: #494942;'});
+            line.add_child(new St.Bin({width: 22, height: 22, child: icon}));
+            const title = new St.Label({text: r.title ?? '', x_expand: true, y_align: center,
+                style: 'font-size: 13px; font-weight: 500; color: #161614;'});
             title.clutter_text.ellipsize = 3;
-            const sub = new St.Label({text: r.subtitle ?? '', style: 'font-size: 11px; color: rgba(255,255,255,0.55);'});
+            const sub = new St.Label({text: r.subtitle ?? '', y_align: center, style: 'font-size: 11px; color: #66665E;'});
             sub.clutter_text.ellipsize = 3;
-            text.add_child(title);
-            text.add_child(sub);
-            line.add_child(text);
+            line.add_child(title);
+            line.add_child(sub);
             row.set_child(line);
             row.connect('clicked', () => {
                 const alt = (global.get_pointer()[2] & Clutter.ModifierType.MOD1_MASK) !== 0;
                 this._hidePeek();
                 this._emit('PeekPicked', '(ib)', [i, alt]);
             });
-            box.add_child(row);
+            rows.add_child(row);
         });
         box.connect('notify::hover', () => this._hoverChanged());
         this._peekBox = box;

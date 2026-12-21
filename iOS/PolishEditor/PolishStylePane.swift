@@ -18,10 +18,10 @@ struct PolishStylePane: View {
 
     private static let solidSwatches: [SolidSwatch] = [
         SolidSwatch(id: "white", label: "White", color: .white),
-        SolidSwatch(id: "cloud", label: "Soft Cloud", color: RGBA(hex: 0xF2F2F7)),
+        SolidSwatch(id: "paper", label: "Paper", color: Mark.paperColor),
         SolidSwatch(id: "sky", label: "Pastel Sky", color: RGBA(hex: 0xD8EBFF)),
-        SolidSwatch(id: "slate", label: "Slate", color: RGBA(hex: 0x334155)),
-        SolidSwatch(id: "charcoal", label: "Dark Gray", color: RGBA(hex: 0x1C1C1E)),
+        SolidSwatch(id: "orange", label: "KRNL Orange", color: RGBA(hex: 0xED5017)),
+        SolidSwatch(id: "ink", label: "Ink", color: Mark.inkColor),
         SolidSwatch(id: "black", label: "Black", color: .black)
     ]
 
@@ -40,7 +40,7 @@ struct PolishStylePane: View {
     @State private var rememberedGradient = 0
 
     private var motion: Animation? {
-        reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.82)
+        reduceMotion ? nil : .easeOut(duration: 0.16)
     }
 
     var body: some View {
@@ -56,7 +56,7 @@ struct PolishStylePane: View {
                 .padding(.top, 8)
                 .padding(.bottom, 24)
             }
-            .background(PolishTheme.background.ignoresSafeArea())
+            .background(Brand.background.ignoresSafeArea())
             .navigationTitle("Style")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -93,8 +93,8 @@ struct PolishStylePane: View {
                 )) { editingColor = false }
             }
         }
-        .fontDesign(.rounded)
-        .tint(PolishTheme.tint)
+
+        .tint(Brand.tint)
         .onAppear { rememberBackground(session.doc.style.background) }
         .onDisappear { finishSlider() }
         .onChange(of: session.doc.style.background) { _, value in rememberBackground(value) }
@@ -135,15 +135,15 @@ struct PolishStylePane: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
                 Text("Presets")
-                    .font(.headline.weight(.bold))
+                    .font(.label(17, relativeTo: .headline))
                 Text(matchingPreset ?? "Custom")
-                    .font(.caption.weight(.bold))
+                    .font(.label(12, relativeTo: .caption))
                     .lineLimit(1)
-                    .foregroundStyle(matchingPreset == nil ? .secondary : PolishTheme.ink)
+                    .foregroundStyle(matchingPreset == nil ? .secondary : K.ink)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 4)
                     .background(
-                        matchingPreset == nil ? PolishTheme.wash : PolishTheme.sky,
+                        matchingPreset == nil ? Brand.wash : K.pearl,
                         in: Capsule()
                     )
                 Spacer()
@@ -153,16 +153,16 @@ struct PolishStylePane: View {
                         withAnimation(motion) { managingPresets.toggle() }
                     } label: {
                         Text(managingPresets ? "Done" : "Edit")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(managingPresets ? PolishTheme.ink : PolishTheme.tint)
+                            .font(.label(12, relativeTo: .caption))
+                            .foregroundStyle(managingPresets ? K.ink : Brand.tint)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 6)
                             .background(
-                                managingPresets ? PolishTheme.sky : PolishTheme.wash,
+                                managingPresets ? K.pearl : Brand.wash,
                                 in: Capsule()
                             )
                     }
-                    .buttonStyle(PolishScaleButtonStyle())
+                    .buttonStyle(PolishPressStyle())
                 }
                 Button {
                     PolishHaptics.light()
@@ -170,13 +170,13 @@ struct PolishStylePane: View {
                     namingPreset = true
                 } label: {
                     Label("Save", systemImage: "plus")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(PolishTheme.tint)
+                        .font(.label(12, relativeTo: .caption))
+                        .foregroundStyle(Brand.tint)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
-                        .background(PolishTheme.wash, in: Capsule())
+                        .background(Brand.wash, in: Capsule())
                 }
-                .buttonStyle(PolishScaleButtonStyle())
+                .buttonStyle(PolishPressStyle())
                 .accessibilityLabel("Save Current Style as Preset")
             }
 
@@ -211,7 +211,7 @@ struct PolishStylePane: View {
                         .overlay(
                             RoundedRectangle(cornerRadius: 13, style: .continuous)
                                 .strokeBorder(
-                                    selected ? PolishTheme.tint : PolishTheme.hairline,
+                                    selected ? Brand.tint : Brand.hairline,
                                     lineWidth: selected ? 2.5 : 1
                                 )
                         )
@@ -219,20 +219,20 @@ struct PolishStylePane: View {
                             if selected {
                                 Image(systemName: "checkmark.circle.fill")
                                     .font(.system(size: 16, weight: .bold))
-                                    .foregroundStyle(PolishTheme.tint, Color.white)
+                                    .foregroundStyle(Brand.tint, Color.white)
                                     .offset(x: -5, y: -5)
-                                    .transition(.scale.combined(with: .opacity))
+                                    .transition(.opacity)
                             }
                         }
 
                     Text(preset.name)
                         .font(.caption.weight(selected ? .bold : .semibold))
-                        .foregroundStyle(selected ? PolishTheme.tint : .primary)
+                        .foregroundStyle(selected ? Brand.tint : .primary)
                         .lineLimit(1)
                         .frame(width: 76)
                 }
             }
-            .buttonStyle(PolishScaleButtonStyle(scale: 0.94))
+            .buttonStyle(PolishPressStyle())
             .accessibilityLabel("\(preset.name) preset")
             .accessibilityAddTraits(selected ? .isSelected : [])
             .contextMenu {
@@ -253,11 +253,11 @@ struct PolishStylePane: View {
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .font(.system(size: 19, weight: .bold))
-                        .foregroundStyle(Color.white, PolishTheme.danger)
+                        .foregroundStyle(Color.white, Brand.danger)
                         .background(Circle().fill(Color.white).padding(3))
                 }
                 .offset(x: 5, y: -5)
-                .buttonStyle(PolishScaleButtonStyle())
+                .buttonStyle(PolishPressStyle())
                 .accessibilityLabel("Delete \(preset.name)")
                 .transition(.scale.combined(with: .opacity))
             }
@@ -272,16 +272,16 @@ struct PolishStylePane: View {
         } label: {
             VStack(spacing: 7) {
                 RoundedRectangle(cornerRadius: 13, style: .continuous)
-                    .fill(PolishTheme.wash.opacity(0.65))
+                    .fill(Brand.wash.opacity(0.65))
                     .frame(width: 76, height: 58)
                     .overlay(
                         RoundedRectangle(cornerRadius: 13, style: .continuous)
-                            .strokeBorder(PolishTheme.tint.opacity(0.4), style: StrokeStyle(lineWidth: 1.2, dash: [4, 3]))
+                            .strokeBorder(Brand.tint.opacity(0.4), style: StrokeStyle(lineWidth: 1.2, dash: [4, 3]))
                     )
                     .overlay {
                         Image(systemName: "plus")
                             .font(.system(size: 18, weight: .bold))
-                            .foregroundStyle(PolishTheme.tint)
+                            .foregroundStyle(Brand.tint)
                     }
                 Text("Save New")
                     .font(.caption.weight(.semibold))
@@ -290,7 +290,7 @@ struct PolishStylePane: View {
                     .frame(width: 76)
             }
         }
-        .buttonStyle(PolishScaleButtonStyle(scale: 0.94))
+        .buttonStyle(PolishPressStyle())
         .accessibilityLabel("Save Current Style")
     }
 
@@ -321,7 +321,7 @@ struct PolishStylePane: View {
                 // Mini screenshot card representation
                 VStack(alignment: .leading, spacing: 3) {
                     RoundedRectangle(cornerRadius: 2)
-                        .fill(style.frame == .dark ? Color.white.opacity(0.24) : PolishTheme.tint.opacity(0.25))
+                        .fill(style.frame == .dark ? Color.white.opacity(0.24) : Brand.tint.opacity(0.25))
                         .frame(width: 24, height: 4)
                     RoundedRectangle(cornerRadius: 2)
                         .fill(style.frame == .dark ? Color.white.opacity(0.14) : Color.secondary.opacity(0.2))
@@ -352,7 +352,7 @@ struct PolishStylePane: View {
     private func presetBackdrop(_ background: PolishStyle.Background) -> some View {
         switch background {
         case .none:
-            PolishTheme.wash
+            Brand.wash
         case .solid(let rgba):
             Color(uiColor: rgba.ui)
         case .gradient(let index):
@@ -364,7 +364,7 @@ struct PolishStylePane: View {
             )
         case .blurred:
             LinearGradient(
-                colors: [PolishTheme.sky.opacity(0.7), PolishTheme.lavender.opacity(0.75), PolishTheme.peach.opacity(0.65)],
+                colors: [K.pearl.opacity(0.7), K.sandal.opacity(0.75), K.apricot.opacity(0.65)],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
@@ -378,15 +378,15 @@ struct PolishStylePane: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Text("Background")
-                    .font(.headline.weight(.bold))
+                    .font(.label(17, relativeTo: .headline))
                 Spacer()
                 if case .gradient = session.doc.style.background {
                     Text(Gradients.all[rememberedGradient].name)
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(PolishTheme.ink)
+                        .font(.label(12, relativeTo: .caption))
+                        .foregroundStyle(K.ink)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 4)
-                        .background(PolishTheme.sky, in: Capsule())
+                        .background(K.pearl, in: Capsule())
                 }
             }
 
@@ -399,24 +399,24 @@ struct PolishStylePane: View {
                         withAnimation(motion) { chooseBackground(kind) }
                     } label: {
                         Text(kind.rawValue)
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(selected ? PolishTheme.ink : .secondary)
+                            .font(.label(12, relativeTo: .caption))
+                            .foregroundStyle(selected ? K.ink : .secondary)
                             .frame(maxWidth: .infinity, minHeight: 34)
                             .background {
                                 if selected {
                                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .fill(PolishTheme.sky)
+                                        .fill(K.pearl)
                                         .matchedGeometryEffect(id: "bgSegment", in: styleNamespace)
                                 }
                             }
                             .contentShape(Rectangle())
                     }
-                    .buttonStyle(PolishScaleButtonStyle(scale: 0.96))
+                    .buttonStyle(PolishPressStyle())
                     .accessibilityAddTraits(selected ? .isSelected : [])
                 }
             }
             .padding(4)
-            .background(PolishTheme.wash, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .background(Brand.wash, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
 
             switch session.doc.style.background {
             case .solid:
@@ -443,7 +443,7 @@ struct PolishStylePane: View {
                             .frame(maxWidth: .infinity, minHeight: 44)
                             .contentShape(Rectangle())
                     }
-                    .buttonStyle(PolishScaleButtonStyle(scale: 0.9))
+                    .buttonStyle(PolishPressStyle())
                     .accessibilityLabel("Custom Background Color")
                 }
 
@@ -471,7 +471,7 @@ struct PolishStylePane: View {
                                     .overlay(
                                         RoundedRectangle(cornerRadius: 14, style: .continuous)
                                             .strokeBorder(
-                                                selected ? PolishTheme.tint : Color.white.opacity(0.24),
+                                                selected ? Brand.tint : Color.white.opacity(0.24),
                                                 lineWidth: selected ? 2.5 : 0.75
                                             )
                                     )
@@ -479,20 +479,20 @@ struct PolishStylePane: View {
                                         if selected {
                                             Image(systemName: "checkmark.circle.fill")
                                                 .font(.system(size: 16, weight: .bold))
-                                                .foregroundStyle(PolishTheme.tint, Color.white)
+                                                .foregroundStyle(Brand.tint, Color.white)
                                                 .padding(5)
                                                 .transition(.scale.combined(with: .opacity))
                                         }
                                     }
 
                                 Text(gradient.name)
-                                    .font(.caption2.weight(.bold))
+                                    .font(.label(11, relativeTo: .caption2))
                                     .foregroundStyle(Color(uiColor: gradient.colors[0].contrast.ui))
                                     .padding(.horizontal, 7)
                                     .padding(.bottom, 5)
                             }
                         }
-                        .buttonStyle(PolishScaleButtonStyle(scale: 0.94))
+                        .buttonStyle(PolishPressStyle())
                         .accessibilityLabel("\(gradient.name) gradient")
                         .accessibilityAddTraits(selected ? .isSelected : [])
                     }
@@ -500,19 +500,19 @@ struct PolishStylePane: View {
 
             case .blurred:
                 HStack(spacing: 10) {
-                    PolishIconTile(symbol: "sparkles.rectangle.stack.fill", color: PolishTheme.lavender, size: 32, filled: true)
-                    Text("Softly blurs your screenshot to create a matching ambient backdrop.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    IconTile(symbol: "sparkles.rectangle.stack.fill", color: K.sandal, size: 32, filled: true)
+                    Text("Use a blurred copy of the screenshot behind the image.")
+                        .font(.read(13, relativeTo: .footnote))
+                        .foregroundStyle(Brand.muted)
                 }
                 .padding(.top, 2)
 
             case .none:
                 HStack(spacing: 10) {
-                    PolishIconTile(symbol: "photo", color: PolishTheme.cloud, size: 32, filled: true)
-                    Text("Exports your screenshot edge-to-edge without an outer canvas.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    IconTile(symbol: "photo", color: K.fog, size: 32, filled: true)
+                    Text("Keep the original edges with no extra background.")
+                        .font(.read(13, relativeTo: .footnote))
+                        .foregroundStyle(Brand.muted)
                 }
                 .padding(.top, 2)
             }
@@ -532,7 +532,7 @@ struct PolishStylePane: View {
                 .fill(Color(uiColor: color.ui))
                 .overlay(
                     Circle().strokeBorder(
-                        selected ? PolishTheme.tint : Color.primary.opacity(0.18),
+                        selected ? Brand.tint : Color.primary.opacity(0.18),
                         lineWidth: selected ? 2.5 : 0.75
                     )
                 )
@@ -547,7 +547,7 @@ struct PolishStylePane: View {
                 .frame(maxWidth: .infinity, minHeight: 44)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(PolishScaleButtonStyle(scale: 0.9))
+        .buttonStyle(PolishPressStyle())
         .accessibilityLabel(label)
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
@@ -557,13 +557,13 @@ struct PolishStylePane: View {
     private var layoutCard: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Layout & Frame")
-                .font(.headline.weight(.bold))
+                .font(.label(17, relativeTo: .headline))
 
             styleSlider("Padding", symbol: "arrow.up.left.and.arrow.down.right", key: \.padding, range: 0...0.25)
             styleSlider("Corners", symbol: "square.on.square.intersection.dashed", key: \.radius, range: 0...0.08)
             styleSlider("Shadow", symbol: "shadow", key: \.shadow, range: 0...1)
 
-            Divider().overlay(PolishTheme.hairline)
+            Divider().overlay(Brand.hairline)
 
             VStack(alignment: .leading, spacing: 10) {
                 Text("Window Frame")
@@ -614,21 +614,21 @@ struct PolishStylePane: View {
                 .padding(.horizontal, 10)
 
                 Text(frame.rawValue.capitalized)
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(selected ? PolishTheme.ink : .primary)
+                    .font(.label(12, relativeTo: .caption))
+                    .foregroundStyle(selected ? K.ink : .primary)
             }
             .padding(.vertical, 10)
             .frame(maxWidth: .infinity)
             .background(
-                selected ? PolishTheme.sky : PolishTheme.wash,
+                selected ? K.pearl : Brand.wash,
                 in: RoundedRectangle(cornerRadius: 14, style: .continuous)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(selected ? PolishTheme.tint.opacity(0.6) : Color.clear, lineWidth: 1.2)
+                    .strokeBorder(selected ? Brand.tint.opacity(0.6) : Color.clear, lineWidth: 1.2)
             )
         }
-        .buttonStyle(PolishScaleButtonStyle(scale: 0.95))
+        .buttonStyle(PolishPressStyle())
         .accessibilityLabel("\(frame.rawValue.capitalized) window frame")
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
@@ -639,8 +639,8 @@ struct PolishStylePane: View {
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Image(systemName: symbol)
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(PolishTheme.tint)
+                    .font(.label(12, relativeTo: .caption))
+                    .foregroundStyle(Brand.tint)
                     .frame(width: 18)
                 Text(title)
                     .font(.subheadline.weight(.semibold))
@@ -650,7 +650,7 @@ struct PolishStylePane: View {
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 4)
-                    .background(PolishTheme.wash, in: Capsule())
+                    .background(Brand.wash, in: Capsule())
             }
             .accessibilityHidden(true)
 
@@ -672,14 +672,14 @@ struct PolishStylePane: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Text("Output Size")
-                    .font(.headline.weight(.bold))
+                    .font(.label(17, relativeTo: .headline))
                 Spacer()
                 Text(outputSize)
                     .font(.caption.weight(.bold).monospacedDigit())
-                    .foregroundStyle(PolishTheme.ink)
+                    .foregroundStyle(K.ink)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
-                    .background(PolishTheme.sky, in: Capsule())
+                    .background(K.pearl, in: Capsule())
             }
 
             ScrollView(.horizontal, showsIndicators: false) {
@@ -692,19 +692,19 @@ struct PolishStylePane: View {
                         } label: {
                             HStack(spacing: 5) {
                                 Image(systemName: sizeSymbol(option))
-                                    .font(.caption2.weight(.bold))
+                                    .font(.label(11, relativeTo: .caption2))
                                 Text(option.title)
-                                    .font(.caption.weight(.bold))
+                                    .font(.label(12, relativeTo: .caption))
                             }
-                            .foregroundStyle(selected ? PolishTheme.ink : .primary)
+                            .foregroundStyle(selected ? K.ink : .primary)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 9)
                             .background(
-                                selected ? PolishTheme.sky : PolishTheme.wash,
+                                selected ? K.pearl : Brand.wash,
                                 in: Capsule()
                             )
                         }
-                        .buttonStyle(PolishScaleButtonStyle(scale: 0.94))
+                        .buttonStyle(PolishPressStyle())
                         .accessibilityAddTraits(selected ? .isSelected : [])
                     }
                 }
@@ -712,7 +712,7 @@ struct PolishStylePane: View {
             }
 
             if session.doc.style.size.pixels == nil {
-                Divider().overlay(PolishTheme.hairline)
+                Divider().overlay(Brand.hairline)
 
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {

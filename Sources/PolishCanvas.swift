@@ -67,7 +67,7 @@ enum PolishTool: String, CaseIterable, Identifiable {
     var kind: Mark.Kind? { Mark.Kind(rawValue: rawValue) }
 
     /// The toolbar's groups.
-    static let groups: [[PolishTool]] = [[.select, .crop], [.arrow, .line, .rect, .ellipse, .pen], [.text, .step, .measure], [.highlight, .redact, .pick]]
+    static let groups: [[PolishTool]] = [[.select, .crop], [.arrow, .line, .rect, .ellipse, .pen], [.text, .step, .measure], [.highlight]]
 }
 
 /// Where the picture sits in the view, and how big.
@@ -643,7 +643,7 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
         ctx.restoreGState()
     }
 
-    private var accent: CGColor { NSColor.controlAccentColor.cgColor }
+    private var accent: CGColor { NSColor(K.attention).cgColor }
 
     /// Strokes a path twice: a pale halo, then the accent, so it reads on dark, light and busy screenshots alike.
     private func strokeWithHalo(_ path: CGPath, width: CGFloat, alpha: CGFloat = 1, dashed: Bool = false, _ ctx: CGContext) {
@@ -945,8 +945,8 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
     private func hitStack(at p: CGPoint, _ m: PolishModel, _ g: Geometry) -> [Mark] {
         let marks = Array(m.doc.marks.reversed())
         func inPaintOrder(slop: CGFloat) -> [Mark] {
-            marks.filter { $0.kind == .redact && $0.redaction == .solid && $0.hit(p, slop: slop) }
-                + marks.filter { $0.kind == .redact && $0.redaction != .solid && $0.hit(p, slop: slop) }
+            marks.filter { $0.kind == .redact && $0.redaction.isOpaque && $0.hit(p, slop: slop) }
+                + marks.filter { $0.kind == .redact && !$0.redaction.isOpaque && $0.hit(p, slop: slop) }
                 + marks.filter { $0.kind != .redact && $0.kind != .highlight && $0.hit(p, slop: slop, in: (g.layout, g.crop)) }
                 + marks.filter { $0.kind == .highlight && $0.hit(p, slop: slop) }
         }
@@ -1293,7 +1293,8 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
         }
         let cursor: NSCursor
         switch m.tool {
-        case .select, .pick: cursor = m.zoom > 1 && m.tool == .select ? .openHand : .arrow
+        case .pick: cursor = hoverTarget != nil ? .pointingHand : .crosshair
+        case .select: cursor = m.zoom > 1 && m.tool == .select ? .openHand : .arrow
         case .text: cursor = .iBeam
         default: cursor = .crosshair
         }
@@ -1601,7 +1602,7 @@ extension PolishCanvas {
     }
 
     private func drawPick(_ m: PolishModel, _ g: Geometry, _ ctx: CGContext) {
-        let now = CACurrentMediaTime(), accent = NSColor.controlAccentColor.cgColor
+        let now = CACurrentMediaTime(), accent = NSColor(K.attention).cgColor
         let image = g.view(g.crop)
         ctx.saveGState()
         defer { ctx.restoreGState() }

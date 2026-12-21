@@ -15,7 +15,7 @@ using Path = System.IO.Path;
 
 namespace ClipBubble;
 
-/// A bubble mascot. "blob" draws the built-in creature in `Color`; "emoji" shows emoji; "image" shows files
+/// Optional tile artwork. The legacy "blob" kind sets the accent. "emoji" shows emoji and "image" shows files
 /// (PNG, GIF, JPG, SVG) from the mascots folder. `Hover` and `Active` (click/capture) fall back to `Idle`.
 /// The JSON shape is shared with the Mac app.
 sealed record Mascot(string Id, string Name, string Kind, string? Color = null, string? Idle = null, string? Hover = null, string? Active = null)
@@ -45,15 +45,7 @@ static class Mascots
 
     public static readonly Mascot[] Builtins =
     {
-        new("blob", "Blob", "blob", Color: "#8E7CFF"),
-        new("mint", "Mint", "blob", Color: "#34D399"),
-        new("peach", "Peach", "blob", Color: "#FF9466"),
-        new("sky", "Sky", "blob", Color: "#4FC3F7"),
-        new("cat", "Cat", "emoji", Idle: "🐱", Hover: "😺", Active: "😸"),
-        new("frog", "Frog", "emoji", Idle: "🐸"),
-        new("ghost", "Ghost", "emoji", Idle: "👻"),
-        new("robot", "Robot", "emoji", Idle: "🤖"),
-        new("classic", "Classic icon", "icon"),
+        new("krnl", "ClipBubble", "mark"),
     };
 
     public static List<Mascot> Custom()
@@ -68,24 +60,28 @@ static class Mascots
 
     public static List<Mascot> All() => Builtins.Concat(Custom()).ToList();
 
-    public static string ActiveId()
+    static Dictionary<string, object?> Preferences()
     {
-        try { return Store.Json.Deserialize<Dictionary<string, object?>>(Store.ReadText(Settings))?.GetValueOrDefault("mascot") as string ?? "blob"; }
-        catch (Exception e) when (e is IOException or ArgumentException or InvalidOperationException or UnauthorizedAccessException) { return "blob"; }
+        try { return Store.Json.Deserialize<Dictionary<string, object?>>(Store.ReadText(Settings)) ?? new(); }
+        catch (Exception e) when (e is IOException or ArgumentException or InvalidOperationException or UnauthorizedAccessException) { return new(); }
     }
+
+    public static string ActiveId() => Active().Id;
 
     public static Mascot Active() => Active(All());
 
     public static Mascot Active(List<Mascot> all)
     {
-        var id = ActiveId();
+        var id = Preferences().GetValueOrDefault("mascot") as string;
         return all.FirstOrDefault(m => m.Id == id) ?? Builtins[0];
     }
 
     public static void SetActive(string id)
     {
         Directory.CreateDirectory(Paths.Dir);
-        Store.WriteAtomic(Settings, Encoding.UTF8.GetBytes(Store.Json.Serialize(new Dictionary<string, object> { ["mascot"] = id })));
+        var values = Preferences();
+        values["mascot"] = id;
+        Store.WriteAtomic(Settings, Encoding.UTF8.GetBytes(Store.Json.Serialize(values)));
         Notify();
     }
 
@@ -180,28 +176,57 @@ static class Mascots
     public static bool Remove(string id)
     {
         if (Custom().FirstOrDefault(c => c.Id == id) is not { } m) return false;
+        var wasActive = ActiveId() == id;
         var owned = m.Kind != "image" ? Array.Empty<string>() : new[] { ("idle", m.Idle), ("hover", m.Hover), ("active", m.Active) }
             .Where(s => s.Item2 is { } f && Path.GetFileName(f) == f && f.StartsWith($"{id}-{s.Item1}."))
             .Select(s => s.Item2!).ToArray();
         foreach (var f in owned.Append(id + ".json"))
             try { File.Delete(Path.Combine(Dir, f)); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
-        if (ActiveId() == id) SetActive("blob"); else Notify();
+        if (wasActive) SetActive("krnl"); else Notify();
         return true;
     }
 }
 
 // MARK: - Views
 
-/// The mascot inside the bubble. Everything is a cheap transform; nothing animates while idle except a blink.
+/// Render the two paths in the same bundled vector as the Mac and Linux tiles.
+static class ClipMark
+{
+    static readonly Geometry[] Paths = ReadArtwork();
+
+    static Geometry[] ReadArtwork()
+    {
+        using var stream = typeof(ClipMark).Assembly.GetManifestResourceStream("ClipBubble.Mark.svg")
+            ?? throw new InvalidOperationException("ClipBubble tile artwork missing.");
+        using var reader = System.Xml.XmlReader.Create(stream);
+        var paths = new List<Geometry>();
+        while (reader.Read())
+        {
+            if (reader.NodeType != System.Xml.XmlNodeType.Element || reader.LocalName != "path") continue;
+            var geometry = Geometry.Parse(reader.GetAttribute("d")!);
+            geometry.Freeze();
+            paths.Add(geometry);
+        }
+        return paths.ToArray();
+    }
+
+    public static FrameworkElement Design(double size, Color? accent = null)
+    {
+        var drawing = new Canvas { Width = 100, Height = 100 };
+        for (var i = 0; i < Paths.Length; i++)
+            drawing.Children.Add(new System.Windows.Shapes.Path
+            {
+                Data = Paths[i], Fill = i == 0 ? UI.Paper : accent is { } tint ? new SolidColorBrush(tint) : UI.AccentBrush,
+            });
+        return new Viewbox { Width = size, Height = size, Child = drawing };
+    }
+}
+
+/// Custom states are shown on interaction. The mark itself stays still.
 sealed class MascotView : Grid
 {
     readonly Mascot mascot;
-    readonly ScaleTransform squish = new();
-    readonly RotateTransform tilt = new();
-    readonly TranslateTransform hop = new();
-    BlobFace? blob;
-    Image? picture;
-    TextBlock? icon;
+    readonly Image? picture;
     GifPlayer? gif;
     string mood = "idle";
     bool hover, pressed, happy;
@@ -211,45 +236,24 @@ sealed class MascotView : Grid
         this.mascot = mascot;
         HorizontalAlignment = HorizontalAlignment.Center;
         VerticalAlignment = VerticalAlignment.Center;
-        RenderTransformOrigin = new Point(0.5, 1);
-        var face = new Grid { RenderTransformOrigin = new Point(0.5, 0.5), RenderTransform = tilt };
-        RenderTransform = new TransformGroup { Children = { squish, hop } };
-        Children.Add(face);
-        switch (mascot.Kind)
+        if (mascot.Kind is "image" or "emoji")
         {
-            case "blob":
-                blob = new BlobFace(UI.HexColor(mascot.Color ?? "") ?? Color.FromRgb(0x8F, 0x7D, 0xFF));
-                face.Children.Add(blob);
-                break;
-            case "emoji":
-            case "image":
-                picture = new Image { Width = mascot.Kind == "emoji" ? 30 : 34, Height = mascot.Kind == "emoji" ? 30 : 34 };
-                RenderOptions.SetBitmapScalingMode(picture, BitmapScalingMode.HighQuality);
-                face.Children.Add(picture);
-                break;
-            default:
-                icon = new TextBlock { FontFamily = UI.Icons, FontSize = 20, Foreground = new SolidColorBrush(Color.FromArgb(235, 255, 255, 255)) };
-                face.Children.Add(icon);
-                break;
+            var size = mascot.Kind == "emoji" ? 30 : 34;
+            picture = new Image { Width = size, Height = size };
+            RenderOptions.SetBitmapScalingMode(picture, BitmapScalingMode.HighQuality);
+            Children.Add(picture);
+            Update(false, false, false);
+            Unloaded += (_, _) => gif?.Stop();
         }
-        Update(false, false, false);
-        Unloaded += (_, _) => gif?.Stop();
+        else Children.Add(ClipMark.Design(32, UI.HexColor(mascot.Color ?? "")));
     }
 
-    /// Hover, press and capture moods. Hover tilts and capture hops are triggered separately via Wiggle/Hop.
     public void Update(bool hover, bool pressed, bool happy)
     {
-        var wasPressed = this.pressed;
+        if (picture == null) return;
         (this.hover, this.pressed, this.happy) = (hover, pressed, happy);
         mood = happy || pressed ? "active" : hover ? "hover" : "idle";
-        if (wasPressed != pressed)
-        {
-            UI.Spring(squish, ScaleTransform.ScaleXProperty, pressed ? 1.14 : 1, 0.2, 0.45);
-            UI.Spring(squish, ScaleTransform.ScaleYProperty, pressed ? 0.84 : 1, 0.2, 0.45);
-        }
-        blob?.SetMood(mood);
-        if (icon != null) icon.Text = happy ? "\uE73E" : "\uE77F";
-        if (picture != null) ShowPicture();
+        ShowPicture();
     }
 
     string? Value() => mood switch
@@ -276,96 +280,6 @@ sealed class MascotView : Grid
         picture!.Source = Glyphs.Load(path, 34);
     }
 
-    public void Wiggle() => tilt.BeginAnimation(RotateTransform.AngleProperty, UI.Keyframes(
-        (-13, 0.09, UI.Cubic), (10, 0.12, UI.Cubic), (-5, 0.10, UI.Cubic), (0, 0.12, UI.Cubic)));
-
-    public void Hop() => hop.BeginAnimation(TranslateTransform.YProperty, UI.Keyframes(
-        (-9, 0.14, new SpringEase(0.3, 0.85)), (0, 0.18, new SpringEase(0.4, 0.7)), (-3, 0.10, new SpringEase(0.4, 0.7)), (0, 0.14, new SpringEase(0.4, 0.7))));
-}
-
-/// The built-in creature: a glossy blob that blinks, perks up on hover and grins when it catches a copy.
-sealed class BlobFace : Grid
-{
-    static readonly Random Rng = new();
-    readonly ScaleTransform blink = new();
-    readonly Grid eyes = new() { Margin = new Thickness(0, 0, 0, 0) };
-    readonly Grid mouth = new();
-    readonly DispatcherTimer blinker = new();
-    readonly DispatcherTimer reopen = new() { Interval = TimeSpan.FromMilliseconds(110) };
-    string mood = "";
-
-    public BlobFace(Color color)
-    {
-        Width = 33;
-        Height = 30;
-        Children.Add(new Ellipse { Fill = new SolidColorBrush(color) });
-        Children.Add(new Ellipse { Fill = new LinearGradientBrush(Color.FromArgb(115, 255, 255, 255), Colors.Transparent, new Point(0.5, 0), new Point(0.5, 0.5)) });
-        Children.Add(new Ellipse { Fill = new LinearGradientBrush(Colors.Transparent, Color.FromArgb(46, 0, 0, 0), new Point(0.5, 0.5), new Point(0.5, 1)) });
-        Children.Add(Center(eyes, 0, -2.5));
-        var cheeks = new StackPanel { Orientation = Orientation.Horizontal };
-        var pink = new SolidColorBrush(Color.FromArgb(140, 255, 115, 153));
-        cheeks.Children.Add(new Ellipse { Width = 4.5, Height = 3.5, Fill = pink, Margin = new Thickness(0, 0, 16, 0) });
-        cheeks.Children.Add(new Ellipse { Width = 4.5, Height = 3.5, Fill = pink });
-        Children.Add(Center(cheeks, 0, 3.5));
-        Children.Add(Center(mouth, 0, 6.5));
-        blinker.Tick += (_, _) => Blink();
-        reopen.Tick += (_, _) => { reopen.Stop(); blink.ScaleY = 1; Schedule(); };
-        Loaded += (_, _) => Schedule();
-        Unloaded += (_, _) => { blinker.Stop(); reopen.Stop(); };
-        SetMood("idle");
-    }
-
-    static FrameworkElement Center(FrameworkElement e, double x, double y)
-    {
-        e.HorizontalAlignment = HorizontalAlignment.Center;
-        e.VerticalAlignment = VerticalAlignment.Center;
-        e.RenderTransform = new TranslateTransform(x, y);
-        return e;
-    }
-
-    void Schedule()
-    {
-        blinker.Interval = TimeSpan.FromSeconds(2.5 + Rng.NextDouble() * 3);
-        blinker.Start();
-    }
-
-    void Blink()
-    {
-        blinker.Stop();
-        blink.ScaleY = 0.12;
-        reopen.Start();
-    }
-
-    public void SetMood(string mood)
-    {
-        if (mood == this.mood) return;
-        this.mood = mood;
-        eyes.Children.Clear();
-        var row = new StackPanel { Orientation = Orientation.Horizontal };
-        row.Children.Add(Eye());
-        row.Children.Add(new Border { Width = 7 });
-        row.Children.Add(Eye());
-        eyes.Children.Add(row);
-
-        mouth.Children.Clear();
-        mouth.Children.Add(mood switch
-        {
-            "active" => UI.Arc(8, 4.5, up: false, closed: true, fill: Color.FromArgb(191, 0, 0, 0)),
-            "hover" => new Ellipse { Width = 3.5, Height = 4, Fill = new SolidColorBrush(Color.FromArgb(179, 0, 0, 0)) },
-            _ => UI.Arc(6, 2.5, up: false, stroke: Color.FromArgb(179, 0, 0, 0), thickness: 1.5),
-        });
-    }
-
-    UIElement Eye()
-    {
-        if (mood == "active") return UI.Arc(6, 3.5, up: true, stroke: Color.FromArgb(204, 0, 0, 0), thickness: 1.8);
-        var hover = mood == "hover";
-        var eye = new Grid { Width = 6.5, Height = hover ? 9.5 : 8.5, RenderTransformOrigin = new Point(0.5, 0.5), RenderTransform = blink, VerticalAlignment = VerticalAlignment.Center };
-        eye.Children.Add(new Rectangle { RadiusX = 3.25, RadiusY = 3.25, Fill = Brushes.White });
-        eye.Children.Add(Center(new Ellipse { Width = 4, Height = 4, Fill = new SolidColorBrush(Color.FromArgb(217, 0, 0, 0)) }, 0, hover ? -1 : 1));
-        eye.Children.Add(Center(new Ellipse { Width = 1.4, Height = 1.4, Fill = Brushes.White }, 0.8, hover ? -1.8 : 0.2));
-        return eye;
-    }
 }
 
 /// Plays an animated GIF frame by frame; it only runs while the mascot is being interacted with.

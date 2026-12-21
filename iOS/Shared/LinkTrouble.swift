@@ -62,12 +62,6 @@ extension Pairing {
         }
     }
 
-    /// The one free link can be replaced by a direct link to the computer of the same name. Nearby computers don't give
-    /// their addresses until they're linked, so the name is all there is to go by.
-    static func replaces(_ name: String, in hosts: [String], statuses: [String: LinkState]) -> [String] {
-        hosts.filter { !DirectPeers.isDirect($0) && statuses[$0]?.ok != true && isNamed(name, $0) }
-    }
-
     private static func isNamed(_ name: String, _ alias: String) -> Bool {
         func plain(_ s: String) -> String {
             let s = s.lowercased()

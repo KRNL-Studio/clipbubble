@@ -24,6 +24,30 @@ final class SyncEngine {
 
     private lazy var db = DB()
     private var sessions: [Session] = []
+    private var singlePeer = false
+
+    /// The desktop can return to a single active peer without forgetting existing pairings.
+    /// Apply changes on the sync queue so two simultaneous handshakes can't both take the last spot.
+    func setSinglePeer(_ limited: Bool) {
+        queue.async { [self] in
+            guard limited != singlePeer else { return }
+            singlePeer = limited
+            if limited {
+                let connected = sessions.filter { $0.peer != nil }
+                for session in connected.dropFirst() { session.close() }
+            } else {
+                links.values.forEach { $0.discovered() }
+            }
+        }
+    }
+
+    private func acceptsPeer(_ id: String) -> Bool {
+        !singlePeer || !sessions.contains { session in
+            guard let other = session.peer?.device else { return false }
+            return other.lowercased() != id.lowercased()
+        }
+    }
+
     private var links: [String: HostLink] = [:]
     private var server: AnyObject?
     private var pathMonitor: NWPathMonitor?
@@ -84,6 +108,18 @@ final class SyncEngine {
         if on { hosts.append(alias) }
         Platform.defaults.set(hosts, forKey: "sync.hosts")
         queue.async { self.reconcileLinks() }
+    }
+
+    /// Enabling a new host already starts its first connection. Only retry an existing link.
+    func enableOrRetry(_ alias: String) {
+        if Self.enabledHosts.contains(alias) { redial(alias) }
+        else { setHost(alias, on: true) }
+    }
+
+    /// A discovery update may arrive while pairing, foregrounding or resuming a transfer.
+    /// Give the existing handshake a chance to finish; bypass backoff when it has failed.
+    func discovered(_ alias: String) {
+        queue.async { self.links[alias]?.discovered() }
     }
 
     /// Tries a host again now, say right after setting it up.
@@ -228,7 +264,7 @@ final class SyncEngine {
         }
         m.start(queue: queue)
         pathMonitor = m
-        Platform.onWake { [weak self] in self?.queue.async { self?.links.values.forEach { $0.redial() } } }
+        Platform.onWake { [weak self] in self?.queue.async { self?.links.values.forEach { $0.networkChanged() } } }
     }
 
     // MARK: Sessions
@@ -236,6 +272,7 @@ final class SyncEngine {
     /// A peer dialled in through `--peer`, or a host link's ssh came up.
     func begin(_ s: Session) {
         if Self.paused && s.link == nil { s.close(); return }
+        if let id = s.directPeerID, !acceptsPeer(id) { s.close(); return }
         sessions.append(s)
         hookChanges()
         s.start(hello: Hello(proto: Sync.proto, device: device, name: name, os: Platform.os, version: version,
@@ -330,7 +367,7 @@ final class SyncEngine {
                 s.close()
                 return
             }
-            guard h.device != device else { s.close(); return }
+            guard h.device != device, acceptsPeer(h.device) else { s.close(); return }
             let old = sessions.first { $0 !== s && $0.peer?.device == h.device }
             // A device dialling in again has given up on its old link (an iPhone that slept), and two names for one
             // computer look the same from there: either way the far end keeps the new link, so this end has to as well.
@@ -640,6 +677,8 @@ final class HostLink {
     func connect(quietly: Bool = false) {
         guard !stopped, tunnel == nil, !alias.hasPrefix("-") else { return }
         retry?.cancel()
+        retry = nil
+        mismatch = nil
         if !quietly { set(.connecting) }
         stderr = ""
         let t: Tunnel
@@ -667,6 +706,7 @@ final class HostLink {
     }
 
     func helloReceived(_ h: Hello) {
+        again = false
         deadline?.cancel()
         backoff = 1
         lastError = ""
@@ -759,7 +799,7 @@ final class HostLink {
     /// A link that looks fine may have died with the old network, so it has one ping to prove otherwise.
     func networkChanged() {
         switch state {
-        case .offline, .unresolved, .refused: return redial()
+        case .offline, .unresolved, .refused: return discovered()
         default: break
         }
         guard state.ok, let s = session else { return }
@@ -770,6 +810,16 @@ final class HostLink {
             SyncLog.write("\(alias): no answer after the network changed")
             hangUp()
         }
+    }
+
+    func discovered() {
+        guard !stopped, standby == nil, !state.ok else { return }
+        if tunnel != nil {
+            // Retry against the new endpoint only if the current handshake fails.
+            again = true
+            return
+        }
+        redial()
     }
 
     func redial() {

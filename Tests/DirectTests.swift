@@ -220,6 +220,11 @@ private func directLoopbackTests() throws {
     let calls = silentCalls.value?.count ?? 0
     check(directWait("the second try") { (silentCalls.value?.count ?? 0) > calls }, "a link tries again by itself")
     check(engine.queue.sync { link.state } == .refused, "what's wrong stays on screen while a link tries again")
+    let attempts = silentCalls.value?.count
+    engine.queue.sync { link.discovered(); link.discovered() }
+    RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+    check(engine.queue.sync { link.state } == .refused && silentCalls.value?.count == attempts,
+          "repeated discovery does not interrupt a handshake or open duplicate connections")
     engine.queue.sync { link.redial() }
     check(directWait("Retry") { engine.queue.sync { link.state } == .connecting }, "asking for another try shows it")
 }

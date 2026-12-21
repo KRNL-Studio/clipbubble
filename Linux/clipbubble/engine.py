@@ -19,7 +19,7 @@ from . import direct, peers, store, sync
 from .store import DB, DIR, IMAGES, sha
 from .sync import CHUNK, Entry, Hello, Stamp, Blob
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 
 
 def log(line):
@@ -117,6 +117,7 @@ class Engine:
         self.discovery = None
         self.direct_control = None
         self.sessions = []
+        self.single_peer = False
         self.links = {}
         self.sent_at = {}
         self.hooked = False
@@ -156,7 +157,27 @@ class Engine:
 
     # Hosts
 
+    def set_single_peer(self, limited):
+        """Called on the engine thread. Keep saved pairings when returning to Free."""
+        if self.single_peer == limited:
+            return
+        self.single_peer = limited
+        if limited:
+            for session in [s for s in self.sessions if s.peer][1:]:
+                session.close()
+        else:
+            for link in self.links.values():
+                link.redial()
+
+    def accepts_peer(self, device):
+        return not self.single_peer or all(not s.peer or s.peer.device.lower() == device.lower() for s in self.sessions)
+
     def start(self):
+        from . import pro
+        def update_links():
+            self.post(lambda: self.set_single_peer(not pro.is_pro()))
+        pro.shared().on_change.append(update_links)
+        update_links()
         self.post(self._serve_socket)
         self.post(self._serve_direct)
         self.post(self.reconcile_links)
@@ -171,6 +192,8 @@ class Engine:
 
         def check():
             nonlocal version, known, hosts
+            from . import pro
+            pro.shared().reload()
             # clipbubble --link (another process) adds a host: start linking without a restart.
             now_hosts = (store.Prefs.get("sync.paused", False), store.Prefs.get("sync.hosts", []),
                          self.direct_peers.all())
@@ -326,7 +349,7 @@ class Engine:
     def begin(self, s):
         if s.direct_peer:
             trusted = self.direct_peers.by_id(s.direct_peer.id)
-            if not trusted or trusted.fingerprint != s.direct_peer.fingerprint:
+            if not trusted or trusted.fingerprint != s.direct_peer.fingerprint or not self.accepts_peer(s.direct_peer.id):
                 s.close()
                 return
         if store.Prefs.get("sync.paused", False) and s.link is None:
@@ -414,7 +437,7 @@ class Engine:
                     s.link.mismatch = p.version
                 s.close()
                 return
-            if p.device == self.device or (s.direct_peer and p.device != s.direct_peer.id):
+            if p.device == self.device or not self.accepts_peer(p.device) or (s.direct_peer and p.device != s.direct_peer.id):
                 s.close()
                 return
             old = next((o for o in self.sessions if o is not s and o.peer and o.peer.device == p.device), None)

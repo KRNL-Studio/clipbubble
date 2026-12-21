@@ -48,7 +48,12 @@ jobs:
       - uses: actions/download-artifact@v7
         with:
           name: ClipBubble-Linux
-      - run: gh release upload "$TAG" ClipBubble-Linux.tar.gz --clobber --repo "$GITHUB_REPOSITORY"
+      # A coordinated launch can have a tested build attached while the release is still a draft.
+      - run: |
+          assets=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[].name')
+          if ! grep -Fxq ClipBubble-Linux.tar.gz <<< "$assets"; then
+            gh release upload "$TAG" ClipBubble-Linux.tar.gz --repo "$GITHUB_REPOSITORY"
+          fi
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.release.tag_name }}

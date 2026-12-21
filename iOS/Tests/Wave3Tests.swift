@@ -26,11 +26,26 @@ struct Wave3Tests {
             print(hash)
             return
         }
-        tierTests()
         try transportTests()
         try pairingTests()
         try await outboxTests()
+        companionHistoryTests()
         print("All Wave 3 Swift host tests passed")
+    }
+
+    private static func companionHistoryTests() {
+        let db = DB()
+        let query = "companion-week-" + UUID().uuidString
+        for day in [0, 2, 6, 8] {
+            let value = query + String(day)
+            db.insertIfMissing(kind: "text", text: value, source: "Notes", hash: "t:" + sha(value),
+                               created: Date().addingTimeInterval(-Double(day) * 86_400))
+        }
+        for limit in [60, 300, 5000] {
+            let history = db.clips(limit: limit, query: query, preview: true)
+            require(history.map(\.text) == [0, 2, 6].map { query + String($0) }, "every companion surface reads the retained week")
+        }
+        print("PASS free companion history across Recent, Library and keyboard")
     }
 
     private static func pairingTests() throws {
@@ -226,7 +241,5 @@ struct Wave3Tests {
         require(old([], "MacBook").isEmpty, "a name alone isn't")
         require(old([], "x", [ssh: hello(id)]) == [ssh], "a live link knows its computer")
         require(old(["macbook.local"], "x", [ssh: hello("another")]).isEmpty, "and that it's a different one")
-        require(Pairing.replaces("MacBook", in: hosts, statuses: [:]) == [ssh], "the free link can be replaced by name")
-        require(Pairing.replaces("MacBook", in: hosts, statuses: [ssh: hello("another")]).isEmpty, "but not while it works")
     }
 }

@@ -11,7 +11,7 @@ struct PolishPreferences {
     static let maxSavedPresets = 50
 
     var lastStyle: PolishStyle {
-        get { (read("polish.last") as PolishStyle?)?.sanitized ?? PolishPreset.gradient.style }
+        get { (read("polish.last") as PolishStyle?)?.sanitized ?? PolishPreset.clean.style }
         nonmutating set { write(newValue.sanitized, key: "polish.last") }
     }
 

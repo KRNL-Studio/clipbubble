@@ -7,7 +7,7 @@ import SwiftUI
 // MARK: - Pages
 
 enum AppPage: String, CaseIterable, Identifiable {
-    case history, general, capture, screenshots, devices, mascot, agents, about
+    case history, general, capture, screenshots, devices, pro, appearance, agents, about
     var id: String { rawValue }
 
     var title: String {
@@ -17,7 +17,8 @@ enum AppPage: String, CaseIterable, Identifiable {
         case .capture: return "Capture"
         case .screenshots: return "Screenshots"
         case .devices: return "Devices"
-        case .mascot: return "Mascot"
+        case .appearance: return "Appearance"
+        case .pro: return "ClipBubble Pro"
         case .agents: return "AI Agents"
         case .about: return "About"
         }
@@ -26,11 +27,12 @@ enum AppPage: String, CaseIterable, Identifiable {
     var blurb: String {
         switch self {
         case .history: return "Everything you copied in the last 7 days."
-        case .general: return "The bubble, shortcuts, updates and your history."
+        case .general: return "Your floating tile, shortcuts and updates."
         case .capture: return "What ClipBubble saves, and the access it needs."
         case .screenshots: return "Every screenshot you take, ready to paste or share."
         case .devices: return "Your other computers and your iPhone, synced over your own network."
-        case .mascot: return "Who lives in the bubble."
+        case .appearance: return "Choose a theme and decide what the floating tile shows."
+        case .pro: return "Manage your desktop license and linked devices."
         case .agents: return "Let AI agents use your clipboard history."
         case .about: return "ClipBubble, and where to get help."
         }
@@ -43,30 +45,18 @@ enum AppPage: String, CaseIterable, Identifiable {
         case .capture: return "tray.and.arrow.down.fill"
         case .screenshots: return "camera.viewfinder"
         case .devices: return "laptopcomputer.and.iphone"
-        case .mascot: return "face.smiling.inverse"
+        case .appearance: return "circle.lefthalf.filled"
+        case .pro: return "key"
         case .agents: return "sparkles"
         case .about: return "info.circle.fill"
-        }
-    }
-
-    var tint: Color {
-        switch self {
-        case .history: return .blue
-        case .general: return .gray
-        case .capture: return .teal
-        case .screenshots: return .pink
-        case .devices: return .green
-        case .mascot: return .orange
-        case .agents: return .purple
-        case .about: return .indigo
         }
     }
 
     /// The sidebar groups pages under these.
     static let groups: [(String?, [AppPage])] = [
         (nil, [.history]),
-        ("Settings", [.general, .capture, .screenshots, .devices]),
-        ("Extras", [.mascot, .agents]),
+        ("Settings", [.general, .appearance, .capture, .screenshots, .devices, .pro]),
+        ("Integrations", [.agents]),
         (nil, [.about]),
     ]
 }
@@ -76,9 +66,6 @@ final class AppNav: ObservableObject {
     let windowVisibility = CurrentValueSubject<Bool, Never>(false)
     var runSetup: () -> Void = {}
 
-    var sidebarSelection: Binding<AppPage?> {
-        Binding(get: { self.page }, set: { self.page = $0 ?? self.page })
-    }
 }
 
 // MARK: - Window
@@ -104,6 +91,13 @@ final class AppWindow: NSObject, NSWindowDelegate {
         history = HistoryBrowser(model: model)
         super.init()
         nav.runSetup = { [weak self] in self?.showSetup() }
+        // Pro on or off changes how far back every list reaches.
+        ProStore.shared.onChange.append { [weak self] in
+            guard let self else { return }
+            self.model.reload()
+            self.model.reloadRecent()
+            self.history.reload()
+        }
     }
 
     var isVisible: Bool { window?.isVisible ?? false }
@@ -255,9 +249,18 @@ final class AppWindow: NSObject, NSWindowDelegate {
     func handleKey(_ e: NSEvent) -> NSEvent? {
         guard !onboarding.isRunning, e.window != nil, e.window === window, nav.page == .history else { return e }
         let modifiers = e.modifierFlags.intersection([.command, .control, .option, .shift])
+        if modifiers == [.command, .shift], e.charactersIgnoringModifiers?.lowercased() == "x",
+           let clip = history.selected, clip.polishPath != nil {
+            model.redact(clip)
+            return nil
+        }
         if modifiers == [.command, .shift], e.charactersIgnoringModifiers?.lowercased() == "e",
            let clip = history.selected, clip.polishPath != nil {
             model.editInPolish(clip)
+            return nil
+        }
+        if modifiers == .command, e.charactersIgnoringModifiers?.lowercased() == "f" {
+            history.focusSearch.send()
             return nil
         }
         let responder = window?.firstResponder
@@ -300,6 +303,8 @@ final class AppWindow: NSObject, NSWindowDelegate {
                          backing: .buffered, defer: false)
         w.title = "ClipBubble"
         w.titlebarAppearsTransparent = true
+        w.titlebarSeparatorStyle = .none
+        w.backgroundColor = NSColor(K.frame)
         w.titleVisibility = .hidden
         w.isReleasedWhenClosed = false
         w.minSize = NSSize(width: 760, height: 500)
@@ -437,11 +442,13 @@ struct AppRootView: View {
     @ObservedObject var nav: AppNav
     let history: HistoryBrowser
 
+    @AppStorage(ClipAppearance.key) private var look = ClipAppearance.mixed
+
     var body: some View {
-        NavigationSplitView {
+        HStack(spacing: 0) {
             Sidebar(model: model, nav: nav)
-                .navigationSplitViewColumnWidth(min: 190, ideal: 210, max: 260)
-        } detail: {
+                .frame(width: 202)
+                .environment(\.colorScheme, look.frameScheme)
             Group {
                 switch nav.page {
                 case .history: HistoryPage(model: model, browser: history)
@@ -449,17 +456,24 @@ struct AppRootView: View {
                 case .capture: CapturePage(model: model)
                 case .screenshots: ScreenshotsPage(model: model)
                 case .devices: DevicesPage(model: model)
-                case .mascot: MascotPage(model: model)
+                case .appearance: AppearancePage(model: model)
+                case .pro: ProPage()
                 case .agents: AgentsPage()
                 case .about: AboutPage()
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color(nsColor: .windowBackgroundColor))
             .id(nav.page)
-            .transition(.opacity)
+            .foregroundStyle(look.text)
+            .background(look.page)
+            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+            .environment(\.colorScheme, look.scheme)
+            .padding([.top, .bottom, .trailing], 12)
         }
-        .animation(.easeOut(duration: 0.12), value: nav.page)
+        .font(.read(13))
+        .tint(look.tint)
+        .background(look.frame.ignoresSafeArea())
+        .ignoresSafeArea(.container, edges: .top)
         .onChange(of: nav.page) { _, p in if p == .history { history.reload() } }
         .onChange(of: model.prefsTick) { history.reload() }
     }
@@ -471,34 +485,62 @@ struct Sidebar: View {
     @ObservedObject var nav: AppNav
     @ObservedObject private var updater = Updater.shared
 
+    @AppStorage(ClipAppearance.key) private var look = ClipAppearance.mixed
+    @State private var hovered: AppPage?
+
     var body: some View {
-        VStack(spacing: 0) {
-            List(selection: nav.sidebarSelection) {
-                ForEach(Array(AppPage.groups.enumerated()), id: \.offset) { _, group in
-                    Section {
-                        ForEach(group.1) { page in
-                            Label {
-                                HStack {
-                                    Text(page.title)
-                                    Spacer()
-                                    if page == .devices, let issue = health.issues.first {
-                                        Circle().fill(Color.orange).frame(width: 7, height: 7).accessibilityLabel(issue.title)
-                                    }
-                                    if page == .general, updateAvailable { Circle().fill(Color.accentColor).frame(width: 7, height: 7) }
-                                }
-                            } icon: {
-                                SettingIcon(symbol: page.symbol, tint: page.tint, size: 20)
-                            }
-                            .tag(page)
-                        }
-                    } header: {
-                        if let title = group.0 { Text(title) }
-                    }
-                }
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 9) {
+                ClipBadge(size: 31)
+                Text("ClipBubble").font(.label(18)).tracking(-0.6).foregroundStyle(look.frameText)
             }
-            .listStyle(.sidebar)
+            .padding(.leading, 10).padding(.top, 39).padding(.bottom, 19)
+            ForEach(Array(AppPage.groups.enumerated()), id: \.offset) { index, group in
+                if index == AppPage.groups.count - 1 { Spacer(minLength: 4) }
+                if let title = group.0 {
+                    Text(title.uppercased()).font(.fact(10)).tracking(0.65).foregroundStyle(look.quiet)
+                        .padding(.leading, 13).padding(.top, 17).padding(.bottom, 7)
+                }
+                ForEach(group.1) { page in entry(page) }
+            }
+            Rectangle().fill(look.divider).frame(height: 1).padding(.horizontal, 10).padding(.top, 9)
             status
         }
+        .padding(.leading, 11)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("ClipBubble pages")
+    }
+
+    private func entry(_ page: AppPage) -> some View {
+        let active = nav.page == page
+        return Button { nav.page = page } label: {
+            HStack(spacing: 10) {
+                Image(systemName: page.symbol).font(.system(size: 13, weight: .medium)).frame(width: 19)
+                    .foregroundStyle(active ? look.text : look.quiet)
+                Text(page.title).font(active ? .label(14) : .read(14))
+                Spacer(minLength: 3)
+                if page == .devices, let issue = health.issues.first {
+                    Circle().fill(K.attention).frame(width: 6, height: 6).accessibilityLabel(issue.title)
+                } else if page == .general, updateAvailable {
+                    Circle().fill(K.attention).frame(width: 6, height: 6).accessibilityLabel("Update available")
+                }
+            }
+            .padding(.leading, 12).padding(.trailing, 15).frame(height: 36)
+            .foregroundStyle(active ? look.text : look.frameText)
+            .background {
+                if active {
+                    JoinedRow().fill(look.page).padding(.trailing, -0.5)
+                } else if hovered == page {
+                    RoundedRectangle(cornerRadius: 9).fill(look.hover).padding(.trailing, 9)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { inside in
+            if inside { hovered = page } else if hovered == page { hovered = nil }
+        }
+        .accessibilityAddTraits(active ? .isSelected : [])
     }
 
     private var updateAvailable: Bool { if case .available = updater.state { return true } else { return false } }
@@ -513,12 +555,12 @@ struct Sidebar: View {
             : model.directPeers.isEmpty ? "No devices linked" : "Waiting for linked devices"
         return Button { nav.page = .devices } label: {
             HStack(spacing: 8) {
-                Circle().fill(model.syncPaused ? Color.gray : live > 0 ? Color.green : connecting ? Color.orange : Color.gray)
+                Circle().fill(model.syncPaused ? look.quiet : live > 0 ? (look == .light ? K.moss : K.mint) : connecting ? K.attention : look.quiet)
                     .frame(width: 7, height: 7)
-                Text(text).font(.system(size: 11.5)).foregroundStyle(.secondary)
+                Text(text).font(.read(12)).foregroundStyle(look.quiet).lineLimit(2)
                 Spacer()
             }
-            .padding(.horizontal, 16).padding(.vertical, 12)
+            .padding(.horizontal, 13).padding(.vertical, 14)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -530,9 +572,12 @@ struct Sidebar: View {
 /// The History page's own search, filter and selection, so it never fights the panel over them.
 final class HistoryBrowser: ObservableObject {
     private static let pageSize = 100
+    let focusSearch = PassthroughSubject<Void, Never>()
     let model: Model
     @Published private(set) var clips: [Clip] = []
     @Published private(set) var count = 0
+    /// Kept items older than the free tier shows, for the row that offers Pro.
+    @Published private(set) var locked = 0
     @Published var query = "" { didSet { if query != oldValue { reload(resetPages: true) } } }
     @Published var filter = "all" { didSet { if filter != oldValue { reload(resetPages: true) } } }
     @Published var selection: Int64? { didSet { if selection != oldValue { clearCopyFeedback() } } }
@@ -565,6 +610,7 @@ final class HistoryBrowser: ObservableObject {
         guard let total = matchingCount(), let rows = matchingClips(limit: limit) else { return }
         count = total
         clips = rows
+        locked = lockedCount() ?? 0
         if selection != nil, selected == nil { selection = nil }
         Thumbs.prewarm(clips.prefix(60))
     }
@@ -578,6 +624,14 @@ final class HistoryBrowser: ObservableObject {
 
     private func matchingCount() -> Int? {
         readMatches("count(*)") { s in
+            sqlite3_step(s) == SQLITE_ROW ? Int(sqlite3_column_int64(s, 0)) : nil
+        }
+    }
+
+    private func lockedCount() -> Int? {
+        guard let hours = Tier.sinceHours else { return 0 }
+        return readMatches("count(*)", tail: " AND created < ?", bindings: [Date().timeIntervalSince1970 - hours * 3600],
+                           sinceHours: nil) { s in
             sqlite3_step(s) == SQLITE_ROW ? Int(sqlite3_column_int64(s, 0)) : nil
         }
     }
@@ -609,7 +663,7 @@ final class HistoryBrowser: ObservableObject {
 
     /// Apply the same filters to the count, every page and a selection outside the loaded pages.
     private func readMatches<T>(_ columns: String, tail: String = "", bindings: [Any?] = [],
-                                read: (OpaquePointer?) -> T?) -> T? {
+                                sinceHours: Double? = Tier.sinceHours, read: (OpaquePointer?) -> T?) -> T? {
         var db: OpaquePointer?
         defer { sqlite3_close(db) }
         guard sqlite3_open_v2(Paths.db.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else { return nil }
@@ -617,7 +671,7 @@ final class HistoryBrowser: ObservableObject {
 
         let kind = ["text", "image", "file"].contains(filter) ? filter : nil
         let source = ["iphone": "iPhone", "shots": "Screenshot", "downloads": "Downloads"][filter]
-        let (whereClause, args) = DB.clipFilter(kind: kind, source: source, query: query)
+        let (whereClause, args) = DB.clipFilter(kind: kind, source: source, query: query, sinceHours: sinceHours)
         let sql = "SELECT \(columns) FROM clips " + whereClause + tail
         guard let statement = DB.prepare(db, sql, args + bindings) else { return nil }
         defer { sqlite3_finalize(statement) }
@@ -658,64 +712,93 @@ struct HistoryPage: View {
     @ObservedObject var browser: HistoryBrowser
     @FocusState private var searching: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage(ClipAppearance.key) private var look = ClipAppearance.mixed
+    @AppStorage("history.grid") private var grid = false
 
     var body: some View {
-        HStack(spacing: 0) {
-            VStack(spacing: 0) {
-                bar
-                Divider()
-                content
-            }
-            if let c = browser.selected {
-                Divider()
-                HistoryInspector(clip: c, device: model.devices[c.origin], linked: model.linked,
-                                 copyFeedback: browser.copyFeedback, polishStatus: model.polishStatus(for: c),
-                                 model: model, browser: browser)
-                    .frame(width: 280)
-                    .transition(reduceMotion ? .opacity : .move(edge: .trailing).combined(with: .opacity))
+        VStack(spacing: 0) {
+            bar
+            Rectangle().fill(look.line).frame(height: 1)
+            GeometryReader { bounds in
+                let selected = browser.selected
+                let width: CGFloat = bounds.size.width < 620 ? 251 : 274
+                HStack(spacing: 0) {
+                    content.frame(width: max(1, bounds.size.width - (selected == nil ? 0 : width + 1)))
+                    if let c = selected {
+                        Rectangle().fill(look.line).frame(width: 1)
+                        HistoryInspector(clip: c, device: model.devices[c.origin], linked: model.linked,
+                                         copyFeedback: browser.copyFeedback, polishStatus: model.polishStatus(for: c),
+                                         model: model, browser: browser)
+                            .frame(width: width)
+                            .transition(.opacity)
+                    }
+                }
             }
         }
-        // Only opening and closing the inspector slides; walking from card to card just swaps its contents.
-        .animation(reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.28, dampingFraction: 0.9),
-                   value: browser.selection == nil)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: browser.selection == nil)
         .onAppear { searching = true }
+        .onReceive(browser.focusSearch) { searching = true }
     }
 
     private var bar: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("Search your history", text: $browser.query).textFieldStyle(.plain).font(.system(size: 14)).focused($searching)
-                if !browser.query.isEmpty {
-                    Button { browser.query = "" } label: {
-                        Image(systemName: "xmark.circle.fill").foregroundStyle(.tertiary)
-                            .frame(width: 22, height: 22).contentShape(Circle())
+        VStack(spacing: 11) {
+            HStack(spacing: 12) {
+                Text("History").font(.label(29)).tracking(-1.1).fixedSize()
+                Spacer(minLength: 8)
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(look.muted)
+                    TextField("Search history", text: $browser.query)
+                        .textFieldStyle(.plain).font(.read(13)).focused($searching)
+                    if browser.query.isEmpty {
+                        ShortcutKey(text: "⌘F").foregroundStyle(look.muted)
+                    } else {
+                        Button { browser.query = ""; searching = true } label: {
+                            Image(systemName: "xmark").frame(width: 22, height: 26).contentShape(Rectangle())
+                        }.buttonStyle(.plain).accessibilityLabel("Clear search").help("Clear search  esc")
                     }
-                    .buttonStyle(.plain).help("Clear search  esc").accessibilityLabel("Clear search")
-                    .transition(.scale(scale: 0.6).combined(with: .opacity))
                 }
+                .padding(.leading, 11).padding(.trailing, 8).frame(maxWidth: 268, minHeight: 34)
+                .background(look.text.opacity(0.035), in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(searching ? look.text.opacity(0.5) : look.line))
+                HStack(spacing: 2) {
+                    layoutButton("list.bullet", "List", false)
+                    layoutButton("square.grid.2x2", "Grid", true)
+                }.padding(3).background(look.text.opacity(0.065), in: RoundedRectangle(cornerRadius: 8))
             }
-            .animation(Motion.touch, value: browser.query.isEmpty)
-            .padding(.leading, 12).padding(.trailing, 6).frame(height: 34)
-            .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.primary.opacity(searching ? 0.04 : 0.06)))
-            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(searching ? Color.accentColor.opacity(0.55) : Color.primary.opacity(0.06), lineWidth: searching ? 1.5 : 1))
-            .animation(.easeOut(duration: 0.15), value: searching)
-            HStack(spacing: 8) {
+            HStack(spacing: 4) {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 4) { chips }
-                }
-                Text("\(browser.count) \(browser.count == 1 ? "item" : "items")").font(.system(size: 11)).foregroundStyle(.tertiary)
-                    .fixedSize()
+                    HStack(spacing: 19) {
+                        ForEach(Model.filters, id: \.tag) { f in
+                            let active = f.tag == browser.filter
+                            Button { browser.filter = f.tag } label: {
+                                Text(f.title).font(.label(12.5)).fixedSize()
+                                    .foregroundStyle(active ? look.text : look.muted)
+                                    .frame(height: 39)
+                                    .overlay(alignment: .bottom) {
+                                        if active { Rectangle().fill(look.text).frame(height: 2) }
+                                    }
+                                    .contentShape(Rectangle())
+                            }.buttonStyle(.plain)
+                                .accessibilityAddTraits(active ? .isSelected : [])
+                        }
+                    }
+                }.fixedSize(horizontal: false, vertical: true)
+                Text("\(browser.count) " + (browser.count == 1 ? "ITEM" : "ITEMS"))
+                    .font(.fact(11)).tracking(0.4).foregroundStyle(look.muted).fixedSize()
             }
         }
-        .padding(.horizontal, 20).padding(.top, 40).padding(.bottom, 14)
+        .padding(.horizontal, 22).padding(.top, 18)
     }
 
-    private var chips: some View {
-        ForEach(Model.filters, id: \.tag) { f in
-            FilterChip(title: f.title, on: browser.filter == f.tag) { browser.filter = f.tag }
-        }
+    private func layoutButton(_ symbol: String, _ name: String, _ usesGrid: Bool) -> some View {
+        let active = usesGrid == grid
+        return Button { grid = usesGrid } label: {
+            Image(systemName: symbol).font(.system(size: 13, weight: .medium))
+                .frame(width: 32, height: 28).foregroundStyle(active ? look.selectedText : look.muted)
+                .background(active ? look.selection : .clear, in: RoundedRectangle(cornerRadius: 6))
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain).help(name).accessibilityLabel(name)
+            .accessibilityAddTraits(active ? .isSelected : [])
     }
 
     @ViewBuilder private var content: some View {
@@ -723,20 +806,29 @@ struct HistoryPage: View {
             let empty = EmptyHistory(filter: browser.filter, query: browser.query)
             VStack(spacing: 10) {
                 Image(systemName: empty.symbol)
-                    .font(.system(size: 34, weight: .light)).foregroundStyle(.tertiary)
+                    .font(.system(size: 30, weight: .regular)).foregroundStyle(look.muted)
                     .frame(height: 40)
-                Text(empty.title).font(.system(size: 13, weight: .medium)).foregroundStyle(.secondary)
+                Text(empty.title).font(.label(17))
                     .lineLimit(1).truncationMode(.middle).padding(.horizontal, 32)
-                if let hint = empty.hint { Text(hint).font(.system(size: 12)).foregroundStyle(.tertiary) }
+                if let hint = empty.hint { Text(hint).font(.read(13)).foregroundStyle(look.muted) }
+                if browser.locked > 0 { LockedHistoryRow(count: browser.locked).frame(maxWidth: 460).padding(.top, 10) }
             }
+            .padding(20)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .accessibilityElement(children: .combine)
         } else {
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: Self.cardMin, maximum: 260), spacing: Self.gap)], spacing: Self.gap) {
+                    LazyVGrid(columns: grid ? [GridItem(.adaptive(minimum: Self.cardMin), spacing: Self.gap)] : [GridItem(.flexible())], spacing: grid ? Self.gap : 0) {
                         ForEach(browser.clips) { c in
-                            HistoryCard(clip: c, selected: c.id == browser.selection, device: model.devices[c.origin])
+                            Group {
+                                if grid {
+                                    HistoryCard(clip: c, selected: c.id == browser.selection, device: model.devices[c.origin])
+                                } else {
+                                    HistoryLine(clip: c, selected: c.id == browser.selection, device: model.devices[c.origin],
+                                                look: look, inspecting: browser.selection != nil, redact: { model.redact(c) })
+                                }
+                            }
                                 .id(c.id)
                                 // Through the browser, so the inspector's Copy button says whether it worked.
                                 .onTapGesture(count: 2) {
@@ -751,13 +843,18 @@ struct HistoryPage: View {
                                 .onAppear { browser.loadMore(after: c.id) }
                         }
                     }
-                    .padding(Self.inset)
+                    .padding(grid ? Self.inset : 10)
+                    // After the last page, so it never sits between items.
+                    if browser.locked > 0, browser.clips.count >= browser.count {
+                        LockedHistoryRow(count: browser.locked).padding(.horizontal, 20).padding(.bottom, 20)
+                    }
                 }
                 // The arrow keys move by whole rows, so they need to know how many cards fit across.
                 .background(GeometryReader { g in
                     Color.clear
-                        .onAppear { browser.columns = Self.columns(for: g.size.width) }
-                        .onChange(of: g.size.width) { _, w in browser.columns = Self.columns(for: w) }
+                        .onAppear { browser.columns = grid ? Self.columns(for: g.size.width) : 1 }
+                        .onChange(of: grid) { _, enabled in browser.columns = enabled ? Self.columns(for: g.size.width) : 1 }
+                        .onChange(of: g.size.width) { _, w in browser.columns = grid ? Self.columns(for: w) : 1 }
                 })
                 // Keep a card picked with the keyboard in view, without jumping when it's already on screen.
                 .onChange(of: browser.selection) { _, id in
@@ -768,7 +865,7 @@ struct HistoryPage: View {
         }
     }
 
-    private static let cardMin: CGFloat = 170, gap: CGFloat = 14, inset: CGFloat = 20
+    private static let cardMin: CGFloat = 170, gap: CGFloat = 12, inset: CGFloat = 18
 
     /// The same sum LazyVGrid does for adaptive columns: as many minimum-width cards as fit, gaps included.
     static func columns(for width: CGFloat) -> Int {
@@ -781,26 +878,52 @@ struct HistoryPage: View {
     }
 }
 
-/// A History filter: solid accent when on, a quiet fill that brightens under the pointer when off.
-struct FilterChip: View {
-    let title: String
-    let on: Bool
-    let action: () -> Void
+private struct HistoryLine: View {
+    let clip: Clip
+    let selected: Bool
+    let device: String?
+    let look: ClipAppearance
+    let inspecting: Bool
+    let redact: () -> Void
     @State private var hover = false
 
     var body: some View {
-        Button(action: action) {
-            Text(title).font(.system(size: 12, weight: .medium)).fixedSize()
-                .padding(.horizontal, 10).padding(.vertical, 5)
-                .background(Capsule().fill(on ? Color.accentColor : Color.primary.opacity(hover ? 0.1 : 0.06)))
-                .foregroundStyle(on ? Color.white : Color.primary)
-                .contentShape(Capsule())
+        HStack(spacing: 12) {
+            Tile(clip: clip)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(clip.clipboardTitle).font(.label(14)).lineLimit(1)
+                    .truncationMode(clip.kind == "file" ? .middle : .tail)
+                Text([device, clip.source, clip.remote ? "Waiting for download" : nil]
+                    .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
+                    .font(.read(12)).lineLimit(1).foregroundStyle(selected ? look.hoverText : look.muted)
+            }
+            Spacer(minLength: 0)
+            if clip.polishPath != nil && !inspecting {
+                ViewThatFits(in: .horizontal) {
+                    Button(action: redact) { Label("Redact", systemImage: "eye.slash").fixedSize() }
+                        .buttonStyle(ClipButton()).controlSize(.small).fixedSize()
+                    Button(action: redact) { Image(systemName: "eye.slash").frame(width: 28, height: 28) }
+                        .buttonStyle(.plain).accessibilityLabel("Redact")
+                }.help("Redact this image")
+            }
+            if clip.remote {
+                Image(systemName: "icloud.and.arrow.down").foregroundStyle(selected ? look.hoverText : look.muted)
+            }
+            Text(ago(clip.created)).font(.fact(11.5)).lineLimit(1).fixedSize()
+                .foregroundStyle(selected ? look.hoverText : look.muted)
+                .frame(minWidth: 24, alignment: .trailing)
         }
-        .buttonStyle(.plain)
-        .animation(.easeOut(duration: 0.12), value: hover)
-        .animation(.easeOut(duration: 0.15), value: on)
-        .onHover { hover = $0 }
-        .accessibilityAddTraits(on ? .isSelected : [])
+        .padding(.horizontal, 12).frame(height: 57)
+        .foregroundStyle(selected ? look.selectedText : look.text)
+        .background(selected ? look.selection : look.text.opacity(hover ? 0.06 : 0), in: RoundedRectangle(cornerRadius: 9))
+        .overlay(alignment: .bottom) {
+            if !selected && !hover { Rectangle().fill(look.line.opacity(0.66)).frame(height: 0.5).padding(.leading, 55).padding(.trailing, 12) }
+        }
+        .contentShape(Rectangle()).onHover { hover = $0 }
+        .environment(\.colorScheme, selected ? look.selectedScheme : look.scheme)
+        .accessibilityElement(children: .contain)
+        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+        .accessibilityHint("Double-click to copy")
     }
 }
 
@@ -809,7 +932,7 @@ struct HistoryCard: View {
     let selected: Bool
     let device: String?
     @State private var hover = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage(ClipAppearance.key) private var look = ClipAppearance.mixed
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -822,14 +945,13 @@ struct HistoryCard: View {
                     .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, 10).frame(height: 30)
+            .padding(.horizontal, 10).frame(height: 32)
+            .overlay(alignment: .top) { Rectangle().fill(look.line).frame(height: 0.5) }
         }
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Surface.card))
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
-            .strokeBorder(selected ? Color.accentColor : Color(nsColor: .separatorColor).opacity(hover ? 1 : 0.6), lineWidth: selected ? 2 : 1))
-        .shadow(color: .black.opacity(hover ? 0.12 : 0.04), radius: hover ? 8 : 3, y: hover ? 3 : 1)
-        .scaleEffect(hover && !reduceMotion ? 1.012 : 1)
+        .background(look == .dark ? K.charcoal : K.white)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
+            .strokeBorder(selected ? look.text : (hover ? look.muted : look.line), lineWidth: selected ? 2 : 1))
         .animation(.easeOut(duration: 0.12), value: hover)
         .animation(.easeOut(duration: 0.15), value: selected)
         .onHover { hover = $0 }
@@ -864,8 +986,8 @@ struct HistoryCard: View {
             }
         } else {
             Text(clip.text.prefix(600))
-                .font(.system(size: 12, design: isURL(clip.text) ? .default : .monospaced))
-                .foregroundStyle(isURL(clip.text) ? Color.accentColor : Color.primary)
+                .font(.read(13))
+                .foregroundStyle(isURL(clip.text) ? look.tint : look.text)
                 .lineLimit(6)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .padding(12)
@@ -897,6 +1019,7 @@ struct HistoryActions: View {
         } else {
             Button("Copy") { model.pick(clip, false) }
             if clip.polishPath != nil {
+                Button("Redact…") { model.redact(clip) }
                 Button("Polish") { model.polish(clip) }
                 Button("Edit in Polish…") { model.editInPolish(clip) }
             }
@@ -925,9 +1048,9 @@ struct HistoryInspector: View {
     let browser: HistoryBrowser
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text(title).font(.system(size: 14, weight: .semibold)).lineLimit(1)
+                Text(title).font(.label(17)).lineLimit(1)
                 Spacer()
                 Button { browser.selection = nil } label: {
                     Image(systemName: "xmark").font(.system(size: 11, weight: .semibold))
@@ -947,16 +1070,26 @@ struct HistoryInspector: View {
                 if let p = clip.imagePath ?? clip.paths.first { fact("Where", (p as NSString).abbreviatingWithTildeInPath) }
             }
             Spacer(minLength: 0)
+            if clip.polishPath != nil {
+                Button { model.redact(clip) } label: {
+                    HStack {
+                        Label("Redact", systemImage: "eye.slash")
+                        Spacer()
+                        ShortcutKey(text: "⇧⌘X")
+                    }
+                }
+                .buttonStyle(ClipButton()).help("Choose what to cover before sharing")
+            }
             HStack(spacing: 8) {
                 if clip.remote {
                     Button { SyncEngine.shared.get(clip.hash) } label: { Label("Get", systemImage: "arrow.down.circle").frame(maxWidth: .infinity) }
-                        .controlSize(.large).buttonStyle(.borderedProminent)
+                        .controlSize(.large).buttonStyle(ClipButton(primary: true))
                 } else {
                     Button { browser.copySelected() } label: {
                         Label(copyFeedback.map { $0 ? "Copied" : "Couldn't copy" } ?? "Copy",
                               systemImage: copyFeedback.map { $0 ? "checkmark" : "exclamationmark.circle" } ?? "doc.on.doc").frame(maxWidth: .infinity)
                     }
-                    .controlSize(.large).buttonStyle(.borderedProminent)
+                    .controlSize(.large).buttonStyle(ClipButton(primary: true))
                     if clip.polishPath != nil {
                         Button { model.polish(clip) } label: {
                             if polishStatus == .rendering { ProgressView().controlSize(.small).frame(width: 52) }
@@ -965,7 +1098,7 @@ struct HistoryInspector: View {
                                       systemImage: polishStatus?.symbol ?? "sparkles")
                             }
                         }
-                        .controlSize(.large).keyboardShortcut("e", modifiers: .command)
+                        .controlSize(.large).buttonStyle(ClipButton()).keyboardShortcut("e", modifiers: .command)
                         .accessibilityLabel("Polish and copy")
                         .help("Polish and copy  ⌘E")
                     }
@@ -977,7 +1110,8 @@ struct HistoryInspector: View {
                     .controlSize(.large)
             }
         }
-        .padding(16).padding(.top, 24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(14)
         .background(Color.primary.opacity(0.025))
     }
 
@@ -1016,8 +1150,8 @@ struct HistoryInspector: View {
 
     private func fact(_ label: String, _ value: String) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text(label).font(.system(size: 11)).foregroundStyle(.secondary).frame(width: 48, alignment: .leading)
-            Text(value).font(.system(size: 11.5)).lineLimit(2).truncationMode(.middle).textSelection(.enabled)
+            Text(label).font(.read(12)).foregroundStyle(.secondary).frame(width: 48, alignment: .leading)
+            Text(value).font(.read(12)).lineLimit(2).truncationMode(.middle).textSelection(.enabled)
         }
     }
 }

@@ -24,6 +24,32 @@ final class PolishPrivacyTests: XCTestCase {
     }
 
     @MainActor
+    func testSaveSwitchesDetailToExactExportAndPreservesOriginal() async throws {
+        let model = Model()
+        let source = PolishRenderFixtures.source()
+        let original = try XCTUnwrap(PolishRenderer.png(source))
+        let originalHash = try XCTUnwrap(Inbox.savePNG(original, source: "Screenshot"))
+        let url = try XCTUnwrap(model.clip(originalHash)?.polishImage?.url)
+        let input = try XCTUnwrap(PolishInput.load(url, maxSide: 1600))
+        let edit = PolishSession(input: input, preferences: try isolatedPolishPreferences(), redactOnOpen: true)
+        edit.add(edit.cover(CGRect(x: 10, y: 9, width: 123, height: 31), auto: false))
+        let png = try XCTUnwrap(PolishRenderer.png(input.original(edit.doc), scale: 1, reuseRedactions: false))
+        XCTAssertNotEqual(original, png)
+        var focused: Clip?
+        let request = PolishImage(url: url, redact: true) { focused = $0 }
+        model.query = "No results for this filter"
+        let success = await model.savePolishedImage(png, for: request)
+        XCTAssertTrue(success)
+        model.reload()
+        let copy = try XCTUnwrap(focused)
+        XCTAssertNotEqual(copy.hash, originalHash)
+        XCTAssertEqual(copy.hash, "i:" + sha(png))
+        let savedURL = try XCTUnwrap(model.clip(copy.hash)?.polishImage?.url)
+        XCTAssertEqual(try Data(contentsOf: savedURL), png)
+        XCTAssertEqual(try Data(contentsOf: url), original)
+    }
+
+    @MainActor
     func testTapAWordAndDragAcrossLines() throws {
         let preview = PolishRenderFixtures.source()
         let input = PolishInput(url: URL(fileURLWithPath: "/screenshot.png"), preview: preview,
@@ -48,6 +74,73 @@ final class PolishPrivacyTests: XCTestCase {
         XCTAssertEqual(session.doc.marks.map(\.rect), [line, secondLine].map { RedactPick.cover($0, .text, in: session.sourceBounds) })
         session.undo()
         XCTAssertEqual(session.doc.marks.map(\.rect), [word.rect])
+    }
+
+    @MainActor
+    func testOpaqueCoversReplaceTheOriginalPixelsAfterPreviewScaling() throws {
+        // Only the private area changes. The full-resolution exports must then be identical.
+        var reference = [Mark.Redaction: Data]()
+        var originals = [Data]()
+        for value in [UInt32(0xE94215), UInt32(0x204D69)] {
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+            defer { try? FileManager.default.removeItem(at: url) }
+            let context = try XCTUnwrap(CGContext(data: nil, width: 421, height: 281, bitsPerComponent: 8, bytesPerRow: 0,
+                                                 space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            context.setFillColor(RGBA(hex: 0xF5F4ED).cg)
+            context.fill(CGRect(x: 0, y: 0, width: 421, height: 281))
+            let secret = CGRect(x: 101, y: 69, width: 71, height: 24)
+            context.setFillColor(RGBA(hex: value).cg)
+            context.fill(CGRect(x: 101, y: 281 - secret.maxY, width: 71, height: 24))
+            let data = try XCTUnwrap(PolishRenderer.png(try XCTUnwrap(context.makeImage())))
+            originals.append(data)
+            try data.write(to: url)
+            let input = try XCTUnwrap(PolishInput.load(url, maxSide: 137))
+            XCTAssertEqual(input.preview.width, 137)
+            let session = PolishSession(input: input, preferences: try isolatedPolishPreferences())
+            session.doc.style = .plain
+            session.doc.crop = CGRect(x: 4.2, y: 2.1, width: 116, height: 80)
+            for mode in Mark.Redaction.covers {
+                var mask = session.cover(CGRect(x: 32.7, y: 22.1, width: 23.5, height: 9.2), auto: false)
+                mask.redaction = mode
+                session.doc.marks = [mask]
+                let doc = input.original(session.doc)
+                XCTAssertTrue(doc.marks[0].rect.contains(secret), mode.title)
+                let export = try XCTUnwrap(PolishRenderer.png(doc, scale: 1, reuseRedactions: false))
+                if let first = reference[mode] { XCTAssertEqual(first, export, mode.title) }
+                reference[mode] = export
+            }
+        }
+        XCTAssertNotEqual(originals[0], originals[1])
+        XCTAssertEqual(reference.count, 4)
+    }
+
+    @MainActor
+    func testEffectsNeverBecomeDefaultsAndCanBeReplacedTogether() throws {
+        let preview = PolishRenderFixtures.source()
+        let input = PolishInput(url: URL(fileURLWithPath: "/screenshot.png"), preview: preview,
+                                originalSize: CGSize(width: preview.width, height: preview.height))
+        let prefs = try isolatedPolishPreferences()
+        prefs.ink.redaction = .blur
+        let session = PolishSession(input: input, preferences: prefs)
+        XCTAssertEqual(session.ink.redaction, .solid)
+        let name = CGRect(x: 12, y: 43, width: 80, height: 16)
+        let email = CGRect(x: 12, y: 70, width: 120, height: 16)
+        session.applyTapTargets([name])
+        session.setInk(.pixelate, \.redaction, on: \.redaction, applyToSelection: false)
+        session.applyTapTargets([email])
+        session.setInk(.blur, \.redaction, on: \.redaction, applyToSelection: false)
+        session.applyTapTargets([name.union(email)])
+        XCTAssertTrue(session.doc.marks.contains { $0.rect == name && $0.redaction.isOpaque })
+        XCTAssertEqual(session.doc.effectCount, 1)
+        XCTAssertTrue(session.cover(name, auto: true).redaction.isOpaque)
+        let before = session.doc
+        session.useInkForEffects()
+        XCTAssertEqual(session.doc.effectCount, 0)
+        XCTAssertEqual(session.ink.redaction, .solid)
+        session.undo()
+        XCTAssertEqual(session.doc, before)
+        session.redo()
+        XCTAssertEqual(session.doc.effectCount, 0)
     }
 
     func testMeasureUsesOriginalPixelsForEachAxis() {

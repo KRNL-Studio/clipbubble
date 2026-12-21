@@ -11,7 +11,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango  # noqa: E402
 
-from . import board, mascots, pairing, peers, qr  # noqa: E402
+from . import board, mascots, pairing, peers, pro, qr  # noqa: E402
 from .capture import Capture  # noqa: E402
 from .engine import Engine, log, ssh_hosts, state_text  # noqa: E402
 from .shell import NAME as SHELL_NAME, Shell  # noqa: E402
@@ -27,31 +27,49 @@ HOTKEY = "<Control><Alt>v"
 
 CSS = """
 window.cb { background: transparent; }
-.panel { background: rgba(26,26,30,0.98); border-radius: 16px; border: 1px solid rgba(255,255,255,0.1); color: #f2f2f5; }
-.panel entry.search, .panel entry.search:focus-within { background: none; border: none; box-shadow: none; outline: none; font-size: 16px; min-height: 48px; padding: 0 6px; }
-.chip { background: none; border: none; box-shadow: none; padding: 3px 8px; border-radius: 99px; font-size: 11.5px;
-        font-weight: 500; color: rgba(255,255,255,0.6); min-height: 0; }
-.chip:checked { background: rgba(255,255,255,0.14); color: white; }
-.sep { background: rgba(255,255,255,0.07); min-height: 1px; }
-list.clips { background: none; }
-list.clips row { border-radius: 9px; padding: 0 8px; min-height: 46px; margin: 0 6px; }
-list.clips row:selected { background: rgba(255,255,255,0.12); }
-list.clips row:hover:not(:selected) { background: rgba(255,255,255,0.06); }
+.panel { font-family: "Geist", "Inter", sans-serif; background: #181816; border-radius: 16px; border: 1px solid #494942; color: #f5f4ed; }
+.panel entry.search, .panel entry.search:focus-within { background: none; border: none; box-shadow: none; outline: none; color: #f5f4ed; font-size: 16px; min-height: 40px; padding: 0 6px; }
+.chip { background: none; border: none; box-shadow: none; padding: 6px 9px; border-radius: 8px 8px 0 0; font-size: 12px;
+        font-weight: 600; color: #bbb9af; min-height: 17px; }
+.chip:checked { background: #f5f4ed; color: #161614; }
+.chip:hover:not(:checked) { background: #343431; }
+.sep { background: #343431; min-height: 1px; }
+.sheet, list.clips, .preview, .preview > viewport { background: #f5f4ed; color: #161614; }
+.sheet { padding: 7px 0; border-radius: 11px; }
+list.clips row { border-radius: 8px; color: #161614; padding: 0 9px; min-height: 34px; margin: 0 4px; }
+list.clips row:hover:not(:selected) { background: #e4e2da; }
+list.clips row:selected { color: #f5f4ed; background: #161614; }
 .title { font-size: 13px; font-weight: 500; }
-.sub { font-size: 11px; color: rgba(255,255,255,0.55); }
-.dim { font-size: 11px; color: rgba(255,255,255,0.35); }
-.key { font-size: 10.5px; font-weight: 600; color: rgba(255,255,255,0.55); background: rgba(255,255,255,0.09);
-       border-radius: 4px; padding: 1px 5px; }
-.tile { border-radius: 7px; background: rgba(255,255,255,0.06); }
-.preview, .preview > viewport { background-color: #141418; }
-.mono { font-family: monospace; font-size: 12px; }
-.section { font-size: 10px; font-weight: 700; letter-spacing: 1px; color: rgba(255,255,255,0.35); margin-top: 14px; }
+.sub, .dim { font-size: 12px; color: #bbb9af; }
+.sheet .sub, .sheet .dim { font-size: 11px; color: #66665e; }
+.sheet row:selected .sub, .sheet row:selected .dim { color: #bbb9af; }
+.key, .section, .mono { font-family: "Geist Mono", monospace; }
+.key { font-size: 11px; color: #f5f4ed; background: #343431; border-radius: 4px; padding: 2px 5px; }
+.tile { border-radius: 7px; background: #e4e2da; color: #161614; }
+row:selected .tile { background: #343431; color: #f5f4ed; }
+.mono { font-size: 12px; }
+.section { font-size: 11px; font-weight: 500; letter-spacing: 1px; color: #bbb9af; margin-top: 14px; }
 .flat { background: none; border: none; box-shadow: none; }
-.get { font-size: 11px; font-weight: 600; padding: 2px 8px; min-height: 0; }
-progressbar trough { min-height: 4px; } progressbar progress { min-height: 4px; }
-.pet { border-radius: 99px; background: rgba(20,20,24,1); border: 1px solid rgba(255,255,255,0.1); padding: 4px; min-width: 0; min-height: 0; }
-.pet.on { border: 2px solid #6E62F5; }
+.get { color: #f5f4ed; background: #161614; border-radius: 7px; font-size: 12px; font-weight: 600; padding: 5px 9px; min-height: 0; }
+row:selected .get { color: #161614; background: #f5f4ed; }
+progressbar trough { min-height: 4px; } progressbar progress { min-height: 4px; background: #ed5017; }
+.artwork { border-radius: 11px; background: #181816; border: 1px solid #494942; padding: 4px; min-width: 0; min-height: 0; }
+.artwork.on { border: 2px solid #ed5017; }
 .emoji { font-size: 21px; }
+.locked { background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.08); border-radius: 9px;
+          margin: 4px 6px 6px 6px; padding: 8px; }
+.locked:hover { background: rgba(255,255,255,0.1); }
+.lock-tile { color: #bbb9af; min-width: 22px; min-height: 22px; }
+.unlock, .pro-badge { background: #f5f4ed; color: #161614; border-radius: 6px; font-size: 11px; font-weight: 600; padding: 3px 8px; }
+.pro-hero { background: #f5f4ed; border-radius: 11px; padding: 14px; }
+.pro-hero label { color: #161614; }
+.pro-title { font-size: 21px; font-weight: 600; }
+.pro-headline { font-size: 13px; font-weight: 500; }
+.pro-hero .pro-badge { color: #f5f4ed; background: #161614; }
+.pro-feature { padding: 5px 0; }
+.pro-icon { border-radius: 7px; min-width: 28px; min-height: 28px; color: #161614; background: #e4e2da; }
+button.pro-buy { background: #f5f4ed; color: #161614; font-weight: 600; font-size: 14px; border-radius: 8px; padding: 8px; border: none; box-shadow: none; }
+button.pro-buy:hover { background: #e4e2da; }
 """
 
 
@@ -214,6 +232,10 @@ class App(Gtk.Application):
         self.engine.on_status = lambda: GLib.idle_add(self.statuses_changed)
         self.engine.on_transfers = lambda t: GLib.idle_add(self.transfers_changed, t)
         self.engine.start()
+        # Pro turning on or off changes how far back the lists reach; a refused link offers Pro.
+        pro.shared().on_change.append(lambda: GLib.idle_add(self.pro_changed))
+        from . import direct
+        direct.on_limit = lambda _name: GLib.idle_add(self.show_upgrade, "devices")
         self.shell.subscribe(HotKey=lambda _a: self.toggle(), BubbleClicked=self.toggle,
                              BubbleMoved=lambda c: Prefs.set("corner", c), PeekPicked=self.peek_picked)
         # The extension comes and goes with the shell (log out and in): give it the bubble each time it appears.
@@ -280,10 +302,13 @@ class App(Gtk.Application):
 
     def peek_row(self, c):
         icon = c.image_path if c.image_path and not c.remote and os.path.exists(c.image_path) else None
-        return {"title": self.title_of(c), "subtitle": self.subtitle_of(c), "icon": icon}
+        symbol = "web-browser-symbolic" if is_url(c.text) else {
+            "file": "text-x-generic-symbolic", "image": "image-x-generic-symbolic"
+        }.get(c.kind, "format-justify-left-symbolic")
+        return {"title": self.title_of(c), "subtitle": ago(c.created), "icon": icon, "symbol": symbol}
 
     def push_peek(self):
-        self.recent = self.db.clips(limit=3)
+        self.recent = self.db.clips(limit=3, since_hours=pro.since_hours())
         self.shell.set_peek([self.peek_row(c) for c in self.recent], "Ctrl+Alt+V for all")
 
     def peek_picked(self, i, copy_only):
@@ -408,7 +433,7 @@ class App(Gtk.Application):
     def build_panel(self):
         self.win = Gtk.Window(application=self, title=TITLE, decorated=False, resizable=False)
         self.win.add_css_class("cb")
-        self.win.set_default_size(420, 470)
+        self.win.set_default_size(400, 410)
         self.win.set_hide_on_close(True)
         self.win.connect("notify::is-active", self.focus_changed)
         keys = Gtk.EventControllerKey()
@@ -420,19 +445,22 @@ class App(Gtk.Application):
         self.stack.add_css_class("panel")
         self.stack.add_named(self.build_main(), "main")
         self.stack.add_named(self.build_settings(), "settings")
+        self.stack.add_named(self.build_upgrade(), "pro")
         self.win.set_child(self.stack)
 
     def build_main(self):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         top = Gtk.Box(spacing=6, margin_start=14, margin_end=10)
-        top.append(Gtk.Image.new_from_icon_name("system-search-symbolic"))
+        mark = Gtk.Image.new_from_file(str(mascots.MARK))
+        mark.set_pixel_size(21)
+        top.append(mark)
         self.search = Gtk.Entry(placeholder_text="Search clipboard…", hexpand=True)
         self.search.add_css_class("search")
         self.search.connect("changed", lambda e: self.set_query(e.get_text()))
         top.append(self.search)
         box.append(top)
 
-        chips = Gtk.Box(spacing=2, margin_start=10, margin_end=12, margin_bottom=8)
+        chips = Gtk.Box(spacing=2, margin_start=19, margin_end=18, margin_bottom=0)
         self.chips = {}
         group = None
         for tag, title in FILTERS:
@@ -450,25 +478,27 @@ class App(Gtk.Application):
         tab.add_css_class("dim")
         chips.append(tab)
         box.append(chips)
-        box.append(self.sep())
 
         self.listbox = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE, activate_on_single_click=True)
         self.listbox.add_css_class("clips")
         self.listbox.connect("row-activated", lambda _l, row: self.pick(row.clip, True))
         self.listbox.connect("row-selected", lambda _l, row: setattr(self, "selection", row.clip.id if row else None))
         self.rows = []
-        scroll = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER, child=self.listbox)
-        scroll.set_margin_top(6)
+        column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        column.append(self.listbox)
+        self.locked = self.locked_row()
+        column.append(self.locked)
+        scroll = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER, child=column)
         self.scroll = scroll
         self.empty = Gtk.Label(label="Copy anything — it lands here", vexpand=True)
         self.empty.add_css_class("sub")
         self.preview = Gtk.ScrolledWindow(visible=False)
         self.preview.add_css_class("preview")
-        overlay = Gtk.Overlay(child=scroll, vexpand=True)
+        overlay = Gtk.Overlay(child=scroll, vexpand=True, margin_start=8, margin_end=8)
+        overlay.add_css_class("sheet")
         overlay.add_overlay(self.empty)
         overlay.add_overlay(self.preview)
         box.append(overlay)
-        box.append(self.sep())
 
         foot = Gtk.Box(spacing=14, margin_start=10, margin_end=14, margin_top=6, margin_bottom=6)
         gear = Gtk.Button(icon_name="emblem-system-symbolic", tooltip_text="Settings")
@@ -506,7 +536,11 @@ class App(Gtk.Application):
     def reload(self):
         kind = self.filter if self.filter in ("text", "image", "file") else None
         source = {"shots": "Screenshot", "downloads": "Downloads"}.get(self.filter)
-        self.clips = self.db.clips(kind=kind, source=source, query=self.query or None)
+        since = pro.since_hours()
+        self.clips = self.db.clips(kind=kind, source=source, query=self.query or None, since_hours=since)
+        hidden = self.db.count_older(since, kind=kind, source=source, query=self.query or None) if since else 0
+        self.locked_label.set_label(("1 older item" if hidden == 1 else f"{hidden} older items") + " — Pro shows your whole week")
+        self.locked.set_visible(hidden > 0)
         self.devices = self.db.device_names() if any(c.origin for c in self.clips) else {}
         self.listbox.remove_all()
         self.rows = []
@@ -573,10 +607,11 @@ class App(Gtk.Application):
         ctrl = bool(state & Gdk.ModifierType.CONTROL_MASK)
         alt = bool(state & Gdk.ModifierType.ALT_MASK)
         name = Gdk.keyval_name(keyval) or ""
-        if self.stack.get_visible_child_name() == "settings":
+        if self.stack.get_visible_child_name() in ("settings", "pro"):
             if name == "Escape":
-                self.stack.set_visible_child_name("main")
-                self.search.grab_focus()
+                self.close_upgrade() if self.stack.get_visible_child_name() == "pro" else self.stack.set_visible_child_name("main")
+                if self.stack.get_visible_child_name() == "main":
+                    self.search.grab_focus()
                 return True
             return False
         if name == "Down":
@@ -634,7 +669,7 @@ class App(Gtk.Application):
             return False
         r = self.shell.bubble_rect() or (0, 0, 0, 0)
         a = self.shell.work_area() or (0, 0, 1920, 1080)
-        w, h = 420, 470
+        w, h = 400, 410
         bx, by, bw, bh = r
         right, bottom = bx + bw / 2 > a[0] + a[2] / 2, by + bh / 2 > a[1] + a[3] / 2
         x = bx + bw - w - 9 if right else bx + 9
@@ -730,7 +765,7 @@ class App(Gtk.Application):
         self.settings_box.append(l)
         return l
 
-    def switch_row(self, title, detail, active, on_set):
+    def switch_row(self, title, detail, active, on_set, extra=None):
         row = Gtk.Box(spacing=10, margin_top=5, margin_bottom=5)
         text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True)
         t = Gtk.Label(label=title, xalign=0)
@@ -742,6 +777,8 @@ class App(Gtk.Application):
             sub.add_css_class("sub")
             text.append(sub)
         row.append(text)
+        if extra is not None:
+            row.append(extra)
         sw = Gtk.Switch(active=active, valign=Gtk.Align.CENTER)
         sw.connect("notify::active", lambda s, _p: on_set(s.get_active()))
         row.append(sw)
@@ -758,6 +795,7 @@ class App(Gtk.Application):
         box = self.settings_box
         while box.get_first_child():
             box.remove(box.get_first_child())
+        self.pro_settings()
         self.section("Save to history")
         for key, title, _sql in Prefs.CATEGORIES:
             if key in ("screenshots", "downloads", "iphone"):
@@ -773,7 +811,7 @@ class App(Gtk.Application):
                         lambda on: Prefs.set("autoPaste", on))
         if not self.shell.version():
             self.note("Log out and back in once so GNOME loads ClipBubble's helper: it watches copies, shows the "
-                      "bubble and pastes. Copies from your other machines already land on this clipboard.")
+                      "tile and pastes. Copies from your other machines already land on this clipboard.")
 
         self.section("Sync over SSH")
         self.note("Copy on one machine, paste on another, using your SSH config and keys.")
@@ -792,12 +830,20 @@ class App(Gtk.Application):
             self.note("To link another computer, run clipbubble --link ADDRESS CODE with what its Link iPhone… shows. "
                       "Hosts in ~/.ssh/config show up here too.")
         for h in hosts:
-            self.host_labels[h] = self.switch_row(names.get(h, h), "", h in enabled, lambda on, h=h: self.set_host(h, on))
+            unlink = None
+            if h in names:
+                unlink = Gtk.Button(label="Unlink", valign=Gtk.Align.CENTER)
+                unlink.connect("clicked", lambda _b, h=h: (peers.remove(h), self.set_host(h, False), self.refresh_settings()))
+            self.host_labels[h] = self.switch_row(names.get(h, h), "", h in enabled, lambda on, h=h: self.set_host(h, on),
+                                                  extra=unlink)
+        if not pro.may_link_another():
+            self.note("Free ClipBubble links one device. To link a different one, unlink this one first, or get Pro "
+                      "to link them all.")
         self.switch_row("Pause sync", None, bool(Prefs.get("sync.paused")), self.set_paused)
         self.linked_label = self.note("")
         self.refresh_hosts()
 
-        self.section("Mascot")
+        self.section("Tile artwork")
         self.pets = Gtk.FlowBox(min_children_per_line=7, max_children_per_line=7, homogeneous=True,
                                 selection_mode=Gtk.SelectionMode.NONE, column_spacing=6, row_spacing=6, margin_top=4)
         self.settings_box.append(self.pets)
@@ -825,6 +871,280 @@ class App(Gtk.Application):
         actions.append(quit_)
         self.settings_box.append(actions)
 
+    # ClipBubble Pro
+
+    def pro_changed(self):
+        """Pro turned on or off: every list reaches a different distance back."""
+        self.reload()
+        self.push_peek()
+        if self.stack.get_visible_child_name() == "settings":
+            self.refresh_settings()
+        if self.stack.get_visible_child_name() == "pro":
+            self.fill_upgrade()
+        return False
+
+    def locked_row(self):
+        """At the end of the list on free: how much more Pro would show."""
+        b = Gtk.Button(visible=False)
+        b.add_css_class("flat")
+        b.add_css_class("locked")
+        row = Gtk.Box(spacing=10)
+        tile = Gtk.Image.new_from_icon_name("changes-prevent-symbolic")
+        tile.add_css_class("lock-tile")
+        row.append(tile)
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True, valign=Gtk.Align.CENTER)
+        self.locked_label = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END)
+        self.locked_label.add_css_class("title")
+        text.append(self.locked_label)
+        sub = Gtk.Label(label="Free shows the last 24 hours. Nothing older is deleted.", xalign=0,
+                        ellipsize=Pango.EllipsizeMode.END)
+        sub.add_css_class("sub")
+        text.append(sub)
+        row.append(text)
+        unlock = Gtk.Label(label="Unlock", valign=Gtk.Align.CENTER)
+        unlock.add_css_class("unlock")
+        row.append(unlock)
+        b.set_child(row)
+        b.connect("clicked", lambda _b: self.show_upgrade("history"))
+        return b
+
+    def show_upgrade(self, reason="settings"):
+        """The upgrade page, in the panel like Settings. Esc or back returns to where it opened from."""
+        self.upgrade_reason = reason
+        self.upgrade_back = self.stack.get_visible_child_name() if self.stack.get_visible_child_name() != "pro" else "main"
+        self.fill_upgrade()
+        self.stack.set_visible_child_name("pro")
+        if not self.win.get_visible():
+            self.show_panel()
+            self.stack.set_visible_child_name("pro")
+        return False
+
+    def close_upgrade(self):
+        back = getattr(self, "upgrade_back", "main")
+        if back == "settings":
+            self.refresh_settings()
+        self.stack.set_visible_child_name(back)
+        if back == "main":
+            self.search.grab_focus()
+
+    def build_upgrade(self):
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        head = Gtk.Box(spacing=8, margin_start=10, margin_end=16, margin_top=8, margin_bottom=8)
+        back = Gtk.Button(icon_name="go-previous-symbolic")
+        back.add_css_class("flat")
+        back.connect("clicked", lambda _b: self.close_upgrade())
+        head.append(back)
+        t = Gtk.Label(label="ClipBubble Pro", hexpand=True, xalign=0)
+        t.add_css_class("title")
+        head.append(t)
+        esc = Gtk.Label(label="esc")
+        esc.add_css_class("dim")
+        head.append(esc)
+        outer.append(head)
+        outer.append(self.sep())
+        self.upgrade_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_start=16, margin_end=16,
+                                   margin_top=12, margin_bottom=16)
+        outer.append(Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER, child=self.upgrade_box))
+        return outer
+
+    def fill_upgrade(self):
+        box = self.upgrade_box
+        while box.get_first_child():
+            box.remove(box.get_first_child())
+        p = pro.shared()
+        reason = getattr(self, "upgrade_reason", "settings")
+        hero = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        hero.add_css_class("pro-hero")
+        name = Gtk.Box(spacing=8)
+        title = Gtk.Label(label="ClipBubble", xalign=0)
+        title.add_css_class("pro-title")
+        name.append(title)
+        badge = Gtk.Label(label="PRO", valign=Gtk.Align.CENTER)
+        badge.add_css_class("pro-badge")
+        name.append(badge)
+        hero.append(name)
+        headline = ("You have Pro. Thank you for supporting ClipBubble!" if p.is_pro else
+                    {"devices": "Free ClipBubble links one device. Pro links all of them.",
+                     "history": "Search seven days of history on this computer."}.get(
+                        reason, "Seven days of history and unlimited linked devices."))
+        h = Gtk.Label(label=headline, xalign=0, wrap=True)
+        h.add_css_class("pro-headline")
+        hero.append(h)
+        box.append(hero)
+        for icon, head, detail in (
+                ("computer-symbolic", "Every device you use",
+                 "Link as many Linux computers, Macs, Windows PCs and iPhones as you like. Free links one."),
+                ("document-open-recent-symbolic", "Your whole week",
+                 "The history and search show all 7 days ClipBubble keeps. Free shows the last 24 hours."),
+                ("emblem-favorite-symbolic", "Pay once, keep it",
+                 "One key works on all your computers. The iPhone app is free.")):
+            row = Gtk.Box(spacing=10)
+            row.add_css_class("pro-feature")
+            img = Gtk.Image.new_from_icon_name(icon)
+            img.add_css_class("pro-icon")
+            img.set_valign(Gtk.Align.START)
+            row.append(img)
+            text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True)
+            t = Gtk.Label(label=head, xalign=0)
+            t.add_css_class("title")
+            text.append(t)
+            d = Gtk.Label(label=detail, xalign=0, wrap=True)
+            d.add_css_class("sub")
+            text.append(d)
+            row.append(text)
+            box.append(row)
+        if reason == "devices" and not p.is_pro:
+            n = Gtk.Label(label="Or unlink the device you have in Settings, then link a different one for free.", wrap=True)
+            n.add_css_class("dim")
+            box.append(n)
+        if p.is_pro:
+            done = Gtk.Button(label="Done", margin_top=6)
+            done.add_css_class("pro-buy")
+            done.connect("clicked", lambda _b: self.close_upgrade())
+            box.append(done)
+            return
+        buy = Gtk.Button(label=f"Buy Pro · {pro.PRICE} once", margin_top=6)
+        buy.add_css_class("pro-buy")
+        buy.connect("clicked", lambda _b: self.open_checkout())
+        box.append(buy)
+        once = Gtk.Label(label="One-time purchase. Your license key arrives by email.")
+        once.add_css_class("dim")
+        box.append(once)
+        self.key_entry(box)
+
+    def open_checkout(self):
+        try:
+            Gio.AppInfo.launch_default_for_uri(pro.CHECKOUT_URL, None)
+        except GLib.Error as e:
+            log(f"checkout: {e}")
+
+    def key_entry(self, box):
+        """The license key field and its Activate button, with a line for what happened."""
+        row = Gtk.Box(spacing=6, margin_top=4)
+        entry = Gtk.Entry(placeholder_text="License key", visibility=False, hexpand=True)
+        entry.add_css_class("mono")
+        button = Gtk.Button(label="Activate")
+        row.append(entry)
+        row.append(button)
+        box.append(row)
+        note = Gtk.Label(label=getattr(self, "pro_note", "") or "", xalign=0, wrap=True)
+        note.add_css_class("sub")
+        box.append(note)
+
+        def go(*_):
+            if not button.get_sensitive():
+                return
+            typed = entry.get_text()
+            button.set_sensitive(False)
+            button.set_label("Activating…")
+            self.in_background(lambda: pro.shared().activate(typed), done)
+
+        def done(result):
+            ok, message = result
+            if ok:
+                entry.set_text("")
+            self.pro_note = message
+            button.set_sensitive(True)
+            button.set_label("Activate")
+            note.set_label(message)
+        button.connect("clicked", go)
+        entry.connect("activate", go)
+
+    def in_background(self, work, done):
+        """Network calls run off the UI thread; `done` gets the result back on it."""
+        import threading
+
+        def run():
+            result = work()
+            GLib.idle_add(lambda: done(result) or False)
+        threading.Thread(target=run, daemon=True, name="clipbubble-license-ui").start()
+
+    def pro_settings(self):
+        p = pro.shared()
+        self.section("ClipBubble Pro")
+        row = Gtk.Box(spacing=10, margin_top=5, margin_bottom=5)
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True)
+        t = Gtk.Label(label="Status", xalign=0)
+        t.add_css_class("title")
+        text.append(t)
+        detail = ("7 days of history and unlimited linked devices." if p.is_pro else
+                  "24 hours of history and one linked device. Pro unlocks seven days and unlimited devices.")
+        d = Gtk.Label(label=detail, xalign=0, wrap=True)
+        d.add_css_class("sub")
+        text.append(d)
+        row.append(text)
+        badge = Gtk.Label(label=p.status_text(), valign=Gtk.Align.CENTER)
+        badge.add_css_class("pro-badge" if p.is_pro else "key")
+        row.append(badge)
+        self.settings_box.append(row)
+        if not p.is_pro:
+            buttons = Gtk.Box(spacing=8, margin_top=2)
+            buy = Gtk.Button(label=f"Buy Pro · {pro.PRICE} once")
+            buy.add_css_class("pro-buy")
+            buy.connect("clicked", lambda _b: self.open_checkout())
+            buttons.append(buy)
+            more = Gtk.Button(label="What's included")
+            more.connect("clicked", lambda _b: self.show_upgrade("settings"))
+            buttons.append(more)
+            self.settings_box.append(buttons)
+        key = p.record.get("key")
+        if not p.is_pro:
+            self.note("Activate with the license key from your receipt. One key works on all your computers.")
+            self.key_entry(self.settings_box)
+        if key:
+            shown = "License ••••" + key[-4:] if len(key) > 4 else "License"
+            line = ("Active on this computer." if p.record.get("valid") else
+                    "This key was turned off, so this computer is on free. Check again, or contact support.")
+            self.switch_row_less(shown, line)
+            actions = Gtk.Box(spacing=8)
+            note = Gtk.Label(label=getattr(self, "pro_note", "") or "", xalign=0, wrap=True)
+            note.add_css_class("sub")
+            check = Gtk.Button(label="Check again")
+            deactivate = Gtk.Button(label="Deactivate on this computer")
+
+            def said(message):
+                self.pro_note = message if isinstance(message, str) else message[1]
+                note.set_label(self.pro_note)
+                check.set_sensitive(True)
+                deactivate.set_sensitive(True)
+                self.refresh_settings()
+
+            def run(work):
+                check.set_sensitive(False)
+                deactivate.set_sensitive(False)
+                self.in_background(work, said)
+            check.connect("clicked", lambda _b: run(p.recheck))
+            deactivate.connect("clicked", lambda _b: self.confirm_deactivate(lambda: run(p.deactivate)))
+            actions.append(check)
+            actions.append(deactivate)
+            self.settings_box.append(actions)
+            self.settings_box.append(note)
+        self.note(f"One key works on all your computers. "
+                  "ClipBubble checks it once a day, and never turns Pro off just because you're offline.")
+
+    def switch_row_less(self, title, detail):
+        row = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, margin_top=5, margin_bottom=5)
+        t = Gtk.Label(label=title, xalign=0)
+        t.add_css_class("title")
+        row.append(t)
+        d = Gtk.Label(label=detail, xalign=0, wrap=True)
+        d.add_css_class("sub")
+        row.append(d)
+        self.settings_box.append(row)
+
+    def confirm_deactivate(self, go):
+        d = Gtk.AlertDialog(message="Deactivate Pro on this computer?",
+                            detail="This computer goes back to free, and the key can be used on another one.",
+                            buttons=["Cancel", "Deactivate"], cancel_button=0, default_button=0)
+
+        def done(dlg, res):
+            try:
+                if dlg.choose_finish(res) == 1:
+                    go()
+            except GLib.Error:
+                pass
+        d.choose(self.win, None, done)
+
     def start_pairing(self, _b):
         if getattr(self, "pairing", None):
             self.pairing.stop()
@@ -834,13 +1154,21 @@ class App(Gtk.Application):
                                      "On Ubuntu or Debian: sudo apt install openssh-server")
         else:
             self.pairing = pairing.Server(self.engine.name, lambda name: GLib.idle_add(self.pairing_done, name),
-                                          lambda: GLib.idle_add(self.pairing_done, None))
+                                          lambda: GLib.idle_add(self.pairing_done, None),
+                                          on_limit=lambda: GLib.idle_add(self.pairing_limited))
             hint = pairing.firewall_hint()
             self.pair_state = (self.pairing.link(), "Scan with the iPhone's Camera, or in ClipBubble on the iPhone. "
                                                     "It needs the same Wi-Fi as this computer." + (f" {hint}." if hint else "") +
                                f"\n\nLinking another computer instead? In its Add a computer…, enter "
                                f"{self.pairing.typed_address()} and the code {peers.display_code(self.pairing.short_code)}.")
         self.show_pairing()
+
+    def pairing_limited(self):
+        self.pair_state = (self.pair_state[0], "Free ClipBubble links one device, so that one wasn't added. Unlink the "
+                                               "one you have, or get ClipBubble Pro.")
+        self.show_pairing()
+        self.show_upgrade("devices")
+        return False
 
     def pairing_done(self, name):
         self.pairing = None
@@ -891,6 +1219,11 @@ class App(Gtk.Application):
         return False
 
     def set_host(self, h, on):
+        # A host from ~/.ssh/config counts as a linked device once it's on. Computers already linked don't change.
+        if on and not peers.peer(h) and not pro.may_link("ssh:" + h):
+            GLib.idle_add(self.refresh_settings)
+            self.show_upgrade("devices")
+            return
         hosts = [x for x in Prefs.get("sync.hosts", []) if x != h] + ([h] if on else [])
         Prefs.set("sync.hosts", hosts)
         self.engine.post(self.engine.reconcile_links)
@@ -921,7 +1254,7 @@ class App(Gtk.Application):
                 pic.add_css_class("emoji")
             pic.set_size_request(30, 30)
             b = Gtk.Button(child=pic, tooltip_text=m["name"], halign=Gtk.Align.CENTER)
-            b.add_css_class("pet")
+            b.add_css_class("artwork")
             if m["id"] == current:
                 b.add_css_class("on")
             b.connect("clicked", lambda _b, mid=m["id"]: (mascots.set_active(mid), self.fill_pets(), self.push_bubble()))
@@ -936,9 +1269,8 @@ class App(Gtk.Application):
                   f"- Codex: codex mcp add clipbubble -- \"{binary}\" --mcp\n"
                   f"- Cursor, Claude Desktop, Windsurf or anything with a JSON MCP config: add\n"
                   f"  \"clipbubble\": {{ \"command\": \"{binary}\", \"args\": [\"--mcp\"] }} under \"mcpServers\"\n\n"
-                  f"Then check it works by calling clipboard_history with limit 3 (restart or reload MCP servers first if "
-                  f"you need to), and tell me what you found. Tools: clipboard_history, clipboard_get, clipboard_set, "
-                  f"mascot_list, mascot_set, mascot_add, mascot_remove.")
+                  "Verify the registration by listing the available tool names. Reload MCP servers if needed. "
+                  "Leave my clipboard and history untouched during setup.")
         # Marked as ours, so the prompt itself doesn't land in history.
         self.shell.set("text/plain;charset=utf-8", prompt.encode())
         button.set_label("Copied! Paste it into your agent")
@@ -970,14 +1302,14 @@ class ClipRow(Gtk.ListBoxRow):
         self.app, self.clip = app, clip
         box = Gtk.Box(spacing=10)
         box.append(self.tile())
-        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True, valign=Gtk.Align.CENTER)
-        title = Gtk.Label(label=app.title_of(clip) or " ", xalign=0, ellipsize=Pango.EllipsizeMode.END, max_width_chars=40)
+        title = Gtk.Label(label=app.title_of(clip) or " ", xalign=0, hexpand=True,
+                          ellipsize=Pango.EllipsizeMode.END, max_width_chars=40)
         title.add_css_class("title")
-        self.sub = Gtk.Label(label=app.subtitle_of(clip), xalign=0, ellipsize=Pango.EllipsizeMode.END, max_width_chars=48)
+        box.append(title)
+        self.sub = Gtk.Label(xalign=1, ellipsize=Pango.EllipsizeMode.END, max_width_chars=12)
         self.sub.add_css_class("sub")
-        text.append(title)
-        text.append(self.sub)
-        box.append(text)
+        box.append(self.sub)
+        box.append(Gtk.Label(label=ago(clip.created), css_classes=["dim"]))
         self.side = Gtk.Box(spacing=6, valign=Gtk.Align.CENTER)
         box.append(self.side)
         if index < 9:
@@ -996,7 +1328,7 @@ class ClipRow(Gtk.ListBoxRow):
 
     def tile(self):
         c = self.clip
-        size = 34
+        size = 22
         if c.image_path and not c.remote and os.path.exists(c.image_path):
             tex = thumb(c.image_path, 72)
             if tex:
@@ -1013,7 +1345,7 @@ class ClipRow(Gtk.ListBoxRow):
             img = Gtk.Image.new_from_icon_name("web-browser-symbolic")
         else:
             img = Gtk.Image.new_from_icon_name("text-x-generic-symbolic")
-        img.set_pixel_size(22)
+        img.set_pixel_size(15)
         frame = Gtk.Box(hexpand=False, valign=Gtk.Align.CENTER, width_request=size, height_request=size)
         img.set_hexpand(True)
         frame.append(img)
@@ -1023,7 +1355,9 @@ class ClipRow(Gtk.ListBoxRow):
     def update_transfer(self, t):
         while self.side.get_first_child():
             self.side.remove(self.side.get_first_child())
-        self.sub.set_label(self.app.subtitle_of(self.clip))
+        self.set_tooltip_text(self.app.subtitle_of(self.clip))
+        self.sub.set_label(getattr(self.app, "devices", {}).get(self.clip.origin, "Other device") if self.clip.origin else self.clip.source)
+        self.sub.set_visible(not self.clip.remote and not t and bool(self.sub.get_label()))
         if t:
             bar = Gtk.ProgressBar(fraction=t.fraction, valign=Gtk.Align.CENTER, width_request=44)
             self.side.append(bar)

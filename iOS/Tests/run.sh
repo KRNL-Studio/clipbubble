@@ -8,8 +8,10 @@ if grep -nEi '(IntentDescription|LocalizedStringResource|phrases:).*(iphone|ipad
 fi
 package="$root/iOS/.build/wave3-host"
 mkdir -p "$package/Sources"
+# Do not let retired files from an earlier test run stay in the generated target.
+rm -f "$package/Sources/"*.swift(N)
 cp "$root/iOS/Tests/"*.swift "$package/Sources/"
-cp "$root/iOS/Shared/"{SSH,SSHChannelTransport,Pair,LinkTrouble,ShareOutbox,ShareSync,Courier,Tier}.swift "$package/Sources/"
+cp "$root/iOS/Shared/"{SSH,SSHChannelTransport,Pair,LinkTrouble,ShareOutbox,ShareSync,Courier}.swift "$package/Sources/"
 cp "$root/Sources/"{DirectPeers,Link,Store,Sync}.swift "$package/Sources/"
 # Keep dependency revisions aligned with the generated iOS project when available.
 resolved="$root/iOS/ClipBubble.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"

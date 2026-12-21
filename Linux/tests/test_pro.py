@@ -139,6 +139,9 @@ class Direct(unittest.TestCase):
         with self.assertRaisesRegex(direct.DirectError, "Server already has a linked device"):
             self.client.pair_qr(url)
         self.assertEqual(self.b_peers.all(), [])
+        deadline = time.monotonic() + 5  # The server says so on its own thread, right after it answers.
+        while not self.limited and time.monotonic() < deadline:
+            time.sleep(0.01)
         self.assertEqual(self.limited, ["Client"])
 
         direct.may_link = None

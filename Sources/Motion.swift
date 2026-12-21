@@ -23,7 +23,8 @@ enum Motion {
     }
 
     /// Ease to the target without scaling past it, even when interrupted.
-    static func reveal(_ view: NSView, to target: CATransform3D, from start: CATransform3D? = nil) {
+    static func reveal(_ view: NSView, to target: CATransform3D, from start: CATransform3D? = nil,
+                       duration: TimeInterval = 0.16) {
         view.wantsLayer = true
         guard let layer = view.layer else { return }
         let from = start ?? layer.presentation()?.transform ?? layer.transform
@@ -33,12 +34,23 @@ enum Motion {
         CATransaction.commit()
         guard !CATransform3DEqualToTransform(from, target) else { return }
         let a = CABasicAnimation(keyPath: "transform")
-        a.duration = reduced ? 0 : 0.16
+        a.duration = reduced ? 0 : duration
         a.timingFunction = CAMediaTimingFunction(controlPoints: 0.25, 0.72, 0.32, 1)
         a.fromValue = from
         a.toValue = target
         a.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
         layer.add(a, forKey: "motion")
+    }
+
+    /// Recent and Quick Search should already be readable when ordered in.
+    /// A slight lift at the near edge is independent of window opacity and hit testing.
+    static func presentMenu(_ window: FloatingPanel, anchor: CGPoint) {
+        let resuming = window.isVisible
+        settle(window)
+        window.alphaValue = 1
+        guard !resuming, !reduced, let view = window.contentView, let layer = view.layer else { return }
+        let start = transform(layer, scale: 0.988, anchor: anchor)
+        reveal(view, to: CATransform3DIdentity, from: start, duration: 0.085)
     }
 
     /// A window's content grows out of `anchor` while the window fades in. With no `scale` it carries on from

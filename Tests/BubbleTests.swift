@@ -115,7 +115,8 @@ func bubbleTests() {
     check(!small.contains(CGPoint(x: 75, y: 43)), "the gap between the tip and the bend stays open")
     check(!PressArtwork.screen.isEmpty && PressArtwork.artwork(pixels: 80) == PressArtwork.screen,
           "the Retina bubble uses the screen print")
-    check(PanelMetrics.panel == NSSize(width: 400, height: 384), "nine rows plus a compact toolbar and even margins")
+    check(PanelMetrics.search == 48 && PanelMetrics.utility == 32, "the search controls and tabs have separate breathing room")
+    check(PanelMetrics.panel == NSSize(width: 400, height: 400), "Quick Search fits nine rows below the header and tabs")
     check(PanelMetrics.tile == 40 && PanelMetrics.target == 64 && PanelMetrics.tileInset == 12, "compact tile retains the full pointer target")
     func display(_ file: String, from source: String = "Screenshot") -> String {
         Clip(id: 1, kind: "file", text: "/Desktop/" + file, file: nil, source: source, created: Date()).quickTitle
@@ -137,6 +138,8 @@ func bubbleTests() {
     defer { r.close() }
     let bubble = r.bubble
     r.db.deleteAll()
+
+    hoverMenuTests(r)
 
     // Off for existing users: nothing about the bubble changes.
     check(!r.model.hideBubble, "hide is off by default")
@@ -311,6 +314,83 @@ func bubbleTests() {
     screenshotTests(r)
     pickTests(r)
     check(!strayed, "no window reached a real display, and the app never took focus")
+}
+
+/// Check delivery relative to the run loop rather than a wall-clock budget on a busy Mac.
+private func hoverMenuTests(_ r: Rig) {
+    guard let peek = r.windows.first(where: { $0.frame.width == PanelMetrics.peekWidth }) else {
+        check(false, "Recent has its own panel")
+        return
+    }
+    let preview = r.model.previewOnHover
+    let now = Date()
+    defer {
+        r.view.onHover(false)
+        r.model.previewOnHover = preview
+        r.db.deleteAll()
+        r.model.reloadRecent()
+    }
+
+    let address = "https://www.example.com/studio/collection?q=one%20two#event"
+    let link = Clip(id: 9, kind: "text", text: address, file: nil, source: "Safari", created: now)
+    check(link.rowLink?.host == "example.com" && link.rowLink?.path == "/studio/collection?q=one%20two#event",
+          "a short site name and the complete path are separate labels")
+    check(link.text == address && link.clipboardTitle == String(address.dropFirst(8)), "display changes leave the payload and full title alone")
+    func clip(_ text: String) -> Clip { Clip(id: 10, kind: "text", text: text, file: nil, source: "", created: now) }
+    check(clip("https://notes.test/").rowLink?.path == "", "root links don't need a trailing slash")
+    check(clip("words https://notes.test").rowLink == nil && clip("https://").rowLink == nil, "a sentence or empty authority isn't a domain label")
+    check(clip(" \n  \n  First line   \n More text").quickTitle == "First line", "text previews still select the first useful line")
+
+    for (i, text) in [address, "Studio", "Meet at ten"].enumerated() {
+        r.db.insertIfMissing(kind: "text", text: text, source: "Notes", hash: "t:" + sha(text),
+                             created: now.addingTimeInterval(-Double(i + 1)))
+    }
+    r.d.clipboardChanged(copied: false)
+    r.model.previewOnHover = true
+    let searchOpens = r.model.shown
+    var firstTurn: Bool?
+    r.view.onHover(true)
+    DispatchQueue.main.async { firstTurn = peek.isVisible && peek.alphaValue == 1 }
+    check(until { firstTurn != nil } && firstTurn == true, "Recent is opaque on the next main queue turn")
+    check(peek.frame.size == PanelMetrics.peekSize(rows: 3) && r.model.recent.first?.text == address, "Recent opens at its final height with fresh clips")
+    check(r.model.shown == searchOpens && !r.panel.isVisible, "Recent never refocuses Quick Search")
+    r.view.onHover(false)
+    r.model.hoverRecent(true)
+    pump(0.32)
+    check(peek.isVisible, "crossing the gap into Recent cancels dismissal")
+    r.model.clipDragChanged(true)
+    r.model.hoverRecent(false)
+    pump(0.32)
+    check(peek.isVisible, "the drag source survives leaving the menu")
+    r.model.clipDragChanged(false)
+    check(until { !peek.isVisible }, "an outside drop releases Recent")
+
+    r.view.onHover(true)
+    check(until { peek.isVisible }, "Recent opens again")
+    r.view.onHover(false)
+    pump(0.18)
+    r.view.onHover(true)
+    pump(0.16)
+    check(peek.isVisible && peek.alphaValue == 1, "reentry wins over a pending fade")
+    r.model.previewOnHover = false
+    check(!peek.isVisible, "disabling previews immediately hides exposed rows")
+    r.view.onHover(false)
+    r.model.previewOnHover = true
+    r.model.query = "Studio"
+    r.model.filter = "text"
+    r.view.onHover(true)
+    r.view.onClick()
+    pump(0.06)
+    check(!peek.isVisible && r.panel.isVisible && r.panel.alphaValue == 1, "a click supersedes pending hover and opens search fully opaque")
+    check(r.model.query.isEmpty && r.model.filter == "all" && r.model.clips.count == 3, "a fresh search clears both filters and shows all rows")
+    r.view.onHover(false)
+    r.d.toggle()
+    check(until { !r.panel.isVisible }, "search dismisses after an immediate open")
+
+    r.model.expireRecent(now: now.addingTimeInterval(Tier.historyHours() * 3600 - 1.5))
+    check(r.model.recent.count == 1 && r.model.recent.first?.text == address, "the cached list drops expired items even without a new copy")
+    r.model.expireRecent(now: now.addingTimeInterval(Tier.historyHours() * 3600))
+    check(r.model.recent.isEmpty && PanelMetrics.peekSize(rows: 0) == PanelMetrics.peekSize(rows: 1), "expired history leaves one message row")
 }
 
 /// Where the bubble starts: nothing here can show it on a real display, so these run with two.

@@ -15,15 +15,16 @@ final class Model: ObservableObject {
     @Published var recent: [Clip] = []
     /// Kept items older than free ClipBubble shows (see `Tier`).
     @Published var locked = 0
-    @Published var query = "" { didSet { if query != oldValue { reload() } } }
-    @Published var filter = "all" { didSet { if filter != oldValue { reload() } } }
+    private var resettingSearch = false
+    @Published var query = "" { didSet { if !resettingSearch && query != oldValue { reload() } } }
+    @Published var filter = "all" { didSet { if !resettingSearch && filter != oldValue { reload() } } }
     @Published var selection: Int64?
     @Published var previewing = false
     @Published var showingShortcuts = false
     @Published var prefsTick = 0
     @Published var folderAccess: [OnboardingFolder: Bool] = [:]
     @Published var showsScreenshotThumbnail = true
-    @Published var shown = 0          // bumps on every open: refocuses search and refreshes relative times
+    @Published var shown = 0          // Quick Search only. Hovering Recent must not focus or scroll it.
     @Published var pulse = false
     @Published var pulseTicks = 0
 
@@ -34,8 +35,14 @@ final class Model: ObservableObject {
     @Published var bubbleHover = false {
         didSet { if bubbleHover != oldValue { hoverChanged() } }
     }
-    // Only real changes reach hoverChanged: hidePeek clears this, and a repeat would schedule hidePeek again, forever.
-    @Published var peekHover = false { didSet { if peekHover != oldValue { hoverChanged() } } }
+    // Tracking the gap between windows doesn't need to redraw the views.
+    var peekHover = false
+    func hoverRecent(_ inside: Bool) {
+        guard peekHover != inside else { return }
+        peekHover = inside
+        hoverChanged()
+    }
+
     @Published var links: [String: LinkState] = [:]
     @Published var syncPaused = SyncEngine.paused
     @Published var devices: [String: String] = [:]
@@ -117,6 +124,18 @@ final class Model: ObservableObject {
         pickClip(clip, paste, asFile, done)
     }
 
+    /// Clearing both fields on open must only run one search.
+    func openSearch(reset: Bool) {
+        if reset {
+            resettingSearch = true
+            if !query.isEmpty { query = "" }
+            if filter != "all" { filter = "all" }
+            resettingSearch = false
+            selection = nil
+        }
+        reload()
+    }
+
     func reload() {
         let kind = ["text", "image", "file"].contains(filter) ? filter : nil
         let source = ["iphone": "iPhone", "shots": "Screenshot", "downloads": "Downloads"][filter]
@@ -136,9 +155,17 @@ final class Model: ObservableObject {
     }
 
     func reloadRecent() {
-        recent = db.clips(limit: PanelMetrics.recentCount, sinceHours: Tier.sinceHours)
+        let latest = db.clips(limit: PanelMetrics.recentCount, sinceHours: Tier.sinceHours)
+        if recent != latest { recent = latest }
         if recent.contains(where: { !$0.origin.isEmpty }) { refreshDeviceNames() }
         Thumbs.prewarm(recent)
+    }
+
+    /// Capture, sync, imports, edits and preference changes maintain Recent.
+    /// A clip may also age out while the Mac is asleep, without any of those events.
+    func expireRecent(now: Date = Date()) {
+        let cutoff = now.addingTimeInterval(-Tier.historyHours() * 3600)
+        if recent.contains(where: { $0.created < cutoff }) { recent.removeAll { $0.created < cutoff } }
     }
 
     func setPref(_ key: String, _ on: Bool) {
@@ -454,12 +481,18 @@ enum PanelMetrics {
     static let listInset = KRNLTokens.Spacing.xs
     static let row = KRNLTokens.Size.accessoryRow
     static let hit = KRNLTokens.Size.accessoryHit
-    static let search = KRNLTokens.Size.compact
-    static let utility = KRNLTokens.Size.accessoryUtility
+    // The header surrounds a 28 pt control with a full text inset above and below.
+    // Keep those margins independent of the result rows and the generated KRNL tokens.
+    static let search = hit + 2 * KRNLTokens.Spacing.accessoryText
+    static let utility = KRNLTokens.Size.accessoryButton
     static let quickCount = 9
     static let recentCount = 3
     static let panel = NSSize(width: 400, height: search + utility + row * CGFloat(quickCount) + 2 * listInset + inset)
     static let peekWidth: CGFloat = 300
+    static func peekSize(rows: Int) -> NSSize {
+        // The empty message occupies one row. Avoid a SwiftUI measurement during hover.
+        NSSize(width: peekWidth, height: utility + CGFloat(max(1, rows)) * row + listInset * 2 + inset)
+    }
     static let tile: CGFloat = 40
     static let target: CGFloat = 64
     static let tileInset = (target - tile) / 2
@@ -593,6 +626,7 @@ struct FloatingTile: View {
                     warning("exclamationmark").help(issue.title)
                 }
             }
+            .scaleEffect(model.pressed && !Motion.reduced ? 0.95 : 1)
             .animation(Motion.touch, value: model.pressed)
             .animation(Motion.touch, value: model.pulse)
             .animation(Motion.touch, value: model.bubbleHover)
@@ -612,8 +646,21 @@ struct FloatingTile: View {
 
 extension Clip {
     private var firstLine: String {
-        text.prefix(20_000).split(whereSeparator: \.isNewline).first { !$0.allSatisfy(\.isWhitespace) }
-            .map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
+        let line = text.prefix(20_000).drop(while: \.isWhitespace).prefix(200).prefix(while: { !$0.isNewline })
+        return String(line).trimmingCharacters(in: .whitespaces)
+    }
+
+    /// A compact label only. Paste, drag, search and the context menu use the original clip.
+    var rowLink: (host: String, path: String)? {
+        guard kind == "text" else { return nil }
+        let line = firstLine
+        guard isURL(line) else { return nil }
+        let address = line.dropFirst(line.hasPrefix("https://") ? 8 : 7)
+        let authority = address.prefix { !"/?#".contains($0) }
+        guard !authority.isEmpty, !authority.contains("@") else { return nil }
+        let host = authority.hasPrefix("www.") && authority.dropFirst(4).contains(".") ? authority.dropFirst(4) : authority
+        let tail = address.dropFirst(authority.count)
+        return (String(host), tail == "/" ? "" : String(tail))
     }
 
     var clipboardTitle: String {
@@ -623,7 +670,7 @@ extension Clip {
             return "Image  \(Int(s.width))×\(Int(s.height))"
         case "file": return paths.map { ($0 as NSString).lastPathComponent }.joined(separator: ", ")
         default:
-            let t = String(firstLine.prefix(200))
+            let t = firstLine
             return isURL(t) ? t.replacingOccurrences(of: "https://", with: "").replacingOccurrences(of: "http://", with: "") : t
         }
     }
@@ -647,7 +694,7 @@ struct Row: View, Equatable {
     let clip: Clip
     let index: Int          // ⌘1–9 hint for the first nine; pass -1 to hide
     let selected: Bool
-    let tick: Int
+    let age: String
     let transfer: Transfer?
     let polishStatus: OneShotStatus?
     let model: Model        // not observed, so a row redraws only when its own inputs change
@@ -657,7 +704,7 @@ struct Row: View, Equatable {
     @State private var hover = false
 
     static func == (a: Row, b: Row) -> Bool {
-        a.clip == b.clip && a.index == b.index && a.selected == b.selected && a.tick == b.tick
+        a.clip == b.clip && a.index == b.index && a.selected == b.selected && a.age == b.age
             && a.transfer == b.transfer && a.polishStatus == b.polishStatus && a.highlight == b.highlight && a.look == b.look
     }
 
@@ -676,10 +723,18 @@ struct Row: View, Equatable {
         return clip.source
     }
 
-    private var name: some View {
-        Text(verbatim: title)
-            .font(selected ? .label(KRNLTokens.FontSize.accessoryRow) : .read(KRNLTokens.FontSize.accessoryRow))
-            .lineLimit(1).truncationMode(clip.kind == "file" ? .middle : .tail)
+    @ViewBuilder private var name: some View {
+        let size = KRNLTokens.FontSize.accessoryRow
+        if let link = clip.rowLink {
+            // A single line shares one truncation point, even if the host is wider than the row.
+            let host = Text(verbatim: link.host).font(.label(size))
+            let path = Text(verbatim: link.path).font(.read(size)).foregroundColor(secondary)
+            Text("\(host)\(path)").lineLimit(1).truncationMode(.tail)
+        } else {
+            Text(verbatim: title)
+                .font(selected ? .label(size) : .read(size))
+                .lineLimit(1).truncationMode(clip.kind == "file" ? .middle : .tail)
+        }
     }
 
     @ViewBuilder private var content: some View {
@@ -738,28 +793,31 @@ struct Row: View, Equatable {
         } else {
             let editable = clip.polishPath != nil
             let shortcut = !peek && index < PanelMetrics.quickCount
-            HStack(spacing: 4) {
+            HStack(spacing: 6) {
                 if editable && (hover || polishStatus != nil) {
                     imageActions
                 } else {
-                    Text(ago(clip.created)).font(.fact(11)).foregroundStyle(secondary).fixedSize()
+                    Text(age).font(.fact(11)).foregroundStyle(secondary).fixedSize()
                     if shortcut {
                         Text("⌘\(index + 1)").font(.system(size: 11, weight: .medium, design: .monospaced))
-                            .foregroundStyle(secondary).frame(width: 26, height: 20)
+                            .foregroundStyle(selected ? look.selectedText : secondary)
+                            .frame(width: 25, height: 19)
+                            .background(RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .fill((selected ? look.selectedText : look.text).opacity(selected ? 0.14 : 0.055)))
                     }
                 }
             }
-            .frame(width: shortcut || editable ? 60 : 26, alignment: .trailing)
+            .frame(width: shortcut || editable ? 60 : 23, alignment: .trailing)
         }
     }
 
     var body: some View {
-        HStack(spacing: 9) {
-            Tile(clip: clip, compact: true)
+        HStack(spacing: 7) {
+            Tile(clip: clip, compact: true, highlighted: hover || selected)
             content
             trailing
         }
-        .padding(.horizontal, 8).frame(height: PanelMetrics.row)
+        .padding(.horizontal, 6).frame(height: PanelMetrics.row)
         .foregroundStyle(selected ? look.selectedText : look.text)
         .environment(\.colorScheme, selected ? look.selectedScheme : look.scheme)
         .background {
@@ -771,7 +829,7 @@ struct Row: View, Equatable {
                     shape.fill(look.selection)
                 }
             } else if hover {
-                shape.fill(look.text.opacity(0.065))
+                shape.fill(look.text.opacity(look == .dark ? 0.105 : 0.067))
             }
         }
         .contentShape(Rectangle())
@@ -846,7 +904,7 @@ struct Row: View, Equatable {
             if parent.lastPathComponent != clip.source { parts.append(parent.abbreviatingWithTildeInPath) }
         } else if clip.kind == "text" {
             let lines = head.split(whereSeparator: \.isNewline).count
-            if lines > 1 { parts.append(clip.text.count > head.count ? "\(lines)+ lines" : "\(lines) lines") }
+            if lines > 1 { parts.append(head.endIndex < clip.text.endIndex ? "\(lines)+ lines" : "\(lines) lines") }
         }
         return parts.joined(separator: " · ")
     }
@@ -855,7 +913,10 @@ struct Row: View, Equatable {
 struct Tile: View {
     let clip: Clip
     var compact = false
+    var highlighted = false
+    @Environment(\.colorScheme) private var scheme
     private var side: CGFloat { compact ? 22 : KRNLTokens.Size.tile }
+    private var accent: Color { scheme == .dark ? K.coral : K.focus }
 
     var body: some View {
         Group {
@@ -864,27 +925,38 @@ struct Tile: View {
             } else if let p = clip.imagePath {
                 Thumb(path: p, px: 64).id(p)
             } else if let p = clip.paths.first {
-                Image(nsImage: FileIcons.icon(p)).resizable().padding(2)
-            } else if let c = hexColor(clip.text) {
+                // A Finder icon can block on a network volume. Compact rows never
+                // need to resolve the file just to open the menu.
+                if compact { symbol("doc", highlighted ? accent : .primary) }
+                else { Image(nsImage: FileIcons.icon(p)).resizable().padding(2) }
+            } else if let c = swatch {
                 c
-            } else if isURL(clip.text) {
-                symbol("link", Color.primary)
+            } else if clip.rowLink != nil {
+                symbol("link", compact ? accent : .primary)
             } else {
-                symbol("text.alignleft", Color.primary)
+                symbol("text.alignleft", highlighted && compact ? accent : .primary)
             }
         }
         .frame(width: side, height: side)
         .clipShape(RoundedRectangle(cornerRadius: compact ? 5 : 7, style: .continuous))
         .overlay {
-            if !compact || clip.imagePath != nil || hexColor(clip.text) != nil {
+            if !compact || clip.imagePath != nil || swatch != nil {
                 RoundedRectangle(cornerRadius: compact ? 5 : 7, style: .continuous).strokeBorder(Color.primary.opacity(0.1))
             }
         }
     }
 
+    private var swatch: Color? {
+        // Never trim a whole document to decide whether to paint a tiny color chip.
+        guard clip.kind == "text", clip.text.utf8.count <= 64 else { return nil }
+        return hexColor(clip.text)
+    }
+
     private func symbol(_ name: String, _ tint: Color) -> some View {
-        Image(systemName: name).font(.system(size: compact ? 13 : 12, weight: compact ? .regular : .semibold)).foregroundStyle(tint.opacity(0.85))
-            .frame(maxWidth: .infinity, maxHeight: .infinity).background(tint.opacity(compact ? 0 : 0.12))
+        Image(systemName: name).font(.system(size: 12, weight: compact ? .medium : .semibold))
+            .foregroundStyle(tint.opacity(compact ? 0.94 : 0.85))
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(tint.opacity(compact ? (scheme == .dark ? 0.12 : 0.07) : 0.12))
     }
 }
 
@@ -917,7 +989,7 @@ struct PanelView: View {
 
     private var main: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 6) {
+            HStack(spacing: KRNLTokens.Spacing.sm) {
                 Button {
                     if model.previewing { model.previewing = false }
                     else { model.openApp(.history) }
@@ -960,7 +1032,7 @@ struct PanelView: View {
                 .accessibilityLabel("Settings")
                 .help(updateAvailable ? "Settings · Update available" : "Settings")
             }
-            .padding(.horizontal, 9).frame(height: PanelMetrics.search)
+            .padding(.horizontal, KRNLTokens.Spacing.accessoryText).frame(height: PanelMetrics.search)
 
             filters
             ZStack {
@@ -1061,7 +1133,7 @@ struct PanelView: View {
                 ScrollView {
                     LazyVStack(spacing: 0) {
                         ForEach(Array(model.clips.enumerated()), id: \.element.id) { i, c in
-                            Row(clip: c, index: i, selected: c.id == model.selection, tick: model.shown,
+                            Row(clip: c, index: i, selected: c.id == model.selection, age: ago(c.created),
                                 transfer: model.transfers[c.hash], polishStatus: model.polishStatus(for: c), model: model,
                                 highlight: highlight, look: look)
                                 .equatable().id(c.id)
@@ -1221,7 +1293,14 @@ struct PeekView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
+            HStack(spacing: 7) {
+                HStack(spacing: 2) {
+                    ForEach(0..<3) { i in
+                        Capsule().fill(K.attention.opacity(1 - Double(i) * 0.23))
+                            .frame(width: 2.5, height: 10).rotationEffect(.degrees(23))
+                    }
+                }
+                .accessibilityHidden(true)
                 Text("RECENT").font(.fact(11)).tracking(0.7)
                 Spacer()
                 Button { model.openApp(.history) } label: {
@@ -1229,17 +1308,20 @@ struct PeekView: View {
                         Text("History").font(.read(12))
                         Image(systemName: "arrow.up.right").font(.system(size: 10))
                     }
-                    .frame(height: PanelMetrics.hit).contentShape(Rectangle())
-                }.buttonStyle(.plain).foregroundStyle(look.quiet).help("Open history")
+                    .padding(.horizontal, 6).frame(height: PanelMetrics.hit).contentShape(Rectangle())
+                }
+                .buttonStyle(HoverButtonStyle(shape: RoundedRectangle(cornerRadius: 6)))
+                .foregroundStyle(look.quiet).help("Open history")
             }
             .foregroundStyle(look.frameText)
-            .padding(.horizontal, 12).frame(height: PanelMetrics.utility)
+            .padding(.leading, 11).padding(.trailing, 5).frame(height: PanelMetrics.utility)
             VStack(spacing: 0) {
                 if model.recent.isEmpty {
-                    Text("Copy something to see it here.").font(.read(13)).foregroundStyle(look.muted).padding(12)
+                    Text("Copy something to see it here.").font(.read(13)).foregroundStyle(look.muted)
+                        .frame(height: PanelMetrics.row)
                 }
                 ForEach(model.recent) { c in
-                    Row(clip: c, index: -1, selected: false, tick: model.shown, transfer: model.transfers[c.hash],
+                    Row(clip: c, index: -1, selected: false, age: ago(c.created), transfer: model.transfers[c.hash],
                         polishStatus: model.polishStatus(for: c), model: model, look: look)
                         .equatable()
                 }
@@ -1255,7 +1337,7 @@ struct PeekView: View {
         .environment(\.colorScheme, look.frameScheme)
         .overlay(RoundedRectangle(cornerRadius: PanelMetrics.radius, style: .continuous).strokeBorder(look.divider))
         .clipShape(RoundedRectangle(cornerRadius: PanelMetrics.radius, style: .continuous))
-        .onHover { model.peekHover = $0 }
+        .onHover(perform: model.hoverRecent)
     }
 }
 
@@ -1290,7 +1372,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let toast = BubbleToast()
     private var panel: FloatingPanel!
     private var peek: FloatingPanel!
-    private var peekHost: NSView!
     private(set) var appWindow: AppWindow!
     private(set) var shotCard = ShotCard()
     private let oneShot = OneShot()
@@ -1449,14 +1530,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.appearance = nil
         panel.contentView = hosted(PanelView(model: model), size: PanelMetrics.panel, radius: PanelMetrics.radius)
 
-        peek = FloatingPanel(size: NSSize(width: PanelMetrics.peekWidth, height: 100), keyable: false)
+        let initialPeekSize = PanelMetrics.peekSize(rows: model.recent.count)
+        peek = FloatingPanel(size: initialPeekSize, keyable: false)
         peek.appearance = nil
-        peekHost = ClickThroughHostingView(rootView: PeekView(model: model))
-        let peekSurface = panelContainer(frame: NSRect(origin: .zero, size: peek.frame.size), radius: PanelMetrics.radius)
-        peekHost.frame = peekSurface.bounds
-        peekHost.autoresizingMask = [.width, .height]
-        peekSurface.addSubview(peekHost)
-        peek.contentView = peekSurface
+        peek.contentView = hosted(PeekView(model: model), size: initialPeekSize, radius: PanelMetrics.radius)
+        // Realize the offscreen hosting tree before the first pointer entry.
+        peek.contentView?.layoutSubtreeIfNeeded()
 
         model.pickClip = { [weak self] c, paste, asFile, done in
             self?.pick(c, paste: paste, asFile: asFile, done: done)
@@ -1474,7 +1553,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.appWindow.historyChanged()
             if self.peek.isVisible { self.resizePeek() }
         }
-        view.onMenu = { [weak self] in self?.bubbleMenu() ?? NSMenu() }
+        view.onMenu = { [weak self] in
+            self?.hidePeek()
+            return self?.bubbleMenu() ?? NSMenu()
+        }
         model.polish = { [weak self] in self?.polish($0) }
         model.openPolishEditor = { [weak self] in self?.editInPolish($0) }
         PolishWindow.onSaved = { [weak self] in self?.polishedSaved($0) }
@@ -2124,14 +2206,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let resuming = panelHiding && panel.isVisible
         panelHiding = false
         panelGeneration += 1
-        if !resumePanel && !resuming {
-            model.query = ""
-            model.filter = "all"
-            model.selection = nil
-        }
-        resumePanel = false
         if !resuming { model.previewing = false; model.showingShortcuts = false }
-        model.reload()
+        model.openSearch(reset: !resumePanel && !resuming)
+        resumePanel = false
         model.unseen = 0
         let b = bubble.frame
         let area = bubbleDisplay?.visible ?? .zero
@@ -2141,13 +2218,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         x = min(max(x, area.minX + 8), area.maxX - size.width - 8)
         y = min(max(y, area.minY + 8), area.maxY - size.height - 8)
         panel.setFrameOrigin(NSPoint(x: x, y: y))
-        if !resuming { panel.alphaValue = 0 }
         toast.hide(animated: false)
+        panelAnchor = Motion.anchor(facing: b, from: panel.frame)
+        Motion.presentMenu(panel, anchor: panelAnchor)
         panel.makeKeyAndOrderFront(nil)
         model.shown += 1
-        // It grows out of the bubble's corner, so it reads as coming from there.
-        panelAnchor = Motion.anchor(facing: b, from: panel.frame)
-        Motion.appear(panel, anchor: panelAnchor, scale: resuming ? nil : 0.95, fade: 0.12)
         highlightTile(instant: true)
         guard panel.canBecomeKey, clickMonitor == nil else { return }
         clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
@@ -2191,46 +2266,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func updatePeek() {
         peekWork?.cancel()
+        peekWork = nil
         guard !draggingClip else { return }
-        let want = model.previewOnHover && (model.bubbleHover || model.peekHover) && !panelOpen && !shotCard.isVisible && !dragging
-        if want && peek.isVisible && !peekHiding { return }
-        let w = DispatchWorkItem { [weak self] in want ? self?.showPeek() : self?.hidePeek(animated: true) }
-        peekWork = w
-        DispatchQueue.main.asyncAfter(deadline: .now() + (want ? 0.3 : 0.2), execute: w)
-        if want { highlightTile() } else { restBubble() }
+        guard model.previewOnHover, !panelOpen, !shotCard.isVisible, !dragging else {
+            hidePeek()
+            restBubble()
+            return
+        }
+        if model.bubbleHover || model.peekHover {
+            highlightTile(instant: true)
+            guard !peek.isVisible || peekHiding else { return }
+            // Coalesce an enter followed by a click or exit in the same event turn.
+            // No dwell timer on entry. Only leaving needs grace to cross the gap.
+            let work = DispatchWorkItem { [weak self] in self?.showPeek() }
+            peekWork = work
+            DispatchQueue.main.async(execute: work)
+        } else if peek.isVisible {
+            let work = DispatchWorkItem { [weak self] in self?.hidePeek(animated: true) }
+            peekWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: work)
+        } else {
+            restBubble()
+        }
     }
 
     private func resizePeek() {
-        let size = peekHost.fittingSize
+        let size = PanelMetrics.peekSize(rows: model.recent.count)
         let b = bubble.frame
         let area = bubbleDisplay?.visible ?? .zero
         var x = b.midX > area.midX ? b.minX + PanelMetrics.tileInset - size.width - PanelMetrics.gap : b.maxX - PanelMetrics.tileInset + PanelMetrics.gap
         var y = b.midY > area.midY ? b.maxY - PanelMetrics.tileInset - size.height : b.minY + PanelMetrics.tileInset
         x = min(max(x, area.minX + 8), area.maxX - size.width - 8)
         y = min(max(y, area.minY + 8), area.maxY - size.height - 8)
-        peek.setFrame(NSRect(x: x, y: y, width: size.width, height: size.height), display: true)
+        let frame = NSRect(x: x, y: y, width: size.width, height: size.height)
+        if peek.frame != frame { peek.setFrame(frame, display: false) }
     }
 
     private func showPeek() {
-        // Re-check at show time: a click may have opened the panel while this was scheduled.
-        guard model.previewOnHover, !peek.isVisible || peekHiding, !panelOpen, !dragging, model.bubbleHover || model.peekHover else { return }
-        // Coming back while it fades out picks up from where the fade got to.
-        let resuming = peek.isVisible
+        guard model.previewOnHover, !peek.isVisible || peekHiding, !panelOpen, !shotCard.isVisible,
+              !dragging, !draggingClip, model.bubbleHover || model.peekHover else { return }
         peekHiding = false
-        model.reloadRecent()
-        model.shown += 1
-        model.unseen = 0
+        model.expireRecent()
+        if model.unseen != 0 { model.unseen = 0 }
         resizePeek()
-        if !resuming { peek.alphaValue = 0 }
         toast.hide(animated: false)
+        Motion.presentMenu(peek, anchor: Motion.anchor(facing: bubble.frame, from: peek.frame))
         peek.orderFrontRegardless()
-        Motion.appear(peek, anchor: Motion.anchor(facing: bubble.frame, from: peek.frame), scale: resuming ? nil : 0.92, fade: 0.12)
     }
 
     /// At once when something else takes over; a short fade when the pointer just wanders off.
     private func hidePeek(animated: Bool = false) {
+        model.peekHover = false
         peekWork?.cancel()
-        if model.peekHover { model.peekHover = false }   // a repeat would still redraw every view of the model
+        peekWork = nil
         guard peek.isVisible else { return }
         guard animated else {
             peekHiding = false
@@ -2241,7 +2329,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         guard !peekHiding else { return }
         peekHiding = true
-        Motion.disappear(peek, anchor: Motion.anchor(facing: bubble.frame, from: peek.frame), scale: 0.96, duration: 0.14) { [weak self] in
+        Motion.disappear(peek, anchor: Motion.anchor(facing: bubble.frame, from: peek.frame), scale: 0.987, duration: 0.085) { [weak self] in
             guard let self, self.peekHiding else { return }
             self.peekHiding = false
             self.peek.orderOut(nil)

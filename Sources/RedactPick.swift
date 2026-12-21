@@ -38,6 +38,42 @@ struct RedactCover: Equatable {
 }
 
 enum RedactPick {
+    // MARK: Highlighter
+
+    /// The corners of what a highlighter dragged from `start` to `end` marks. A swipe that keeps to one line of
+    /// text is as tall as that line, and its ends catch on the edges of words close by. Anywhere else it's at
+    /// least `height` tall, so a level swipe is a band and not a hairline, and a taller drag is the box it draws.
+    static func swipe(from start: CGPoint, to end: CGPoint, elements: [RedactElement], height: CGFloat, in bounds: CGRect) -> [CGPoint] {
+        func aside(_ r: CGRect) -> CGFloat { distance(start.x, r) }
+        let line = elements.lazy.filter { e in
+            // A finger or pointer rides a little above or below the words.
+            let slack = e.rect.height * 0.35, reach = (e.rect.minY - slack)...(e.rect.maxY + slack)
+            return e.kind == .text && reach.contains(start.y) && reach.contains(end.y)
+                && max(start.x, end.x) > e.rect.minX && min(start.x, end.x) < e.rect.maxX
+        }
+        // With columns side by side, the one the swipe began in. With lines close together, the nearest.
+        .min { a, b in
+            let l = aside(a.rect), r = aside(b.rect)
+            return l == r ? abs(a.rect.midY - start.y) < abs(b.rect.midY - start.y) : l < r
+        }
+        var top = min(start.y, end.y), bottom = max(start.y, end.y), from = start.x, to = end.x
+        if let line {
+            let pad = line.rect.height * 0.1, words = line.words.isEmpty ? [line.rect] : line.words
+            (top, bottom) = (line.rect.minY - pad, line.rect.maxY + pad)
+            func caught(_ x: CGFloat, _ edges: [CGFloat]) -> CGFloat {
+                edges.filter { abs($0 - x) < line.rect.height * 0.4 }.min { abs($0 - x) < abs($1 - x) } ?? x
+            }
+            let left = caught(min(from, to), words.map { $0.minX - pad }), right = caught(max(from, to), words.map { $0.maxX + pad })
+            if left < right { (from, to) = from <= to ? (left, right) : (right, left) }
+        } else if bottom - top < height {
+            let middle = (top + bottom) / 2, half = min(height, bounds.height) / 2
+            let y = min(max(middle, bounds.minY + half), bounds.maxY - half)
+            (top, bottom) = (y - half, y + half)
+        }
+        func inside(_ x: CGFloat) -> CGFloat { min(max(x, bounds.minX), bounds.maxX) }
+        return [CGPoint(x: inside(from), y: max(top, bounds.minY)), CGPoint(x: inside(to), y: min(bottom, bounds.maxY))]
+    }
+
     // MARK: Padding
 
     /// How far a cover reaches past what it hides, so the edges of letters don't peek out.

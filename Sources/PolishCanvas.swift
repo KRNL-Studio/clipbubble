@@ -1085,7 +1085,9 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
             m.update(draft.id) { mk in
                 switch mk.kind {
                 case .pen: mk.points.append(p)
-                case .rect, .ellipse, .highlight, .redact, .marker: mk.points = [start, shift ? Mark.square(start, p) : p]
+                case .rect, .ellipse, .highlight, .redact: mk.points = [start, shift ? Mark.square(start, p) : p]
+                // Along a line of text it fits the line. Shift draws exactly the box that's dragged.
+                case .marker: mk.points = shift ? [start, p] : m.swipe(from: start, to: p)
                 // A round glass from the middle out, with Shift for an oval.
                 case .loupe:
                     let r = hypot(p.x - start.x, p.y - start.y), d = shift ? CGSize(width: abs(p.x - start.x), height: abs(p.y - start.y)) : CGSize(width: r, height: r)
@@ -1198,7 +1200,13 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
                 return
             }
             guard var mk = m.mark(id) else { return }
-            let size = mk.kind == .pen ? max(mk.bounds.width, mk.bounds.height) : (mk.isBoxy ? min(mk.rect.width, mk.rect.height) : hypot(mk.b.x - mk.a.x, mk.b.y - mk.a.y))
+            let size: CGFloat
+            switch mk.kind {
+            case .pen: size = max(mk.bounds.width, mk.bounds.height)
+            // As tall as its text, which can be tiny in a big screenshot that's zoomed out.
+            case .marker: size = mk.rect.height * g.layout.scale < 2 ? 0 : mk.rect.width
+            default: size = mk.isBoxy ? min(mk.rect.width, mk.rect.height) : hypot(mk.b.x - mk.a.x, mk.b.y - mk.a.y)
+            }
             if size * g.layout.scale < (mk.kind == .pen ? 2 : 4) {
                 m.doc.marks.removeAll { $0.id == id }
                 m.selection = nil

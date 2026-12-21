@@ -69,6 +69,8 @@ final class PolishModel: ObservableObject {
             } else if tool.kind != nil {
                 selection = nil
                 pane = .markup
+                // A highlighter fits the lines of text it's dragged along.
+                if tool == .marker { loadElements() }
             } else if tool == .crop { pane = .style }
         }
     }
@@ -756,6 +758,11 @@ final class PolishModel: ObservableObject {
 
     /// The redactions on the screenshot, as click to redact sees them.
     var covers: [RedactCover] { doc.marks.filter { $0.kind == .redact }.map { RedactCover(id: $0.id, rect: $0.rect) } }
+
+    /// What a highlighter dragged from `start` to `end` marks, fitted to the line of text it follows.
+    func swipe(from start: CGPoint, to end: CGPoint) -> [CGPoint] {
+        RedactPick.swipe(from: start, to: end, elements: allElements ?? [], height: 16 * unit, in: imageBounds)
+    }
 
     private var imageBounds: CGRect { CGRect(x: 0, y: 0, width: source.width, height: source.height) }
 
@@ -1700,7 +1707,7 @@ enum InspectorHint: CaseIterable, View {
         case .redact: return "Covered pixels are replaced in the exported image, not just hidden."
         case .pick: return PolishModel.pickHint + " Drag across to hide several. Click a cover again to take it off."
         case .spotlight: return "Everything outside the box is dimmed. Draw several to spotlight more than one thing."
-        case .marker: return "Drag across the words. They stay readable on light and dark screenshots."
+        case .marker: return "Drag along the words and it fits their line. Hold Shift to draw your own box."
         case .loupe: return "Click what you want enlarged, or drag out from its middle. Covered areas stay covered in the glass."
         case .measure: return "Shows the distance in the screenshot's own pixels. Hold Shift for straight lines."
         case .tools: return "Press a key to switch tools at any time. ⌥‑click reaches marks stacked underneath."

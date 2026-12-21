@@ -294,7 +294,8 @@ final class PolishSession: ObservableObject {
         cancelInteraction?()
         self.tool = tool
         selection = nil
-        if tool == .pick { loadTapTargets() }
+        // A highlighter fits the lines of text it's dragged along.
+        if tool == .pick || tool == .marker { loadTapTargets() }
     }
 
     func mark(_ kind: Mark.Kind, at point: CGPoint) -> Mark {

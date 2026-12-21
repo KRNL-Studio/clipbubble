@@ -1304,6 +1304,8 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
                 // A round glass from the middle out.
                 let r = point.distance(to: start)
                 result.points = [CGPoint(x: start.x - r, y: start.y - r), CGPoint(x: start.x + r, y: start.y + r)]
+            } else if mark.kind == .marker {
+                result.points = session.swipe(from: start, to: point)
             } else {
                 let snap = snapped(point, from: start, kind: mark.kind, g)
                 if snap.didSnap && !wasShapeSnapped { selectionFeedback.selectionChanged() }

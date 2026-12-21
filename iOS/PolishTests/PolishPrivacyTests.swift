@@ -77,6 +77,30 @@ final class PolishPrivacyTests: XCTestCase {
     }
 
     @MainActor
+    func testAHighlighterFitsTheLineItIsDraggedAlong() throws {
+        let preview = PolishRenderFixtures.source()
+        let input = PolishInput(url: URL(fileURLWithPath: "/screenshot.png"), preview: preview,
+                                originalSize: CGSize(width: preview.width, height: preview.height))
+        let session = PolishSession(input: input, preferences: try isolatedPolishPreferences())
+        func swipe(_ y: CGFloat) -> CGRect {
+            Mark(.marker, session.swipe(from: CGPoint(x: 20, y: y), to: CGPoint(x: 90, y: y))).rect
+        }
+        let band = swipe(60)
+        XCTAssertEqual(band.width, 70, accuracy: 0.001)
+        XCTAssertGreaterThanOrEqual(band.height, 12, "a perfectly level swipe isn't a hairline")
+
+        let line = CGRect(x: 10, y: 50, width: 115, height: 24)
+        session.allTargets = [RedactElement(kind: .text, rect: line)]
+        session.scope = .images
+        for y in [52, 62, 72] as [CGFloat] {
+            let fitted = swipe(y)
+            XCTAssertEqual(fitted.midY, line.midY, accuracy: 0.001)
+            XCTAssertGreaterThan(fitted.height, line.height)
+            XCTAssertEqual(fitted.width, 70, accuracy: 0.001)
+        }
+    }
+
+    @MainActor
     func testOpaqueCoversReplaceTheOriginalPixelsAfterPreviewScaling() throws {
         // Only the private area changes. The full-resolution exports must then be identical.
         var reference = [Mark.Redaction: Data]()

@@ -1612,7 +1612,7 @@ private struct PolishInspector: View {
         } else if kind == .highlight {
             if session.tool == .highlight { tip("light.max", "Drag around an area on the screenshot to spotlight it.") }
         } else if kind == .marker {
-            if session.tool == .marker { tip("highlighter", "Drag across the words. They stay readable on light and dark screenshots.") }
+            if session.tool == .marker { tip("highlighter", "Drag along the words and it fits their line. They stay readable on light and dark screenshots.") }
         } else if kind == .loupe {
             zoomCard
             if session.tool == .loupe {

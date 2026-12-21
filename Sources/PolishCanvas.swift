@@ -7,7 +7,7 @@ import QuartzCore
 // with the same painter the export uses, so nothing shifts between the editor and the copy.
 
 enum PolishTool: String, CaseIterable, Identifiable {
-    case select, crop, arrow, line, rect, ellipse, pen, text, step, measure, highlight, redact, pick
+    case select, crop, arrow, line, rect, ellipse, pen, marker, text, step, measure, loupe, highlight, redact, pick
     var id: String { rawValue }
 
     var title: String {
@@ -23,6 +23,8 @@ enum PolishTool: String, CaseIterable, Identifiable {
         case .step: return "Step"
         case .measure: return "Measure"
         case .highlight: return "Spotlight"
+        case .marker: return "Highlighter"
+        case .loupe: return "Magnifier"
         case .redact: return "Redact"
         case .pick: return "Click to Redact"
         }
@@ -41,6 +43,8 @@ enum PolishTool: String, CaseIterable, Identifiable {
         case .step: return "n"
         case .measure: return "m"
         case .highlight: return "h"
+        case .marker: return "k"
+        case .loupe: return "z"
         case .redact: return "b"
         case .pick: return "x"
         }
@@ -59,6 +63,8 @@ enum PolishTool: String, CaseIterable, Identifiable {
         case .step: return "1.circle"
         case .measure: return "ruler"
         case .highlight: return "light.max"
+        case .marker: return "highlighter"
+        case .loupe: return "plus.magnifyingglass"
         case .redact: return "eye.slash"
         case .pick: return "hand.point.up.left.and.text"
         }
@@ -67,7 +73,7 @@ enum PolishTool: String, CaseIterable, Identifiable {
     var kind: Mark.Kind? { Mark.Kind(rawValue: rawValue) }
 
     /// The toolbar's groups.
-    static let groups: [[PolishTool]] = [[.select, .crop], [.arrow, .line, .rect, .ellipse, .pen], [.text, .step, .measure], [.highlight]]
+    static let groups: [[PolishTool]] = [[.select, .crop], [.arrow, .line, .rect, .ellipse, .pen], [.text, .step, .marker], [.loupe, .highlight, .measure]]
 }
 
 /// Where the picture sits in the view, and how big.
@@ -107,6 +113,7 @@ struct Geometry: Equatable {
         g.layout.image = r(a.layout.image, b.layout.image)
         g.layout.titleBar = l(a.layout.titleBar, b.layout.titleBar)
         g.layout.radius = l(a.layout.radius, b.layout.radius)
+        g.layout.rim = l(a.layout.rim, b.layout.rim)
         // Scale follows the image's width, so marks stay pinned to it while it moves.
         g.layout.scale = g.layout.image.width / max(b.crop.width, 1)
         g.layout.image.size.height = max(1, b.crop.height * g.layout.scale)
@@ -405,9 +412,9 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
             return
         }
         wantedKey = key
-        let gen = generation, doc = m.doc, src = m.source
+        let gen = generation, doc = m.doc, src = m.source, colors = m.pictureColors
         let work = DispatchWorkItem { [weak self] in
-            let img = PolishRenderer.render(doc, source: src, scale: key.scale, marks: false)
+            let img = PolishRenderer.render(doc, source: src, scale: key.scale, marks: false, picture: colors)
             DispatchQueue.main.async {
                 guard let self, gen == self.generation else { return }
                 self.baseWork = nil
@@ -524,7 +531,7 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
         ctx.saveGState()
         ctx.translateBy(x: g.origin.x, y: g.origin.y)
         let L = g.layout
-        ctx.addPath(roundedPath(L.card, L.radius))
+        ctx.addPath(L.outline())
         ctx.clip()
         var doc = m.doc
         doc.crop = g.crop
@@ -546,18 +553,7 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
         ctx.saveGState()
         defer { ctx.restoreGState() }
         ctx.clip(to: canvas)
-        switch style.background {
-        case .none: break
-        case .solid(let c):
-            ctx.setFillColor(c.cg)
-            ctx.fill(canvas)
-        case .gradient(let i):
-            let colors = Gradients.all[min(max(i, 0), Gradients.all.count - 1)].colors.map(\.cg) as CFArray
-            if let gradient = CGGradient(colorsSpace: CGColorSpace(name: CGColorSpace.sRGB), colors: colors, locations: [0, 1]) {
-                ctx.drawLinearGradient(gradient, start: canvas.origin, end: CGPoint(x: canvas.maxX, y: canvas.maxY),
-                                       options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
-            }
-        case .blurred:
+        if !PolishRenderer.paintBackground(style, picture: m.pictureColors, in: canvas, ctx: ctx, quick: true) {
             if let b = blurredBackdrop(m, crop: g.crop) {
                 let k = max(canvas.width / CGFloat(b.width), canvas.height / CGFloat(b.height))
                 let w = CGFloat(b.width) * k, h = CGFloat(b.height) * k
@@ -570,18 +566,25 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
             ctx.setFillColor(gray: 0, alpha: 0.18)
             ctx.fill(canvas)
         }
+        var here = L
+        here.card = card
         if style.shadow > 0, !style.isPlain, style.background != .none {
             // A few soft rings stand in for the real Gaussian shadow, which is too slow to draw every frame.
             let s = style.shadow, d = max(card.width, card.height)
             let spread = d * 0.05 * s, drop = d * 0.012 * s, alpha = 0.25 + 0.3 * s, steps = 12
+            var fallen = here
+            fallen.card = card.offsetBy(dx: 0, dy: drop)
+            ctx.saveGState()
+            if L.rim > 0 { ctx.addRect(canvas); ctx.addPath(here.outline(L.rim)); ctx.clip(using: .evenOdd) }
             for i in 0..<steps {
-                let grow = spread * CGFloat(steps - i) / CGFloat(steps)
-                ctx.addPath(roundedPath(card.offsetBy(dx: 0, dy: drop).insetBy(dx: -grow, dy: -grow), L.radius + grow))
+                ctx.addPath(fallen.outline(L.rim + spread * CGFloat(steps - i) / CGFloat(steps)))
                 ctx.setFillColor(gray: 0, alpha: alpha / CGFloat(steps))
                 ctx.fillPath()
             }
+            ctx.restoreGState()
         }
-        let cardPath = roundedPath(card, L.radius)
+        PolishRenderer.drawRim(style, in: ctx, L: here)
+        let cardPath = here.outline()
         ctx.saveGState()
         ctx.addPath(cardPath)
         ctx.clip()
@@ -599,11 +602,12 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
             ctx.setFillColor(gray: 0, alpha: style.frame == .dark ? 0.6 : 0.08)
             ctx.fill(CGRect(x: bar.minX, y: bar.maxY - 1, width: bar.width, height: 1))
         }
+        if style.inset > 0 { PolishRenderer.fillInset(m.edgeColor(g.crop), in: ctx, L: here) }
         ctx.interpolationQuality = .medium
         PolishRenderer.drawImage(m.preview.cropping(to: previewRect(m, g.crop)) ?? m.preview, in: g.view(g.crop), ctx: ctx)
         ctx.restoreGState()
         if L.titleBar > 0 || L.radius > 0, !style.isPlain {
-            ctx.addPath(roundedPath(card.insetBy(dx: 0.5, dy: 0.5), L.radius))
+            ctx.addPath(PolishRenderer.hairline(here))
             ctx.setStrokeColor(gray: 0, alpha: style.frame == .dark ? 0.5 : 0.12)
             ctx.setLineWidth(1)
             ctx.strokePath()
@@ -613,9 +617,9 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
     private func drawCopyFlash(_ m: PolishModel, _ g: Geometry, _ ctx: CGContext) {
         guard let start = copyFlash else { return }
         let t = CGFloat(min(1, (CACurrentMediaTime() - start) / copyFlashDuration))
-        let card = g.layout.card.offsetBy(dx: g.origin.x, dy: g.origin.y)
         ctx.saveGState()
-        ctx.addPath(roundedPath(card, g.layout.radius))
+        ctx.translateBy(x: g.origin.x, y: g.origin.y)
+        ctx.addPath(g.layout.outline())
         ctx.setFillColor(gray: 1, alpha: 0.42 * (1 - t) * (1 - t))
         ctx.fillPath()
         ctx.restoreGState()
@@ -1081,7 +1085,11 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
             m.update(draft.id) { mk in
                 switch mk.kind {
                 case .pen: mk.points.append(p)
-                case .rect, .ellipse, .highlight, .redact: mk.points = [start, shift ? Mark.square(start, p) : p]
+                case .rect, .ellipse, .highlight, .redact, .marker: mk.points = [start, shift ? Mark.square(start, p) : p]
+                // A round glass from the middle out, with Shift for an oval.
+                case .loupe:
+                    let r = hypot(p.x - start.x, p.y - start.y), d = shift ? CGSize(width: abs(p.x - start.x), height: abs(p.y - start.y)) : CGSize(width: r, height: r)
+                    mk.points = [CGPoint(x: start.x - d.width, y: start.y - d.height), CGPoint(x: start.x + d.width, y: start.y + d.height)]
                 default: mk.points = [start, shift ? Mark.snap45(start, p) : p]
                 }
             }
@@ -1174,9 +1182,21 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
         }
         guard let m = model, let g = shown else { return }
         switch drag {
-        case .create(let draft, _):
+        case .create(let draft, let at):
             let id = draft.id
-            guard let before = creationBefore else { m.selection = nil; return }
+            guard let before = creationBefore else {
+                m.selection = nil
+                // A click is enough for a magnifier: it lands on what was clicked, at a size that's easy to see.
+                if draft.kind == .loupe {
+                    var mk = draft
+                    let r = min(m.unit * 62, min(g.crop.width, g.crop.height) * 0.3)
+                    mk.points = [CGPoint(x: at.x - r, y: at.y - r), CGPoint(x: at.x + r, y: at.y + r)]
+                    m.history.record(m.doc)
+                    m.doc.marks.append(mk)
+                    m.selection = mk.id
+                }
+                return
+            }
             guard var mk = m.mark(id) else { return }
             let size = mk.kind == .pen ? max(mk.bounds.width, mk.bounds.height) : (mk.isBoxy ? min(mk.rect.width, mk.rect.height) : hypot(mk.b.x - mk.a.x, mk.b.y - mk.a.y))
             if size * g.layout.scale < (mk.kind == .pen ? 2 : 4) {
@@ -1370,8 +1390,9 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
             return true
         default: break
         }
-        guard mods.isEmpty, let c = e.charactersIgnoringModifiers?.lowercased().first,
-              let tool = PolishTool.allCases.first(where: { $0.key == c }) else { return false }
+        guard mods.isEmpty, let c = e.charactersIgnoringModifiers?.lowercased().first else { return false }
+        if c == "s", m.tool != .crop, m.canShuffle { m.shuffle(); return true }
+        guard let tool = PolishTool.allCases.first(where: { $0.key == c }) else { return false }
         if tool == .crop && m.tool == .crop { m.finishCrop() } else { m.tool = tool }
         return true
     }

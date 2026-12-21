@@ -25,6 +25,8 @@ private extension RGBA {
 struct Mark: Codable, Equatable, Identifiable {
     enum Kind: String, Codable, CaseIterable {
         case arrow, line, rect, ellipse, text, pen, highlight, step, redact, measure
+        /// A highlighter over the text, and a glass that enlarges what's under it.
+        case marker, loupe
     }
     enum Fill: String, Codable, CaseIterable { case stroke, fill, both }
     enum Redaction: String, Codable, CaseIterable {
@@ -65,6 +67,11 @@ struct Mark: Codable, Equatable, Identifiable {
 
     static let inkColor = RGBA(hex: 0x161614)
     static let paperColor = RGBA(hex: 0xF5F4ED)
+    static let markerColor = markerColors[0]
+    /// Highlighter inks: pale enough to read through on a page, bright enough to glow on a dark screen.
+    static let markerColors = [RGBA(hex: 0xFFE04A), RGBA(hex: 0x9BE86A), RGBA(hex: 0xFF9CC6), RGBA(hex: 0x8CD4FF), RGBA(hex: 0xFFB65E), RGBA(hex: 0xC9A8FF)]
+    /// How much a magnifier can enlarge.
+    static let zoom: ClosedRange<CGFloat> = 1.5...5
 
     var id = UUID()
     var kind: Kind
@@ -75,7 +82,7 @@ struct Mark: Codable, Equatable, Identifiable {
     var width: CGFloat = 6
     var fill: Fill = .stroke
     var text = ""
-    /// Font size for text, diameter for a step.
+    /// Font size for text, diameter for a step, how much a magnifier enlarges.
     var size: CGFloat = 32
     var number = 0
     /// Text sits on a rounded pill of its color.
@@ -105,7 +112,7 @@ struct Mark: Codable, Equatable, Identifiable {
     /// The box between the first two points.
     var rect: CGRect { CGRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(a.x - b.x), height: abs(a.y - b.y)) }
 
-    var isBoxy: Bool { [.rect, .ellipse, .highlight, .redact].contains(kind) }
+    var isBoxy: Bool { [.rect, .ellipse, .highlight, .redact, .marker, .loupe].contains(kind) }
     var isLiney: Bool { [.arrow, .line, .measure].contains(kind) }
 
     // MARK: Geometry
@@ -195,11 +202,11 @@ struct Mark: Codable, Equatable, Identifiable {
             // An empty box is only grabbed by its edge, so you can still click what's inside it.
             let r = rect
             return r.insetBy(dx: -near, dy: -near).contains(p) && !r.insetBy(dx: near, dy: near).contains(p)
-        case .ellipse:
+        case .ellipse, .loupe:
             let r = rect, rx = max(r.width / 2, 1), ry = max(r.height / 2, 1)
             let d = hypot((p.x - r.midX) / rx, (p.y - r.midY) / ry)
             let distance = (d - 1) * min(rx, ry)
-            return fill == .stroke ? abs(distance) <= near : distance <= slop
+            return kind == .ellipse && fill == .stroke ? abs(distance) <= near : distance <= slop
         default: return unrotatedBounds.insetBy(dx: -slop, dy: -slop).contains(p)
         }
     }
@@ -331,8 +338,8 @@ enum MarkPainter {
     /// Draws live marks into a top-down context, with redactions above all the other marks.
     static func draw(_ marks: [Mark], doc: PolishDoc, source: CGImage, layout L: PolishLayout, in ctx: CGContext,
                      originalUnits: CGSize = CGSize(width: 1, height: 1)) {
-        drawAnnotations(marks, crop: doc.crop, layout: L, excluding: [], in: ctx, measurementUnits: originalUnits)
         let masks = redactions(marks, in: doc.crop, source: source, originalUnits: originalUnits)
+        drawAnnotations(marks, crop: doc.crop, layout: L, excluding: [], hiding: masks, source: source, in: ctx, measurementUnits: originalUnits)
         guard !masks.isEmpty else { return }
         let map = { (p: CGPoint) in L.toCanvas(p, crop: doc.crop) }
         ctx.saveGState()
@@ -342,8 +349,9 @@ enum MarkPainter {
     }
 
     /// On export the masks are baked into the source. Leave those pixels untouched by annotations.
+    /// `hidden` is what a magnifier must not show, whether or not it's baked in: it reads `source`, which is the original.
     static func drawAnnotations(_ marks: [Mark], crop: CGRect, layout L: PolishLayout, excluding masks: [Redaction],
-                                in ctx: CGContext, measurementUnits: CGSize = CGSize(width: 1, height: 1)) {
+                                hiding hidden: [Redaction], source: CGImage, in ctx: CGContext, measurementUnits: CGSize = CGSize(width: 1, height: 1)) {
         guard marks.contains(where: { $0.kind != .redact }) else { return }
         let map = { (p: CGPoint) in L.toCanvas(p, crop: crop) }
         ctx.saveGState()
@@ -369,6 +377,8 @@ enum MarkPainter {
         }
         let aspect = L.pixelAspect(crop: crop)
         for m in marks where m.kind != .redact && m.kind != .highlight {
+            if m.kind == .marker { marker(m, source: source, map: map, scale: L.scale, in: ctx); continue }
+            if m.kind == .loupe { loupe(m, source: source, crop: crop, hiding: hidden, map: map, scale: L.scale, in: ctx); continue }
             draw(m, map: map, scale: L.scale, aspect: aspect, measurementUnits: measurementUnits, in: ctx)
         }
     }
@@ -468,8 +478,78 @@ enum MarkPainter {
         case .measure:
             measure(m, map: map, s: s, units: measurementUnits, in: ctx)
 
-        case .redact, .highlight: break
+        case .redact, .highlight, .marker, .loupe: break
         }
+    }
+
+    /// Ink that leaves the text readable: it darkens a light page and glows on a dark one.
+    private static func marker(_ m: Mark, source: CGImage, map: (CGPoint) -> CGPoint, scale: CGFloat, in ctx: CGContext) {
+        let r = rectOnCanvas(m.rect, map)
+        guard r.width > 0, r.height > 0 else { return }
+        let corner = min(r.height * 0.2, r.width / 2, 7 * scale * max(1, m.width / 6)), onLight = isLight(source, in: m.rect)
+        ctx.saveGState()
+        ctx.setBlendMode(onLight ? .multiply : .normal)
+        ctx.setFillColor(m.color.alpha(m.color.a * (onLight ? 0.92 : 0.36)).cg)
+        ctx.addPath(CGPath(roundedRect: r, cornerWidth: corner, cornerHeight: corner, transform: nil))
+        ctx.fillPath()
+        ctx.restoreGState()
+    }
+
+    private static func isLight(_ source: CGImage, in rect: CGRect) -> Bool {
+        let r = rect.integral.intersection(CGRect(x: 0, y: 0, width: source.width, height: source.height))
+        guard !r.isEmpty, let part = source.cropping(to: r) else { return true }
+        var pixel = [UInt8](repeating: 0, count: 8 * 8 * 4)
+        let drawn = pixel.withUnsafeMutableBytes { b -> Bool in
+            guard let ctx = CGContext(data: b.baseAddress, width: 8, height: 8, bitsPerComponent: 8, bytesPerRow: 32,
+                                      space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+            ctx.interpolationQuality = .low
+            ctx.draw(part, in: CGRect(x: 0, y: 0, width: 8, height: 8))
+            return true
+        }
+        guard drawn else { return true }
+        let light = stride(from: 0, to: pixel.count, by: 4).reduce(0) { $0 + 299 * Int(pixel[$1]) + 587 * Int(pixel[$1 + 1]) + 114 * Int(pixel[$1 + 2]) }
+        return light / 64 > 120_000
+    }
+
+    /// The middle of what's under the glass, larger. Anything covered stays covered in it.
+    private static func loupe(_ m: Mark, source: CGImage, crop: CGRect, hiding masks: [Redaction], map: (CGPoint) -> CGPoint,
+                              scale: CGFloat, in ctx: CGContext) {
+        let r = rectOnCanvas(m.rect, map), whole = crop.intersection(CGRect(x: 0, y: 0, width: source.width, height: source.height))
+        guard r.width > 1, r.height > 1, !whole.isEmpty else { return }
+        let zoom = min(Mark.zoom.upperBound, max(Mark.zoom.lowerBound, m.size.isFinite ? m.size : 2))
+        let size = CGSize(width: m.rect.width / zoom, height: m.rect.height / zoom)
+        // Near an edge it looks a little further in, rather than at nothing.
+        func inside(_ middle: CGFloat, _ length: CGFloat, _ low: CGFloat, _ high: CGFloat) -> CGFloat {
+            length >= high - low ? (low + high) / 2 : min(max(middle, low + length / 2), high - length / 2)
+        }
+        let center = CGPoint(x: inside(m.rect.midX, size.width, whole.minX, whole.maxX), y: inside(m.rect.midY, size.height, whole.minY, whole.maxY))
+        let part = CGRect(x: center.x - size.width / 2, y: center.y - size.height / 2, width: size.width, height: size.height).integral.intersection(whole.integral)
+        let near = masks.filter { !$0.rect.intersection(part).isEmpty }
+        guard !part.isEmpty, let cut = source.cropping(to: part),
+              let image = redactedCrop(cut, source: source, bounds: part, redactions: near) else { return }
+        let glass = CGPath(ellipseIn: r, transform: nil), rim = max(1.5, min(r.width, r.height) * 0.022)
+        let kx = r.width / size.width, ky = r.height / size.height
+        ctx.saveGState()
+        ctx.setShadow(offset: CGSize(width: 0, height: -3 * scale), blur: 14 * scale, color: CGColor(gray: 0, alpha: 0.45))
+        ctx.addPath(glass)
+        ctx.setFillColor(gray: 0.5, alpha: 1)
+        ctx.fillPath()
+        ctx.restoreGState()
+        ctx.saveGState()
+        ctx.addPath(glass)
+        ctx.clip()
+        ctx.interpolationQuality = .high
+        PolishRenderer.drawImage(image, in: CGRect(x: r.midX + (part.minX - center.x) * kx, y: r.midY + (part.minY - center.y) * ky,
+                                                   width: part.width * kx, height: part.height * ky), ctx: ctx)
+        ctx.restoreGState()
+        ctx.saveGState()
+        ctx.setLineWidth(rim)
+        ctx.setStrokeColor(m.color.cg)
+        ctx.strokeEllipse(in: r.insetBy(dx: rim / 2, dy: rim / 2))
+        ctx.setLineWidth(max(0.5, rim * 0.18))
+        ctx.setStrokeColor(gray: 0, alpha: 0.22)
+        ctx.strokeEllipse(in: r.insetBy(dx: rim, dy: rim))
+        ctx.restoreGState()
     }
 
     private static func arrow(_ m: Mark, map: (CGPoint) -> CGPoint, w: CGFloat, in ctx: CGContext) {

@@ -41,7 +41,7 @@ let groups: [(name: String, run: () -> Void)] = [
         catch { check(false, "handoff fixtures: \(error)") }
     }),
     ("oneshot", oneShotTests), ("board", boardTests), ("bubble", bubbleTests), ("bubble-use", bubbleUseTests),
-    ("bubble-shots", bubbleShotTests), ("bubble-picks", bubblePickTests), ("polish", polishTests),
+    ("bubble-shots", bubbleShotTests), ("bubble-picks", bubblePickTests), ("polish", polishTests), ("looks", lookTests),
     ("fixtures", polishRenderFixtureTests), ("editor", polishEditorTests), ("redact", redactPickTests),
     ("window", windowTests), ("lock", guiInstanceLockTests), ("folder", folderWatcherTests),
     ("screencapture", screencaptureTests), ("onboarding", onboardingTests), ("pro", proTests),

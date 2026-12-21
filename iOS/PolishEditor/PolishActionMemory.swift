@@ -17,8 +17,14 @@ enum PolishActionMemory {
         let redactions = hasRedactions ? crop : 0
         // The blurred fill is cut to the canvas before it's rendered, plus about as much again for the blur's passes.
         let blurred = doc.style.background == .blurred ? 2 * canvas : 0
+        // A painted background is its own bitmap until it's on the canvas.
+        var painting = 0.0
+        if case .scene = doc.style.background {
+            let shrink = min(1, Backdrop.maxSide / max(1, layout.canvas.width, layout.canvas.height))
+            painting = canvas * Double(shrink * shrink)
+        }
         // Normalizing orientation can temporarily hold both the decoded and oriented images.
-        return max(2 * source, source + 2 * canvas + redactions + blurred)
+        return max(2 * source, source + 2 * canvas + redactions + blurred + painting)
     }
 
     static func allowsExport(_ doc: PolishDoc, size: CGSize, retina: Bool) -> Bool {

@@ -12,8 +12,8 @@ packages:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "2.2.0"
-    CURRENT_PROJECT_VERSION: "4"
+    MARKETING_VERSION: "2.3.0"
+    CURRENT_PROJECT_VERSION: "5"
     DEVELOPMENT_TEAM: BHAM5T9649
     CODE_SIGN_STYLE: Automatic
 # The app, share extension and keyboard share the engine, store and both transports.
@@ -62,6 +62,7 @@ targets:
       - ../Tools/Review/SampleReceipt.swift
       - PolishEditor
       - ../Sources/Polish.swift
+      - ../Sources/Backdrop.swift
       - ../Sources/Marks.swift
       - ../Sources/Redact.swift
       - ../Sources/RedactPick.swift
@@ -127,6 +128,7 @@ targets:
         excludes: ["*.png"]
         buildPhase: resources
       - ../Sources/Polish.swift
+      - ../Sources/Backdrop.swift
       - ../Sources/Marks.swift
       - ../Sources/Redact.swift
       - ../Sources/RedactPick.swift

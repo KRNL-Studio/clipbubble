@@ -57,14 +57,49 @@ struct PolishStyle: Codable, Equatable {
     enum Background: Codable, Equatable {
         case none
         case solid(RGBA)
-        case gradient(Int)        // index into Gradients.all
+        case gradient(Int)        // index into Gradients.all, from before there were painted ones
         case blurred              // the screenshot itself, blurred and dimmed
+        case scene(Backdrop)
+        case photo(String)        // a file in PhotoBackdrop.folder
     }
 
-    enum Frame: String, Codable, CaseIterable { case none, light, dark }
+    /// A title bar, or a rim of glass.
+    enum Frame: String, Codable, CaseIterable {
+        case none, light, dark, glass
+        var hasBar: Bool { self == .light || self == .dark }
+        var title: String {
+            switch self {
+            case .none: return "No frame"
+            case .light: return "Light window"
+            case .dark: return "Dark window"
+            case .glass: return "Glass border"
+            }
+        }
+    }
+
+    /// Where the picture sits. Off center, it runs into that edge as if it carried on past it.
+    enum Place: String, Codable, CaseIterable {
+        case topLeft, top, topRight, left, center, right, bottomLeft, bottom, bottomRight
+        /// -1, 0 or 1 across and down.
+        var x: Int { (Self.allCases.firstIndex(of: self)! % 3) - 1 }
+        var y: Int { (Self.allCases.firstIndex(of: self)! / 3) - 1 }
+        var title: String {
+            switch self {
+            case .center: return "In the middle"
+            case .top: return "Run off the top"
+            case .bottom: return "Run off the bottom"
+            case .left: return "Run off the left"
+            case .right: return "Run off the right"
+            case .topLeft: return "Into the top left corner"
+            case .topRight: return "Into the top right corner"
+            case .bottomLeft: return "Into the bottom left corner"
+            case .bottomRight: return "Into the bottom right corner"
+            }
+        }
+    }
 
     enum Size: String, Codable, CaseIterable {
-        case auto, wide, classic, square, tall, x, linkedin
+        case auto, wide, classic, square, portrait, tall, x, linkedin
 
         var title: String {
             switch self {
@@ -72,6 +107,7 @@ struct PolishStyle: Codable, Equatable {
             case .wide: return "16:9"
             case .classic: return "4:3"
             case .square: return "1:1"
+            case .portrait: return "4:5"
             case .tall: return "9:16"
             case .x: return "X post"
             case .linkedin: return "LinkedIn"
@@ -85,6 +121,7 @@ struct PolishStyle: Codable, Equatable {
             case .wide, .x: return 16.0 / 9
             case .classic: return 4.0 / 3
             case .square: return 1
+            case .portrait: return 4.0 / 5
             case .tall: return 9.0 / 16
             case .linkedin: return 1200.0 / 627
             }
@@ -109,9 +146,16 @@ struct PolishStyle: Codable, Equatable {
     var shadow: CGFloat = 0.5
     var frame: Frame = .none
     var size: Size = .auto
+    var place: Place = .center
+    /// Room added around the image inside its corners, in the image's own edge color, as a share of its longer side.
+    var inset: CGFloat = 0
+    /// Texture on a painted background, 0 to 1.
+    var grain: CGFloat = 0.2
+    /// How blurred a photo or the screenshot behind itself is, 0 to 1.
+    var soft: CGFloat = 0.5
 
     /// Nothing around the image at all: export is the cropped, marked-up image.
-    var isPlain: Bool { background == .none && padding == 0 && frame == .none && size == .auto }
+    var isPlain: Bool { background == .none && padding == 0 && frame == .none && size == .auto && inset == 0 }
 
     /// Just the cropped, marked-up image, with no background, frame or fixed output size.
     static let plain = PolishStyle(background: .none, padding: 0, radius: 0, shadow: 0, frame: .none, size: .auto)
@@ -127,16 +171,50 @@ struct PolishStyle: Codable, Equatable {
         style.padding = clamp(padding, 0...0.5, defaults.padding)
         style.radius = clamp(radius, 0...0.5, defaults.radius)
         style.shadow = clamp(shadow, 0...1, defaults.shadow)
+        style.inset = clamp(inset, 0...0.1, defaults.inset)
+        style.grain = clamp(grain, 0...1, defaults.grain)
+        style.soft = clamp(soft, 0...1, defaults.soft)
+        func clamp(_ c: RGBA) -> RGBA { RGBA(clamp(c.r, 0...1, 0), clamp(c.g, 0...1, 0), clamp(c.b, 0...1, 0), clamp(c.a, 0...1, 1)) }
         switch background {
         case .gradient(let index): style.background = .gradient(min(max(index, 0), Gradients.all.count - 1))
-        case .solid(let c):
-            style.background = .solid(RGBA(clamp(c.r, 0...1, 0), clamp(c.g, 0...1, 0), clamp(c.b, 0...1, 0), clamp(c.a, 0...1, 1)))
-        case .none, .blurred: break
+        case .solid(let c): style.background = .solid(clamp(c))
+        case .scene(var scene):
+            if case .custom(let c) = scene.tint { scene.tint = .custom(clamp(c)); style.background = .scene(scene) }
+        case .none, .blurred, .photo: break
         }
         return style
     }
 }
 
+extension PolishStyle {
+    private enum CodingKeys: String, CodingKey { case background, padding, radius, shadow, frame, size, place, inset, grain, soft }
+
+    /// Looks saved before a setting existed, or by a newer version, still open: whatever can't be read gets its default.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self), defaults = PolishStyle()
+        func read<T: Decodable>(_ key: CodingKeys, _ fallback: T) -> T { (try? c.decodeIfPresent(T.self, forKey: key)) ?? fallback }
+        background = read(.background, defaults.background)
+        padding = read(.padding, defaults.padding)
+        radius = read(.radius, defaults.radius)
+        shadow = read(.shadow, defaults.shadow)
+        frame = read(.frame, defaults.frame)
+        size = read(.size, defaults.size)
+        place = read(.place, defaults.place)
+        inset = read(.inset, defaults.inset)
+        grain = read(.grain, defaults.grain)
+        soft = read(.soft, defaults.soft)
+    }
+}
+
+extension ColorSet {
+    /// The screenshot's own colors, worked out only for a style that uses them.
+    init?(picture image: CGImage, for style: PolishStyle) {
+        guard case .scene(let scene) = style.background, scene.tint == .picture else { return nil }
+        self.init(picture: image)
+    }
+}
+
+/// The plain two-color fades of earlier versions. Looks saved with one still open.
 enum Gradients {
     static let all: [(name: String, colors: [RGBA])] = [
         ("Dusk", [RGBA(hex: 0x6A5AF9), RGBA(hex: 0xD66EFD)]),
@@ -156,22 +234,31 @@ struct PolishPreset: Codable, Equatable, Identifiable {
     var style: PolishStyle
 
     static let clean = PolishPreset(name: "Clean", style: PolishStyle(background: .solid(Mark.paperColor), padding: 0.07, radius: 0.018, shadow: 0.35))
-    static let gradient = PolishPreset(name: "Gradient", style: PolishStyle(background: .gradient(0), padding: 0.09, radius: 0.022, shadow: 0.55))
+    /// Colors from the screenshot, so it suits any of them.
+    static let match = PolishPreset(name: "Match", style: PolishStyle(background: .scene(Backdrop(.glow, .picture)), padding: 0.08, radius: 0.022, shadow: 0.55))
 
     static let builtIn: [PolishPreset] = [
         PolishPreset(name: "None", style: PolishStyle(background: .none, padding: 0, radius: 0, shadow: 0, frame: .none, size: .auto)),
         clean,
-        gradient,
-        PolishPreset(name: "Window", style: PolishStyle(background: .gradient(2), padding: 0.08, radius: 0.02, shadow: 0.6, frame: .light)),
-        PolishPreset(name: "Dark", style: PolishStyle(background: .gradient(6), padding: 0.08, radius: 0.02, shadow: 0.7, frame: .dark)),
-        PolishPreset(name: "Social", style: PolishStyle(background: .gradient(1), padding: 0.07, radius: 0.022, shadow: 0.55, size: .x)),
+        match,
+        PolishPreset(name: "Window", style: PolishStyle(background: .scene(Backdrop(.folds, .set("Lagoon"))), padding: 0.08, radius: 0.02, shadow: 0.6, frame: .light)),
+        PolishPreset(name: "Silk", style: PolishStyle(background: .scene(Backdrop(.silk, .set("Dusk"))), padding: 0.08, radius: 0.022, shadow: 0.6)),
+        PolishPreset(name: "Glass", style: PolishStyle(background: .scene(Backdrop(.silk, .set("Ember"), seed: 2)), padding: 0.09, radius: 0.026, shadow: 0.5, frame: .glass)),
+        PolishPreset(name: "Night", style: PolishStyle(background: .scene(Backdrop(.horizon, .set("Midnight"))), padding: 0.10, radius: 0.02, shadow: 0.7, frame: .dark)),
+        PolishPreset(name: "Dunes", style: PolishStyle(background: .scene(Backdrop(.dunes, .set("Blush"))), padding: 0.08, radius: 0.022, shadow: 0.4)),
+        PolishPreset(name: "Print", style: PolishStyle(background: .scene(Backdrop(.dots, .set("Ember"))), padding: 0.09, radius: 0.012, shadow: 0.5)),
+        PolishPreset(name: "Peek", style: PolishStyle(background: .scene(Backdrop(.glow, .set("Glacier"))), padding: 0.09, radius: 0.03, shadow: 0.45, place: .bottom)),
+        PolishPreset(name: "Post", style: PolishStyle(background: .scene(Backdrop(.folds, .set("Dusk"), seed: 3)), padding: 0.07, radius: 0.022, shadow: 0.55, size: .x)),
     ]
 
     private static let savedKey = "polish.presets", lastKey = "polish.last"
 
     /// Presets you saved yourself.
     static var saved: [PolishPreset] {
-        get { (UserDefaults.standard.data(forKey: savedKey)).flatMap { try? JSONDecoder().decode([PolishPreset].self, from: $0) } ?? [] }
+        get {
+            let saved = UserDefaults.standard.data(forKey: savedKey).flatMap { try? JSONDecoder().decode([PolishPreset].self, from: $0) } ?? []
+            return besideBuiltIn(saved)
+        }
         set { UserDefaults.standard.set(try? JSONEncoder().encode(newValue), forKey: savedKey) }
     }
 
@@ -179,8 +266,26 @@ struct PolishPreset: Codable, Equatable, Identifiable {
 
     /// The style the editor opens with: the last one used, else the default from Settings.
     static var last: PolishStyle {
-        get { UserDefaults.standard.data(forKey: lastKey).flatMap { try? JSONDecoder().decode(PolishStyle.self, from: $0) } ?? clean.style }
+        get { UserDefaults.standard.data(forKey: lastKey).flatMap { try? JSONDecoder().decode(PolishStyle.self, from: $0) } ?? match.style }
         set { UserDefaults.standard.set(try? JSONEncoder().encode(newValue), forKey: lastKey) }
+    }
+
+    /// A new version can bring a look with a name that's taken. Yours keeps its style, under a name of its own.
+    static func besideBuiltIn(_ saved: [PolishPreset]) -> [PolishPreset] {
+        let ours = Set(builtIn.map { $0.name.lowercased() })
+        var taken = ours.union(saved.map { $0.name.lowercased() })
+        return saved.map { p in
+            guard ours.contains(p.name.lowercased()) else { return p }
+            var n = 2
+            while taken.contains("\(p.name) \(n)".lowercased()) { n += 1 }
+            taken.insert("\(p.name) \(n)".lowercased())
+            return PolishPreset(name: "\(p.name) \(n)", style: p.style)
+        }
+    }
+
+    /// The photos saved looks and the last one use, which have to stay.
+    static var photos: Set<String> {
+        Set((saved.map(\.style) + [last]).compactMap { if case .photo(let name) = $0.background { return name }; return nil })
     }
 }
 
@@ -226,18 +331,30 @@ struct PolishLayout: Equatable {
     var image: CGRect
     var titleBar: CGFloat
     var radius: CGFloat
+    /// The glass around the card, which lies in the padding.
+    var rim: CGFloat = 0
+    /// Which way the card runs off the canvas: -1, 0 or 1 across and down. Its corners are square there.
+    var bleed: (x: Int, y: Int) = (0, 0)
     /// Image pixels per source pixel.
     var scale: CGFloat
+
+    static func == (a: PolishLayout, b: PolishLayout) -> Bool {
+        a.canvas == b.canvas && a.card == b.card && a.image == b.image && a.titleBar == b.titleBar && a.radius == b.radius
+            && a.rim == b.rim && a.bleed == b.bleed && a.scale == b.scale
+    }
 
     init(doc: PolishDoc, scale requested: CGFloat = 1) {
         let style = doc.style
         let crop = doc.crop.hasFiniteBounds ? doc.crop.size : .zero
-        let content = CGSize(width: max(1, crop.width), height: max(1, crop.height))
-        let bar = style.frame == .none ? 0 : min(max(content.width / 36, 22), 60)
-        let cardSize = CGSize(width: content.width, height: content.height + bar)
-        let padding = max(0, style.padding) * max(content.width, content.height) * 2
+        let content = CGSize(width: max(1, crop.width), height: max(1, crop.height)), long = max(content.width, content.height)
+        let bar = style.frame.hasBar ? min(max(content.width / 36, 22), 60) : 0
+        let border = style.inset.isFinite ? max(0, style.inset) * long : 0
+        let cardSize = CGSize(width: content.width + border * 2, height: content.height + border * 2 + bar)
+        let padding = max(0, style.padding) * long * 2
         let pad = padding.isFinite ? padding : 0
-        var size = CGSize(width: cardSize.width + pad, height: cardSize.height + pad)
+        // A card that runs off one side has no padding there.
+        let place = pad > 0 || style.size.aspect != nil ? style.place : .center
+        var size = CGSize(width: cardSize.width + (place.x == 0 ? pad : pad / 2), height: cardSize.height + (place.y == 0 ? pad : pad / 2))
         if let aspect = style.size.aspect {
             // Grow the short side so the card still fits with its padding.
             if size.width / size.height < aspect { size.width = size.height * aspect } else { size.height = size.width / aspect }
@@ -246,14 +363,34 @@ struct PolishLayout: Equatable {
         if let px = style.size.pixels { s *= px.width / size.width }
         canvas = CGSize(width: max(1, (size.width * s).rounded()), height: max(1, (size.height * s).rounded()))
         // Snap the clip and image together so odd sizes keep their opaque edges at 1×.
-        let cw = max(1, (cardSize.width * s).rounded()), ih = max(1, (content.height * s).rounded())
-        let ch = max(ih, (cardSize.height * s).rounded())
-        card = CGRect(x: ((canvas.width - cw) / 2).rounded(), y: ((canvas.height - ch) / 2).rounded(), width: cw, height: ch)
-        titleBar = ch - ih
-        image = CGRect(x: card.minX, y: card.minY + titleBar, width: cw, height: ih)
+        let edge = (border * s).rounded()
+        let iw = max(1, (content.width * s).rounded()), ih = max(1, (content.height * s).rounded())
+        let cw = iw + edge * 2, ch = max(ih + edge * 2, ((content.height + bar) * s).rounded() + edge * 2)
+        func along(_ side: Int, _ room: CGFloat) -> CGFloat { side < 0 ? 0 : side > 0 ? room : (room / 2).rounded() }
+        card = CGRect(x: along(place.x, canvas.width - cw), y: along(place.y, canvas.height - ch), width: cw, height: ch)
+        titleBar = ch - ih - edge * 2
+        image = CGRect(x: card.minX + edge, y: card.minY + titleBar + edge, width: iw, height: ih)
         let corner = style.radius * min(content.width, content.height) * s
         radius = corner.isFinite ? max(0, corner) : 0
+        bleed = (place.x, place.y)
+        rim = style.frame == .glass ? min(pad / 2 * 0.6, max(long * 0.012, 5)) * s : 0
         scale = s
+    }
+
+    /// The card's outline, or that of something `out` around it. Corners that run off the canvas are square, and a corner
+    /// always fits, even halfway through an animation.
+    func outline(_ out: CGFloat = 0) -> CGPath {
+        let r = card.insetBy(dx: -out, dy: -out), corner = max(0, min(radius + (radius > 0 || out > 0 ? out : 0), r.width / 2, r.height / 2))
+        guard bleed.x != 0 || bleed.y != 0 else { return CGPath(roundedRect: r, cornerWidth: corner, cornerHeight: corner, transform: nil) }
+        func size(_ x: Int, _ y: Int) -> CGFloat { bleed.x == x || bleed.y == y ? 0 : corner }
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x: r.minX + size(-1, -1), y: r.minY))
+        path.addArc(tangent1End: CGPoint(x: r.maxX, y: r.minY), tangent2End: CGPoint(x: r.maxX, y: r.maxY), radius: size(1, -1))
+        path.addArc(tangent1End: CGPoint(x: r.maxX, y: r.maxY), tangent2End: CGPoint(x: r.minX, y: r.maxY), radius: size(1, 1))
+        path.addArc(tangent1End: CGPoint(x: r.minX, y: r.maxY), tangent2End: CGPoint(x: r.minX, y: r.minY), radius: size(-1, 1))
+        path.addArc(tangent1End: CGPoint(x: r.minX, y: r.minY), tangent2End: CGPoint(x: r.maxX, y: r.minY), radius: size(-1, -1))
+        path.closeSubpath()
+        return path
     }
 
     /// A point in source pixels to a point on the canvas (origin top left).
@@ -321,8 +458,10 @@ enum PolishRenderer {
     }
 
     /// The whole picture. `marks: false` leaves them out, for the editor, which draws them live on top.
+    /// `picture` is the screenshot's own colors, for a caller that has them already.
     static func render(_ doc: PolishDoc, source: CGImage, scale: CGFloat = 1, marks drawMarks: Bool = true,
-                       originalUnits: CGSize = CGSize(width: 1, height: 1), reuseRedactions: Bool = true) -> CGImage? {
+                       originalUnits: CGSize = CGSize(width: 1, height: 1), reuseRedactions: Bool = true,
+                       picture: ColorSet? = nil) -> CGImage? {
         guard doc.crop.hasFiniteBounds, scale.isFinite, scale > 0 else { return nil }
         let sourceBounds = CGRect(x: 0, y: 0, width: source.width, height: source.height)
         let bounds = doc.crop.integral.intersection(sourceBounds)
@@ -341,23 +480,31 @@ enum PolishRenderer {
             ? MarkPainter.redactions(doc.marks, in: doc.crop, source: source, originalUnits: originalUnits) : []
         guard let redacted = MarkPainter.redactedCrop(cropped, source: source, bounds: bounds, redactions: masks,
                                                        reuse: reuseRedactions) else { return nil }
-        drawBackground(doc.style, cropped: redacted, in: ctx, L: L)
+        drawBackground(doc.style, cropped: redacted, picture: picture ?? ColorSet(picture: source, for: doc.style), in: ctx, L: L)
 
-        let cardPath = CGPath(roundedRect: L.card, cornerWidth: L.radius, cornerHeight: L.radius, transform: nil)
+        let cardPath = L.outline()
         if doc.style.shadow > 0 && !doc.style.isPlain && doc.style.background != .none {
             let s = doc.style.shadow, d = max(L.card.width, L.card.height)
             ctx.saveGState()
+            if L.rim > 0 {
+                // Glass lets the background through, so its shadow is only drawn outside it.
+                ctx.addRect(CGRect(origin: .zero, size: L.canvas))
+                ctx.addPath(L.outline(L.rim))
+                ctx.clip(using: .evenOdd)
+            }
             ctx.setShadow(offset: CGSize(width: 0, height: -d * 0.012 * s), blur: d * 0.05 * s,
                           color: CGColor(gray: 0, alpha: 0.25 + 0.3 * s))
-            ctx.addPath(cardPath)
+            ctx.addPath(L.rim > 0 ? L.outline(L.rim) : cardPath)
             ctx.setFillColor(gray: 0, alpha: 1)
             ctx.fillPath()
             ctx.restoreGState()
         }
+        drawRim(doc.style, in: ctx, L: L)
         ctx.saveGState()
         ctx.addPath(cardPath)
         ctx.clip()
         if L.titleBar > 0 { drawTitleBar(doc.style.frame, in: ctx, L: L) }
+        if doc.style.inset > 0 { fillInset(edgeColor(of: redacted), in: ctx, L: L) }
         let content = drawMarks ? redacted : cropped
         if bounds == doc.crop {
             drawImage(content, in: L.image, ctx: ctx)
@@ -370,18 +517,74 @@ enum PolishRenderer {
             ctx.restoreGState()
         }
         if drawMarks {
-            MarkPainter.drawAnnotations(doc.marks, crop: doc.crop, layout: L, excluding: masks, in: ctx,
+            MarkPainter.drawAnnotations(doc.marks, crop: doc.crop, layout: L, excluding: masks, hiding: masks, source: source, in: ctx,
                                         measurementUnits: originalUnits)
         }
         ctx.restoreGState()
         if L.titleBar > 0 || L.radius > 0, !doc.style.isPlain {
             // A hairline, so a white screenshot doesn't melt into a white background.
-            ctx.addPath(CGPath(roundedRect: L.card.insetBy(dx: 0.5, dy: 0.5), cornerWidth: L.radius, cornerHeight: L.radius, transform: nil))
+            ctx.addPath(hairline(L))
             ctx.setStrokeColor(gray: 0, alpha: doc.style.frame == .dark ? 0.5 : 0.12)
             ctx.setLineWidth(max(1, L.scale))
             ctx.strokePath()
         }
         return ctx.makeImage()
+    }
+
+    /// Half a pixel inside the card's edge, with the card's own corners.
+    static func hairline(_ L: PolishLayout) -> CGPath {
+        var line = L
+        line.card = L.card.insetBy(dx: 0.5, dy: 0.5)
+        return line.outline()
+    }
+
+    /// The glass around the card: a wash of light with a brighter line along its outside.
+    static func drawRim(_ style: PolishStyle, in ctx: CGContext, L: PolishLayout, at origin: CGPoint = .zero) {
+        guard L.rim > 0 else { return }
+        var glass = L
+        glass.card = L.card.offsetBy(dx: origin.x, dy: origin.y)
+        ctx.saveGState()
+        ctx.addPath(glass.outline(L.rim))
+        ctx.setFillColor(gray: 1, alpha: 0.26)
+        ctx.fillPath()
+        let line = max(1, L.rim * 0.09)
+        ctx.addPath(glass.outline(L.rim - line / 2))
+        ctx.setStrokeColor(gray: 1, alpha: 0.42)
+        ctx.setLineWidth(line)
+        ctx.strokePath()
+        ctx.restoreGState()
+    }
+
+    /// The room between the card's edge and the image.
+    static func fillInset(_ color: RGBA, in ctx: CGContext, L: PolishLayout, at origin: CGPoint = .zero) {
+        ctx.setFillColor(color.alpha(1).cg)
+        ctx.fill(CGRect(x: L.card.minX + origin.x, y: L.card.minY + L.titleBar + origin.y, width: L.card.width, height: L.card.height - L.titleBar))
+    }
+
+    /// The color most of an image's edge has, so room added around it looks like it was always there.
+    static func edgeColor(of image: CGImage) -> RGBA {
+        let side = 64
+        var bytes = [UInt8](repeating: 0, count: side * side * 4)
+        let drawn = bytes.withUnsafeMutableBytes { b -> Bool in
+            guard let ctx = CGContext(data: b.baseAddress, width: side, height: side, bitsPerComponent: 8, bytesPerRow: side * 4,
+                                      space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue) else { return false }
+            ctx.interpolationQuality = .none
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: side, height: side))
+            return true
+        }
+        guard drawn else { return .white }
+        // Shades that are nearly the same count together, and the biggest group's average is the answer.
+        var groups: [Int: (n: Int, r: Int, g: Int, b: Int)] = [:]
+        for i in 0..<side * side where i < side || i >= side * (side - 1) || i % side == 0 || i % side == side - 1 {
+            let r = Int(bytes[i * 4]), g = Int(bytes[i * 4 + 1]), b = Int(bytes[i * 4 + 2])
+            guard bytes[i * 4 + 3] > 200 else { continue }
+            let old = groups[(r + 8) / 20 * 400 + (g + 8) / 20 * 20 + (b + 8) / 20] ?? (0, 0, 0, 0)
+            groups[(r + 8) / 20 * 400 + (g + 8) / 20 * 20 + (b + 8) / 20] = (old.n + 1, old.r + r, old.g + g, old.b + b)
+        }
+        guard let best = groups.max(by: { ($0.value.n, $0.key) < ($1.value.n, $1.key) })?.value else { return .white }
+        let n = CGFloat(best.n) * 255
+        return RGBA(CGFloat(best.r) / n, CGFloat(best.g) / n, CGFloat(best.b) / n)
     }
 
     /// Draws an image the right way up in a top-down context.
@@ -393,8 +596,10 @@ enum PolishRenderer {
         ctx.restoreGState()
     }
 
-    private static func drawBackground(_ style: PolishStyle, cropped: CGImage, in ctx: CGContext, L: PolishLayout) {
-        let all = CGRect(origin: .zero, size: L.canvas)
+    /// The backgrounds that don't come from the screenshot's pixels, filling `all`. False for one that does.
+    /// `quick` is for the editor while something moves: a small painting, stretched.
+    @discardableResult
+    static func paintBackground(_ style: PolishStyle, picture: ColorSet?, in all: CGRect, ctx: CGContext, quick: Bool = false) -> Bool {
         switch style.background {
         case .none: break
         case .solid(let c):
@@ -403,10 +608,40 @@ enum PolishRenderer {
         case .gradient(let i):
             let colors = Gradients.all[min(max(i, 0), Gradients.all.count - 1)].colors.map(\.cg) as CFArray
             if let g = CGGradient(colorsSpace: CGColorSpace(name: CGColorSpace.sRGB), colors: colors, locations: [0, 1]) {
-                ctx.drawLinearGradient(g, start: .zero, end: CGPoint(x: all.maxX, y: all.maxY), options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+                ctx.drawLinearGradient(g, start: all.origin, end: CGPoint(x: all.maxX, y: all.maxY), options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
             }
-        case .blurred:
-            let blur = max(L.canvas.width, L.canvas.height) * 0.04
+        case .scene(let scene):
+            let k = quick ? min(1, 560 / max(all.width, all.height)) : 1
+            let set = scene.colors(picture: picture ?? ColorSet.all[5])
+            if let image = scene.image(set, size: CGSize(width: all.width * k, height: all.height * k), grain: style.grain) {
+                ctx.saveGState()
+                ctx.interpolationQuality = quick ? .medium : .high
+                drawImage(image, in: all, ctx: ctx)
+                ctx.restoreGState()
+            }
+        case .photo(let name):
+            guard let photo = PhotoBackdrop.image(name, side: quick ? 1200 : max(all.width, all.height), soft: style.soft) else {
+                // It was removed, or this is another device.
+                ctx.setFillColor(CGColor(gray: 0.16, alpha: 1))
+                ctx.fill(all)
+                break
+            }
+            let k = max(all.width / CGFloat(photo.width), all.height / CGFloat(photo.height))
+            let size = CGSize(width: CGFloat(photo.width) * k, height: CGFloat(photo.height) * k)
+            ctx.saveGState()
+            ctx.clip(to: all)
+            ctx.interpolationQuality = quick ? .medium : .high
+            drawImage(photo, in: CGRect(x: all.midX - size.width / 2, y: all.midY - size.height / 2, width: size.width, height: size.height), ctx: ctx)
+            ctx.restoreGState()
+        case .blurred: return false
+        }
+        return true
+    }
+
+    private static func drawBackground(_ style: PolishStyle, cropped: CGImage, picture: ColorSet?, in ctx: CGContext, L: PolishLayout) {
+        let all = CGRect(origin: .zero, size: L.canvas)
+        if !paintBackground(style, picture: picture, in: all, ctx: ctx) {
+            let blur = max(L.canvas.width, L.canvas.height) * 0.08 * max(0.02, style.soft)
             let img = CIImage(cgImage: cropped)
             // Fill the canvas, then blur: clamped first so the edges don't fade to clear.
             let k = max(L.canvas.width / img.extent.width, L.canvas.height / img.extent.height)
@@ -478,11 +713,11 @@ enum PolishRenderer {
     }
 
     /// A finished PNG at an explicit scale, for exports that have to fit a memory budget.
-    static func png(_ doc: PolishDoc, scale: CGFloat, reuseRedactions: Bool = true) -> Data? {
+    static func png(_ doc: PolishDoc, scale: CGFloat, reuseRedactions: Bool = true, picture: ColorSet? = nil) -> Data? {
         // Let the decoded source go before encoding, so both full-size bitmaps aren't held through the PNG write.
         let rendered: CGImage? = {
             guard let src = load(doc.source) else { return nil }
-            return render(doc, source: src, scale: scale, reuseRedactions: reuseRedactions)
+            return render(doc, source: src, scale: scale, reuseRedactions: reuseRedactions, picture: picture)
         }()
         return rendered.flatMap { png($0) }
     }

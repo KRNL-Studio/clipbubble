@@ -1,34 +1,9 @@
 import SwiftUI
 
 struct PolishStylePane: View {
-    private enum Background: String, CaseIterable, Identifiable {
-        case none = "None"
-        case solid = "Solid"
-        case gradient = "Gradient"
-        case blurred = "Blurred"
-
-        var id: Self { self }
-    }
-
-    private struct SolidSwatch: Identifiable {
-        let id: String
-        let label: String
-        let color: RGBA
-    }
-
-    private static let solidSwatches: [SolidSwatch] = [
-        SolidSwatch(id: "white", label: "White", color: .white),
-        SolidSwatch(id: "paper", label: "Paper", color: Mark.paperColor),
-        SolidSwatch(id: "sky", label: "Pastel Sky", color: RGBA(hex: 0xD8EBFF)),
-        SolidSwatch(id: "orange", label: "KRNL Orange", color: RGBA(hex: 0xED5017)),
-        SolidSwatch(id: "ink", label: "Ink", color: Mark.inkColor),
-        SolidSwatch(id: "black", label: "Black", color: .black)
-    ]
-
     @ObservedObject var session: PolishSession
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Namespace private var styleNamespace
 
     @State private var namingPreset = false
     @State private var presetName = ""
@@ -36,8 +11,6 @@ struct PolishStylePane: View {
     @State private var editingColor = false
     @State private var beforeSlider: PolishDoc?
     @State private var beforeColor: PolishDoc?
-    @State private var rememberedSolid = RGBA.white
-    @State private var rememberedGradient = 0
 
     private var motion: Animation? {
         reduceMotion ? nil : .easeOut(duration: 0.16)
@@ -85,19 +58,14 @@ struct PolishStylePane: View {
                 beforeColor = nil
             }) {
                 PolishColorPicker(color: Binding(
-                    get: { rememberedSolid },
-                    set: {
-                        rememberedSolid = $0
-                        session.applyStyle(\.background, .solid($0), commit: false)
-                    }
+                    get: { customColor ?? session.pictureColors.colors[2] },
+                    set: { session.choose(.custom($0.alpha(1)), commit: false) }
                 )) { editingColor = false }
             }
         }
 
         .tint(Brand.tint)
-        .onAppear { rememberBackground(session.doc.style.background) }
         .onDisappear { finishSlider() }
-        .onChange(of: session.doc.style.background) { _, value in rememberBackground(value) }
         .onChange(of: session.savedPresets.isEmpty) { _, isEmpty in
             if isEmpty { managingPresets = false }
         }
@@ -301,12 +269,15 @@ struct PolishStylePane: View {
         let corner: CGFloat = style.background == .none && style.padding == 0
             ? 0
             : max(3, min(10, style.radius * 260))
+        let rim: CGFloat = style.frame == .glass ? 4 : 0
+        // A picture that runs off an edge is moved past it, far enough to hide the corners there.
+        let away = CGSize(width: CGFloat(style.place.x) * (inset + corner), height: CGFloat(style.place.y) * (inset + corner))
 
         return ZStack {
             presetBackdrop(style.background)
 
             VStack(spacing: 0) {
-                if style.frame != .none {
+                if style.frame.hasBar {
                     HStack(spacing: 2.5) {
                         Circle().fill(Color(red: 1, green: 0.37, blue: 0.34)).frame(width: 3.5, height: 3.5)
                         Circle().fill(Color(red: 1, green: 0.74, blue: 0.18)).frame(width: 3.5, height: 3.5)
@@ -344,7 +315,16 @@ struct PolishStylePane: View {
                 radius: 4 * style.shadow,
                 y: 2 * style.shadow
             )
-            .padding(inset)
+            .background {
+                if rim > 0 {
+                    RoundedRectangle(cornerRadius: corner + rim, style: .continuous)
+                        .fill(.white.opacity(0.26))
+                        .strokeBorder(.white.opacity(0.42), lineWidth: 0.75)
+                        .padding(-rim)
+                }
+            }
+            .padding(inset + (rim > 0 ? 1 : 0))
+            .offset(away)
         }
     }
 
@@ -362,193 +342,190 @@ struct PolishStylePane: View {
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
+        case .scene(let scene):
+            painting(scene, height: 58)
         case .blurred:
-            LinearGradient(
-                colors: [K.pearl.opacity(0.7), K.sandal.opacity(0.75), K.apricot.opacity(0.65)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-            .overlay(.ultraThinMaterial)
+            // A control never shows the private original, even as a thumbnail. Its colors are enough.
+            painting(Backdrop(.glow, .picture), height: 58)
+        case .photo:
+            Color(white: 0.16)
+        }
+    }
+
+    /// A painted background at button size.
+    @ViewBuilder
+    private func painting(_ scene: Backdrop, height: CGFloat) -> some View {
+        if let image = scene.tile(picture: session.pictureColors, size: CGSize(width: 180, height: (height * 2.4).rounded())) {
+            Color.clear.overlay(Image(decorative: image, scale: 2).resizable().scaledToFill()).clipped()
         }
     }
 
     // MARK: Background Studio Card
 
+    private static let grounds = PolishStyle.Ground.all.filter { $0 != .photo }
+
     private var backgroundCard: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text("Background")
-                    .font(.label(17, relativeTo: .headline))
-                Spacer()
-                if case .gradient = session.doc.style.background {
-                    Text(Gradients.all[rememberedGradient].name)
-                        .font(.label(12, relativeTo: .caption))
-                        .foregroundStyle(K.ink)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(K.pearl, in: Capsule())
-                }
-            }
+            Text("Background")
+                .font(.label(17, relativeTo: .headline))
 
-            // Custom segmented pill picker
-            HStack(spacing: 4) {
-                ForEach(Background.allCases) { kind in
-                    let selected = backgroundKind == kind
-                    Button {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 4), spacing: 12) {
+                ForEach(Self.grounds, id: \.self) { ground in
+                    let selected = session.doc.style.ground == ground
+                    choiceTile(ground == .blurred ? "Blurred" : ground.title, selected: selected) {
                         PolishHaptics.selection()
-                        withAnimation(motion) { chooseBackground(kind) }
-                    } label: {
-                        Text(kind.rawValue)
-                            .font(.label(12, relativeTo: .caption))
-                            .foregroundStyle(selected ? K.ink : .secondary)
-                            .frame(maxWidth: .infinity, minHeight: 34)
-                            .background {
-                                if selected {
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .fill(K.pearl)
-                                        .matchedGeometryEffect(id: "bgSegment", in: styleNamespace)
-                                }
-                            }
-                            .contentShape(Rectangle())
+                        withAnimation(motion) { session.choose(ground) }
+                    } content: {
+                        groundPreview(ground)
                     }
-                    .buttonStyle(PolishPressStyle())
-                    .accessibilityAddTraits(selected ? .isSelected : [])
                 }
+                choiceTile("Shuffle", selected: false) {
+                    PolishHaptics.light()
+                    session.shuffle()
+                } content: {
+                    Brand.wash.overlay {
+                        Image(systemName: "shuffle")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(Brand.tint)
+                    }
+                }
+                .disabled(session.doc.style.shuffled == nil)
+                .opacity(session.doc.style.shuffled == nil ? 0.4 : 1)
+                .accessibilityHint("Arranges this background differently")
             }
-            .padding(4)
-            .background(Brand.wash, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
 
-            switch session.doc.style.background {
-            case .solid:
-                // Each swatch shares the row's width, so six presets and the picker fit a 320pt iPhone SE card
-                // without spilling past its edge (fixed 40pt slots plus spacing overflowed on 375pt screens).
-                HStack(spacing: 0) {
-                    ForEach(Self.solidSwatches) { item in
-                        solidSwatch(item.color, label: item.label)
-                    }
-                    Button {
-                        PolishHaptics.light()
-                        beforeColor = session.doc
-                        editingColor = true
-                    } label: {
-                        Circle()
-                            .fill(Color(uiColor: rememberedSolid.ui))
-                            .overlay(Circle().strokeBorder(Color.primary.opacity(0.22), lineWidth: 1))
-                            .overlay {
-                                Image(systemName: "eyedropper.halffull")
-                                    .font(.system(size: 14, weight: .semibold))
-                                    .foregroundStyle(Color(uiColor: rememberedSolid.contrast.ui))
-                            }
-                            .frame(width: 34, height: 34)
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(PolishPressStyle())
-                    .accessibilityLabel("Custom Background Color")
+            switch session.doc.style.ground {
+            case .scene(let kind):
+                Divider().overlay(Brand.hairline)
+                HStack {
+                    Text("Colors")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Text(tintName)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
                 }
-
-            case .gradient:
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 4), spacing: 10) {
-                    ForEach(Gradients.all.indices, id: \.self) { index in
-                        let gradient = Gradients.all[index]
-                        let selected = rememberedGradient == index
-                        Button {
-                            PolishHaptics.selection()
-                            withAnimation(motion) {
-                                session.applyStyle(\.background, .gradient(index))
-                            }
-                        } label: {
-                            ZStack(alignment: .bottomLeading) {
-                                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    .fill(
-                                        LinearGradient(
-                                            colors: gradient.colors.map { Color(uiColor: $0.ui) },
-                                            startPoint: .topLeading,
-                                            endPoint: .bottomTrailing
-                                        )
-                                    )
-                                    .frame(height: 52)
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                            .strokeBorder(
-                                                selected ? Brand.tint : Color.white.opacity(0.24),
-                                                lineWidth: selected ? 2.5 : 0.75
-                                            )
-                                    )
-                                    .overlay(alignment: .topTrailing) {
-                                        if selected {
-                                            Image(systemName: "checkmark.circle.fill")
-                                                .font(.system(size: 16, weight: .bold))
-                                                .foregroundStyle(Brand.tint, Color.white)
-                                                .padding(5)
-                                                .transition(.scale.combined(with: .opacity))
-                                        }
-                                    }
-
-                                Text(gradient.name)
-                                    .font(.label(11, relativeTo: .caption2))
-                                    .foregroundStyle(Color(uiColor: gradient.colors[0].contrast.ui))
-                                    .padding(.horizontal, 7)
-                                    .padding(.bottom, 5)
-                            }
-                        }
-                        .buttonStyle(PolishPressStyle())
-                        .accessibilityLabel("\(gradient.name) gradient")
-                        .accessibilityAddTraits(selected ? .isSelected : [])
-                    }
+                .accessibilityHidden(true)
+                colorGrid
+                if kind != .plain {
+                    styleSlider("Grain", symbol: "circle.dotted", key: \.grain, range: 0...1)
                 }
-
             case .blurred:
-                HStack(spacing: 10) {
-                    IconTile(symbol: "sparkles.rectangle.stack.fill", color: K.sandal, size: 32, filled: true)
-                    Text("Use a blurred copy of the screenshot behind the image.")
-                        .font(.read(13, relativeTo: .footnote))
-                        .foregroundStyle(Brand.muted)
-                }
-                .padding(.top, 2)
-
-            case .none:
-                HStack(spacing: 10) {
-                    IconTile(symbol: "photo", color: K.fog, size: 32, filled: true)
-                    Text("Keep the original edges with no extra background.")
-                        .font(.read(13, relativeTo: .footnote))
-                        .foregroundStyle(Brand.muted)
-                }
-                .padding(.top, 2)
+                Divider().overlay(Brand.hairline)
+                styleSlider("Blur", symbol: "drop.halffull", key: \.soft, range: 0...1)
+            case .some(.none), .photo, nil:
+                EmptyView()
             }
         }
         .polishStudioCard()
     }
 
-    private func solidSwatch(_ color: RGBA, label: String) -> some View {
-        let selected = rememberedSolid == color
+    private func choiceTile(_ title: String, selected: Bool, action: @escaping () -> Void,
+                            @ViewBuilder content: () -> some View) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        return Button(action: action) {
+            VStack(spacing: 6) {
+                content()
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 50)
+                    .clipShape(shape)
+                    .overlay(shape.strokeBorder(selected ? Brand.tint : Brand.hairline, lineWidth: selected ? 2.5 : 1))
+                Text(title)
+                    .font(selected ? .label(11, relativeTo: .caption2) : .read(11, relativeTo: .caption2))
+                    .foregroundStyle(selected ? Brand.tint : .primary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PolishPressStyle())
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    /// What a background looks like in the colors that are on.
+    @ViewBuilder
+    private func groundPreview(_ ground: PolishStyle.Ground) -> some View {
+        switch ground {
+        case .none, .photo:
+            Brand.wash.overlay {
+                Image(systemName: "circle.slash")
+                    .font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(.secondary)
+            }
+        case .scene(let kind):
+            painting(Backdrop(kind, session.tint, seed: seed(of: kind)), height: 50)
+        case .blurred:
+            painting(Backdrop(.glow, .picture), height: 50).overlay {
+                Image(systemName: "drop.halffull")
+                    .font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(.white)
+                    .shadow(color: .black.opacity(0.4), radius: 2)
+            }
+        }
+    }
+
+    private func seed(of kind: Backdrop.Kind) -> Int {
+        if case .scene(let scene) = session.doc.style.background, scene.kind == kind { return scene.seed }
+        return 0
+    }
+
+    // MARK: Colors
+
+    private var customColor: RGBA? {
+        if case .custom(let color) = session.tint { return color }
+        return nil
+    }
+
+    private var tintName: String {
+        switch session.tint {
+        case .picture: "From this screenshot"
+        case .set(let name): name
+        case .custom: "Your color"
+        }
+    }
+
+    private var colorGrid: some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 6), spacing: 0) {
+            colorSwatch("Colors from this screenshot", session.pictureColors.colors, symbol: "photo", selected: session.tint == .picture) {
+                withAnimation(motion) { session.choose(.picture) }
+            }
+            ForEach(ColorSet.all, id: \.name) { set in
+                colorSwatch(set.name, set.colors, selected: session.tint == .set(set.name)) {
+                    withAnimation(motion) { session.choose(.set(set.name)) }
+                }
+            }
+            colorSwatch("Custom color", customColor.map { ColorSet(around: $0).colors } ?? [], symbol: "eyedropper", selected: customColor != nil) {
+                beforeColor = session.doc
+                editingColor = true
+            }
+        }
+    }
+
+    private func colorSwatch(_ name: String, _ colors: [RGBA], symbol: String? = nil, selected: Bool,
+                             action: @escaping () -> Void) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
         return Button {
             PolishHaptics.selection()
-            withAnimation(motion) {
-                session.applyStyle(\.background, .solid(color))
-            }
+            action()
         } label: {
-            Circle()
-                .fill(Color(uiColor: color.ui))
-                .overlay(
-                    Circle().strokeBorder(
-                        selected ? Brand.tint : Color.primary.opacity(0.18),
-                        lineWidth: selected ? 2.5 : 0.75
-                    )
-                )
+            LinearGradient(colors: colors.isEmpty ? [Brand.wash] : colors.map { Color(uiColor: $0.ui) }, startPoint: .leading, endPoint: .trailing)
                 .overlay {
-                    if selected {
-                        Image(systemName: "checkmark")
-                            .font(.system(size: 13, weight: .bold))
-                            .foregroundStyle(Color(uiColor: color.contrast.ui))
+                    if let symbol {
+                        Image(systemName: symbol)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(colors.isEmpty ? Brand.tint : .white)
+                            .shadow(color: .black.opacity(colors.isEmpty ? 0 : 0.5), radius: 1.5)
                     }
                 }
-                .frame(width: 34, height: 34)
-                .frame(maxWidth: .infinity, minHeight: 44)
+                .frame(height: 32)
+                .clipShape(shape)
+                .overlay(shape.strokeBorder(selected ? Brand.tint : Color.primary.opacity(0.14), lineWidth: selected ? 2.5 : 0.75))
+                .frame(minHeight: 44)
                 .contentShape(Rectangle())
         }
         .buttonStyle(PolishPressStyle())
-        .accessibilityLabel(label)
+        .accessibilityLabel(name)
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
@@ -560,6 +537,7 @@ struct PolishStylePane: View {
                 .font(.label(17, relativeTo: .headline))
 
             styleSlider("Padding", symbol: "arrow.up.left.and.arrow.down.right", key: \.padding, range: 0...0.25)
+            styleSlider("Inset", symbol: "square.inset.filled", key: \.inset, range: 0...0.1)
             styleSlider("Corners", symbol: "square.on.square.intersection.dashed", key: \.radius, range: 0...0.08)
             styleSlider("Shadow", symbol: "shadow", key: \.shadow, range: 0...1)
 
@@ -576,8 +554,44 @@ struct PolishStylePane: View {
                     }
                 }
             }
+
+            HStack(spacing: 14) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Position")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Text(session.doc.style.place.title)
+                        .font(.read(13, relativeTo: .footnote))
+                }
+                Spacer(minLength: 0)
+                placePad
+            }
         }
         .polishStudioCard()
+    }
+
+    /// Nine spots for the picture: the middle, or run into an edge or a corner.
+    private var placePad: some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.fixed(44), spacing: 0), count: 3), spacing: 0) {
+            ForEach(PolishStyle.Place.allCases, id: \.self) { spot in
+                let selected = session.doc.style.place == spot
+                Button {
+                    PolishHaptics.selection()
+                    withAnimation(motion) { session.applyStyle(\.place, spot) }
+                } label: {
+                    RoundedRectangle(cornerRadius: selected ? 4 : 3, style: .continuous)
+                        .fill(selected ? Brand.tint : Color.primary.opacity(0.2))
+                        .frame(width: selected ? 24 : 12, height: selected ? 17 : 8)
+                        .frame(width: 44, height: 34)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(PolishPressStyle())
+                .accessibilityLabel(spot.title)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+        .frame(width: 132)
+        .background(Brand.wash, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
     private func frameChip(_ frame: PolishStyle.Frame) -> some View {
@@ -595,8 +609,16 @@ struct PolishStylePane: View {
                             RoundedRectangle(cornerRadius: 8, style: .continuous)
                                 .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75)
                         )
+                        .background {
+                            if frame == .glass {
+                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    .fill(Color.primary.opacity(0.18))
+                                    .strokeBorder(Color.primary.opacity(0.3), lineWidth: 0.75)
+                                    .padding(-4)
+                            }
+                        }
 
-                    if frame != .none {
+                    if frame.hasBar {
                         HStack(spacing: 3) {
                             Circle().fill(Color(red: 1, green: 0.37, blue: 0.34)).frame(width: 5, height: 5)
                             Circle().fill(Color(red: 1, green: 0.74, blue: 0.18)).frame(width: 5, height: 5)
@@ -629,7 +651,7 @@ struct PolishStylePane: View {
             )
         }
         .buttonStyle(PolishPressStyle())
-        .accessibilityLabel("\(frame.rawValue.capitalized) window frame")
+        .accessibilityLabel(frame.title)
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
@@ -747,6 +769,7 @@ struct PolishStylePane: View {
         case .wide: "rectangle.ratio.16.to.9"
         case .classic: "rectangle.ratio.4.to.3"
         case .square: "square"
+        case .portrait: "rectangle.ratio.3.to.4"
         case .tall: "rectangle.portrait"
         case .x: "bubble.left.and.text.bubble.right"
         case .linkedin: "briefcase"
@@ -754,33 +777,6 @@ struct PolishStylePane: View {
     }
 
     // MARK: State Helpers
-
-    private var backgroundKind: Background {
-        switch session.doc.style.background {
-        case .none: .none
-        case .solid: .solid
-        case .gradient: .gradient
-        case .blurred: .blurred
-        }
-    }
-
-    private func chooseBackground(_ kind: Background) {
-        let value: PolishStyle.Background = switch kind {
-        case .none: .none
-        case .solid: .solid(rememberedSolid)
-        case .gradient: .gradient(rememberedGradient)
-        case .blurred: .blurred
-        }
-        session.applyStyle(\.background, value)
-    }
-
-    private func rememberBackground(_ background: PolishStyle.Background) {
-        switch background {
-        case .solid(let color): rememberedSolid = color
-        case .gradient(let index): rememberedGradient = min(max(index, 0), Gradients.all.count - 1)
-        case .none, .blurred: break
-        }
-    }
 
     private func style<Value>(_ key: WritableKeyPath<PolishStyle, Value>) -> Binding<Value> {
         Binding(

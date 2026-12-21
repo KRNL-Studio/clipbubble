@@ -225,10 +225,10 @@ private func pickModelTests() {
     check(model.tool == .select && model.pane == .style, "leaving the redaction inspector stops covering items")
     let previousStyle = PolishPreset.last
     defer { PolishPreset.last = previousStyle }
-    PolishPreset.last = PolishPreset.gradient.style
+    PolishPreset.last = PolishPreset.match.style
     model.beginRedacting(original: true)
     model.rememberStyle()
-    check(PolishPreset.last == PolishPreset.gradient.style, "redacting does not reset the regular editor's style")
+    check(PolishPreset.last == PolishPreset.match.style, "redacting does not reset the regular editor's style")
     check(model.tool == .pick && model.pane == .redact && model.doc.style.isPlain,
           "direct redaction opens the original image with manual picking active")
     check(PolishTool.allCases.filter { $0.key == PolishTool.pick.key }.count == 1, "the click-to-redact key is its own")

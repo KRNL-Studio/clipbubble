@@ -139,7 +139,12 @@ private enum PolishExportDestination {
     case copy, photos, share, history
 }
 
-private let polishPaletteNames = ["Red", "Orange", "Yellow", "Green", "Blue", "Purple", "White", "Black"]
+/// The colors a kind of mark is offered, with their names.
+private func polishPalette(_ kind: Mark.Kind?) -> [(RGBA, String)] {
+    kind == .marker
+        ? Array(zip(Mark.markerColors, ["Yellow", "Green", "Pink", "Blue", "Orange", "Purple"]))
+        : Array(zip(RGBA.palette, ["Red", "Orange", "Yellow", "Green", "Blue", "Purple", "White", "Black"]))
+}
 
 private struct PolishWorkspace: View {
     private struct Toast: Equatable {
@@ -507,9 +512,9 @@ private struct PolishWorkspace: View {
             if showsColors {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 7) {
-                        ForEach(Array(zip(RGBA.palette, polishPaletteNames)), id: \.0) { color, name in
+                        ForEach(polishPalette(mark.kind), id: \.0) { color, name in
                             quickColorDot(color, label: name, selected: mark.color == color) {
-                                applyQuickColor(color, to: mark)
+                                applyQuickColor(color)
                             }
                         }
                     }
@@ -536,7 +541,7 @@ private struct PolishWorkspace: View {
                 .accessibilityLabel("Edit Text")
             }
 
-            if mark.kind != .highlight {
+            if mark.kind != .highlight && mark.kind != .marker {
                 Button {
                     PolishHaptics.light()
                     session.cancelInteraction?()
@@ -763,17 +768,9 @@ private struct PolishWorkspace: View {
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
-    private func applyQuickColor(_ color: RGBA, to mark: Mark) {
+    private func applyQuickColor(_ color: RGBA) {
         PolishHaptics.selection()
-        if mark.kind == .redact {
-            let before = session.doc
-            var updated = mark
-            updated.color = color
-            session.replace(updated)
-            session.commit(before)
-        } else {
-            session.setInk(color, \.color, on: \.color, commitChange: true)
-        }
+        session.setColor(color)
     }
 
     // MARK: Bottom Tool Dock
@@ -1046,7 +1043,7 @@ private struct PolishWorkspace: View {
         session.cancelInteraction?()
         let exportedSnapshot = session.doc
         let doc = session.input.original(exportedSnapshot)
-        let retina = session.retina
+        let retina = session.retina, colors = session.pictureColors
         let exportScale: CGFloat
         if memoryLimited {
             guard let fitted = PolishActionMemory.exportScale(for: doc, size: session.input.originalSize, retina: retina) else {
@@ -1063,7 +1060,7 @@ private struct PolishWorkspace: View {
         Task {
             defer { exportPhase = .idle }
             guard let png = await Task.detached(priority: .userInitiated, operation: {
-                autoreleasepool { PolishRenderer.png(doc, scale: exportScale, reuseRedactions: false) }
+                autoreleasepool { PolishRenderer.png(doc, scale: exportScale, reuseRedactions: false, picture: colors) }
             }).value else {
                 PolishHaptics.error()
                 error = memoryLimited ? "The shared image couldn’t be rendered." : "The source image may have been removed from ClipBubble."
@@ -1325,7 +1322,7 @@ private struct PolishTextComposer: View {
                             .foregroundStyle(Brand.muted)
 
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 38), spacing: 8)], spacing: 8) {
-                            ForEach(Array(zip(RGBA.palette, polishPaletteNames)), id: \.0) { color, name in
+                            ForEach(polishPalette(.text), id: \.0) { color, name in
                                 Button {
                                     PolishHaptics.selection()
                                     updateColor(color)
@@ -1470,7 +1467,7 @@ private struct PolishInspector: View {
                     } else if session.tool == .pick {
                         redactionCard
                     } else if let kind {
-                        if kind != .highlight && (kind != .redact || activeRedaction == .solid) {
+                        if showsPalette(kind) {
                             paletteCard
                         }
                         parameters(kind)
@@ -1506,14 +1503,24 @@ private struct PolishInspector: View {
                 colorStart = nil
             }) {
                 PolishColorPicker(color: Binding(
-                    get: { session.selected?.color ?? session.ink.color },
-                    set: { applyColor($0, commit: colorStart == nil) }
+                    get: { session.selected?.color ?? session.ink.color(for: kind) },
+                    set: { session.setColor($0, commit: colorStart == nil) }
                 )) { showingColors = false }
             }
             .onDisappear { finishSlider() }
         }
 
         .tint(Brand.tint)
+    }
+
+    private func showsPalette(_ kind: Mark.Kind) -> Bool {
+        switch kind {
+        case .highlight: false
+        case .redact: activeRedaction == .solid
+        // Every magnifier starts with a white rim, and only one that's there can be changed.
+        case .loupe: session.selected != nil
+        default: true
+        }
     }
 
     private var cropCard: some View {
@@ -1576,7 +1583,7 @@ private struct PolishInspector: View {
                 .font(.caption.weight(.bold))
                 .foregroundStyle(Brand.muted)
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 42), spacing: 8)], spacing: 8) {
-                ForEach(Array(zip(RGBA.palette, polishPaletteNames)), id: \.0) { color, name in
+                ForEach(polishPalette(kind), id: \.0) { color, name in
                     swatch(color, label: name)
                 }
                 Button {
@@ -1603,19 +1610,35 @@ private struct PolishInspector: View {
         if kind == .redact {
             redactionCard
         } else if kind == .highlight {
-            if session.tool == .highlight {
-                HStack(spacing: 12) {
-                    IconTile(symbol: "light.max", color: K.apricot, size: 36, filled: true)
-                    Text("Drag around an area on the screenshot to spotlight it.")
-                        .font(.subheadline)
-                        .foregroundStyle(Brand.muted)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .polishStudioCard()
+            if session.tool == .highlight { tip("light.max", "Drag around an area on the screenshot to spotlight it.") }
+        } else if kind == .marker {
+            if session.tool == .marker { tip("highlighter", "Drag across the words. They stay readable on light and dark screenshots.") }
+        } else if kind == .loupe {
+            zoomCard
+            if session.tool == .loupe {
+                tip("plus.magnifyingglass", "Tap what you want enlarged, or drag out from its middle. Covered areas stay covered in the glass.")
             }
         } else {
             markAppearanceCard(kind)
         }
+    }
+
+    private func tip(_ symbol: String, _ text: String) -> some View {
+        HStack(spacing: 12) {
+            IconTile(symbol: symbol, color: K.apricot, size: 36, filled: true)
+            Text(text)
+                .font(.subheadline)
+                .foregroundStyle(Brand.muted)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .polishStudioCard()
+    }
+
+    private var zoomCard: some View {
+        let zoom = Binding(get: { session.selected?.size ?? session.ink.zoom },
+                           set: { session.setInk($0, \.zoom, on: \.size, commitChange: sliderStart == nil) })
+        return slider("Zoom", zoom, range: Mark.zoom, step: 0.1, readout: Double(zoom.wrappedValue).formatted(.number.precision(.fractionLength(1))) + "×")
+            .polishStudioCard()
     }
 
     private func markAppearanceCard(_ kind: Mark.Kind) -> some View {
@@ -1685,10 +1708,10 @@ private struct PolishInspector: View {
     }
 
     private func swatch(_ color: RGBA, label: String) -> some View {
-        let current = session.selected?.color ?? session.ink.color
+        let current = session.selected?.color ?? session.ink.color(for: kind)
         return Button {
             PolishHaptics.selection()
-            applyColor(color, commit: true)
+            session.setColor(color)
         } label: {
             Circle()
                 .fill(Color(uiColor: color.ui))
@@ -1710,20 +1733,23 @@ private struct PolishInspector: View {
     }
 
     private func slider(_ title: String, _ binding: Binding<CGFloat>, range: ClosedRange<CGFloat>, suffix: String) -> some View {
-        let formatted = "\(Int(binding.wrappedValue.rounded())) \(suffix)"
-        return VStack(alignment: .leading, spacing: 6) {
+        slider(title, binding, range: range, step: 1, readout: "\(Int(binding.wrappedValue.rounded())) \(suffix)")
+    }
+
+    private func slider(_ title: String, _ binding: Binding<CGFloat>, range: ClosedRange<CGFloat>, step: CGFloat, readout: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text(title)
                     .font(.subheadline.weight(.semibold))
                 Spacer()
-                Text(formatted)
+                Text(readout)
                     .font(.caption.weight(.bold).monospacedDigit())
                     .foregroundStyle(Brand.muted)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 4)
                     .background(Brand.wash, in: Capsule())
             }
-            Slider(value: binding, in: range, step: 1) { Text(title) } onEditingChanged: { editing in
+            Slider(value: binding, in: range, step: step) { Text(title) } onEditingChanged: { editing in
                 if editing {
                     sliderStart = session.doc
                 } else {
@@ -1737,17 +1763,6 @@ private struct PolishInspector: View {
     private func finishSlider() {
         if let sliderStart { session.commit(sliderStart) }
         sliderStart = nil
-    }
-
-    private func applyColor(_ color: RGBA, commit: Bool) {
-        if var mark = session.selected, mark.kind == .redact {
-            let before = session.doc
-            mark.color = color
-            session.replace(mark)
-            if commit { session.commit(before) }
-        } else {
-            session.setInk(color, \.color, on: \.color, commitChange: commit)
-        }
     }
 
     private func ink<T>(_ key: WritableKeyPath<PolishInk, T>, mark: WritableKeyPath<Mark, T>) -> Binding<T> {

@@ -59,7 +59,7 @@ enum PolishRenderFixtures {
         var measure = mark(.measure, [point(185, 168), point(369, 183)], 0xC87CFF)
         measure.size = 32
 
-        var annotations = PolishDoc(source: url, size: size, style: PolishPreset.builtIn[3].style)
+        var annotations = PolishDoc(source: url, size: size, style: PolishStyle(background: .gradient(2), padding: 0.08, radius: 0.02, shadow: 0.6, frame: .light))
         annotations.marks = [
             mark(.highlight, [point(16, 18), point(148, 120)], 0),
             arrow, box, ellipse, text, rotatedText, step, measure,

@@ -16,6 +16,22 @@ struct Ink: Codable, Equatable {
     var pill = false
     var doubleHead = false
     var redaction: Mark.Redaction = .solid
+    // Optional, so what earlier versions saved still opens.
+    var marker: RGBA?
+    var zoom: CGFloat?
+
+    /// The color the next mark of a kind gets. A highlighter is yellow until you say otherwise, whatever the arrows are.
+    func color(for kind: Mark.Kind?) -> RGBA {
+        switch kind {
+        case .marker: return marker ?? Mark.markerColor
+        case .loupe: return .white
+        default: return color
+        }
+    }
+
+    mutating func use(_ c: RGBA, for kind: Mark.Kind?) {
+        if kind == .marker { marker = c } else { color = c }
+    }
 
     private static let key = "polish.ink"
     static var saved: Ink {
@@ -28,6 +44,8 @@ final class PolishModel: ObservableObject {
     let source: CGImage
     /// A smaller copy for crop mode and quick thumbnails.
     let preview: CGImage
+    /// The screenshot's own colors, for backgrounds that match it.
+    let pictureColors: ColorSet
     let name: String
 
     @Published var doc: PolishDoc {
@@ -127,6 +145,7 @@ final class PolishModel: ObservableObject {
         source = image
         name = url.deletingPathExtension().lastPathComponent
         preview = PolishRenderer.thumbnail(image, maxSide: 2400)
+        pictureColors = ColorSet(picture: preview)
         let d = PolishDoc(source: url, size: CGSize(width: image.width, height: image.height))
         doc = d
         cropDraft = d.crop
@@ -137,12 +156,23 @@ final class PolishModel: ObservableObject {
 
     // MARK: Marks
 
+    private var edge: (crop: CGRect, color: RGBA)?
+    /// The color most of the kept part's edge has.
+    func edgeColor(_ crop: CGRect) -> RGBA {
+        if let edge, edge.crop == crop { return edge.color }
+        let k = CGFloat(preview.width) / CGFloat(source.width)
+        let part = CGRect(x: crop.minX * k, y: crop.minY * k, width: crop.width * k, height: crop.height * k).integral
+        let color = PolishRenderer.edgeColor(of: preview.cropping(to: part) ?? preview)
+        edge = (crop, color)
+        return color
+    }
+
     /// One unit of stroke width, in source pixels.
     var unit: CGFloat { max(1, CGFloat(max(source.width, source.height)) / 900) }
 
     func newMark(_ kind: Mark.Kind, at p: CGPoint) -> Mark {
         var m = Mark(kind, kind == .pen ? [p] : [p, p])
-        m.color = ink.color
+        m.color = ink.color(for: kind)
         m.width = ink.width * unit
         m.fill = ink.fill
         m.pill = ink.pill
@@ -153,6 +183,7 @@ final class PolishModel: ObservableObject {
         case .step: m.size = (30 * unit * ink.size).rounded(); m.number = doc.nextStep
         case .measure: m.size = 22 * unit; m.width = max(unit * 2, 2)
         case .redact: m.color = Mark.inkColor
+        case .loupe: m.size = ink.zoom ?? 2
         default: break
         }
         return m
@@ -256,6 +287,76 @@ final class PolishModel: ObservableObject {
         PolishPreset.last = p.style
     }
 
+    var ground: PolishStyle.Ground? { doc.style.ground }
+
+    /// The colors in use, or the ones a painted background would get.
+    var tint: Backdrop.Tint { doc.style.tint ?? lastTint }
+    private var lastTint = Backdrop.Tint.picture
+
+    private func setBackground(_ background: PolishStyle.Background, _ key: String = "bg") {
+        lastTint = tint
+        edit(key) { $0.style.use(background) }
+    }
+
+    func choose(_ ground: PolishStyle.Ground) {
+        guard ground != self.ground else { return }
+        switch ground {
+        case .none: setBackground(.none)
+        case .scene(let kind): setBackground(.scene(Backdrop(kind, tint)))
+        case .blurred: setBackground(.blurred)
+        case .photo: if let name = photos.first { use(photo: name) } else { choosePhoto() }
+        }
+    }
+
+    func choose(_ tint: Backdrop.Tint, dragging: Bool = false) {
+        setBackground(doc.style.tinted(tint), dragging ? "bgcolor" : "bg")
+        lastTint = tint
+    }
+
+    var canShuffle: Bool { doc.style.shuffled != nil }
+
+    /// The same background, arranged differently.
+    func shuffle() {
+        guard let next = doc.style.shuffled else { return }
+        edit("shuffle") { $0.style.background = next }
+    }
+
+    /// Pictures added as backgrounds, newest first.
+    @Published private(set) var photos = PhotoBackdrop.recent
+
+    func use(photo name: String) {
+        setBackground(.photo(name))
+    }
+
+    func add(photo url: URL) {
+        // A big picture takes a moment to read.
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let name = PhotoBackdrop.add(url, keeping: PolishPreset.photos)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard let name else { self.say("That picture couldn’t be read", "exclamationmark.triangle"); return }
+                self.photos = PhotoBackdrop.recent
+                self.use(photo: name)
+            }
+        }
+    }
+
+    func choosePhoto() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.image]
+        panel.message = "Choose a picture to put behind your screenshots."
+        panel.prompt = "Use Picture"
+        panel.begin { [weak self] answer in
+            if answer == .OK, let url = panel.url { self?.add(photo: url) }
+        }
+    }
+
+    /// The picture on this Mac's desktop.
+    func useWallpaper(_ screen: NSScreen?) {
+        guard let screen = screen ?? NSScreen.main, let url = NSWorkspace.shared.desktopImageURL(for: screen) else { return }
+        add(photo: url)
+    }
+
     func saveAsPreset(_ name: String) {
         let n = name.trimmingCharacters(in: .whitespaces)
         guard !n.isEmpty else { return }
@@ -324,7 +425,7 @@ final class PolishModel: ObservableObject {
         thumbnailWork?.cancel()
         let request = UUID()
         thumbnailRequest = request
-        let doc = self.doc, src = preview, list = presets
+        let doc = self.doc, src = preview, list = presets, colors = pictureColors
         let kx = CGFloat(src.width) / CGFloat(source.width), ky = CGFloat(src.height) / CGFloat(source.height)
         let work = DispatchWorkItem { [weak self] in
             var d = doc
@@ -342,7 +443,7 @@ final class PolishModel: ObservableObject {
                 d.style = p.style
                 // About 130 px across: sharp at 2× in a 66-point chip.
                 let one = PolishLayout(doc: d, scale: 1).canvas
-                if let img = PolishRenderer.render(d, source: src, scale: 130 / max(one.width, one.height)) {
+                if let img = PolishRenderer.render(d, source: src, scale: 130 / max(one.width, one.height), picture: colors) {
                     out[p.name] = NSImage(cgImage: img, size: NSSize(width: img.width, height: img.height))
                 }
             }
@@ -374,9 +475,10 @@ final class PolishModel: ObservableObject {
         let source: CGImage
         let scale: CGFloat
         let cached: Data?
+        let picture: ColorSet
 
         func png() -> Data? {
-            cached ?? PolishRenderer.render(doc, source: source, scale: scale, reuseRedactions: false)
+            cached ?? PolishRenderer.render(doc, source: source, scale: scale, reuseRedactions: false, picture: picture)
                 .flatMap(PolishRenderer.png)
         }
     }
@@ -387,7 +489,7 @@ final class PolishModel: ObservableObject {
         rememberStyle()
         let scale = exportScale
         let cached = lastExport.flatMap { $0.doc == doc && $0.scale == scale ? $0.data : nil }
-        return Export(doc: doc, source: source, scale: scale, cached: cached)
+        return Export(doc: doc, source: source, scale: scale, cached: cached, picture: pictureColors)
     }
 
     private static let copyQueue = DispatchQueue(label: "clipbubble.editor-copy", qos: .userInitiated)
@@ -1057,15 +1159,17 @@ struct PolishView: View {
 private struct PolishToolbar: View {
     @ObservedObject var model: PolishModel
     let canvas: PolishCanvas
+    /// A window near its smallest size, where the crop buttons and Redact need the room between the tools.
+    @State private var tight = false
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: tight ? 6 : 10) {
             Color.clear.frame(width: 72)  // the traffic lights
             ForEach(Array(PolishTool.groups.enumerated()), id: \.offset) { i, group in
                 if i > 0 { Divider().frame(height: 18) }
-                HStack(spacing: 2) {
+                HStack(spacing: tight ? 0 : 2) {
                     ForEach(group) { t in
-                        ToolButton(tool: t, on: model.tool == t) {
+                        ToolButton(tool: t, on: model.tool == t, width: tight ? 28 : 30) {
                             if t == .crop && model.tool == .crop { model.finishCrop() } else { model.tool = t }
                         }
                     }
@@ -1073,7 +1177,7 @@ private struct PolishToolbar: View {
             }
             if model.tool != .crop {
                 Button { model.beginRedacting() } label: {
-                    Label("Redact", systemImage: "eye.slash").font(.label(13))
+                    Label("Redact", systemImage: "eye.slash").font(.label(13)).fixedSize()
                         .padding(.horizontal, 10).frame(height: 30)
                         .foregroundStyle(model.pane == .redact ? K.ink : Color.primary)
                         .background(model.pane == .redact ? K.apricot : Color.primary.opacity(0.1),
@@ -1090,6 +1194,7 @@ private struct PolishToolbar: View {
                     Button("Done") { model.finishCrop() }.controlSize(.small).buttonStyle(ClipButton(primary: true)).help("Apply the crop  Return")
                     Divider().frame(height: 18)
                 }
+                .fixedSize()
                 .transition(.move(edge: .trailing).combined(with: .opacity))
             }
             IconButton(symbol: "arrow.uturn.backward", help: "Undo  ⌘Z", disabled: !model.history.canUndo) { model.undo() }
@@ -1110,6 +1215,7 @@ private struct PolishToolbar: View {
         .padding(.horizontal, 12)
         .frame(height: 52)
         .animation(Motion.snappy, value: model.tool == .crop)
+        .onGeometryChange(for: Bool.self) { $0.size.width < 980 } action: { tight = $0 }
     }
 }
 
@@ -1117,6 +1223,7 @@ private struct ToolButton: View {
     let tool: PolishTool
     @Environment(\.colorScheme) private var scheme
     let on: Bool
+    var width: CGFloat = 30
     let action: () -> Void
     @State private var hover = false
 
@@ -1124,7 +1231,7 @@ private struct ToolButton: View {
         Button(action: action) {
             Image(systemName: tool.symbol)
                 .font(.system(size: 13.5, weight: on ? .semibold : .regular))
-                .frame(width: 30, height: 28)
+                .frame(width: width, height: 28)
                 .foregroundStyle(on ? (scheme == .dark ? K.ink : K.sheet) : Color.primary.opacity(0.88))
                 .background(RoundedRectangle(cornerRadius: 7, style: .continuous)
                     .fill(on ? (scheme == .dark ? K.sheet : K.ink) : Color.primary.opacity(hover ? 0.08 : 0)))
@@ -1262,10 +1369,16 @@ private struct Section<Content: View>: View {
     @ViewBuilder var content: Content
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
-            Text(title.uppercased()).font(.fact(10.5)).tracking(0.5).foregroundStyle(.secondary)
+            SectionTitle(title)
             content
         }
     }
+}
+
+private struct SectionTitle: View {
+    let title: String
+    init(_ title: String) { self.title = title }
+    var body: some View { Text(title.uppercased()).font(.fact(10.5)).tracking(0.5).foregroundStyle(.secondary).fixedSize() }
 }
 
 private struct SliderRow: View {
@@ -1281,120 +1394,131 @@ private struct SliderRow: View {
     static func whole(_ v: CGFloat) -> Int { v.isFinite ? Int(v.rounded()) : 0 }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack {
-                Text(title).font(.read(12))
-                Spacer()
-                Text(format(value))
-                    .font((active ? Font.label(11.5) : .read(11.5)).monospacedDigit())
-                    .foregroundStyle(active ? Color.primary : Color.secondary)
-            }
+        HStack(spacing: 8) {
+            Text(title).font(.read(12)).frame(width: 52, alignment: .leading)
             Slider(value: $value, in: range) { dragging in
                 active = dragging
                 editing(dragging)
             }
             .controlSize(.small)
+            .accessibilityLabel(title)
+            Text(format(value))
+                .font((active ? Font.label(11.5) : .read(11.5)).monospacedDigit())
+                .foregroundStyle(active ? Color.primary : Color.secondary)
+                .frame(width: 28, alignment: .trailing)
         }
+        .frame(height: 20)
         .animation(.easeOut(duration: 0.12), value: active)
     }
 }
 
 private struct StylePane: View {
     @ObservedObject var model: PolishModel
-    @State private var naming = false
-    @State private var presetName = ""
+    @State private var hovered: PolishStyle.Ground?
+
+    private var style: PolishStyle { model.doc.style }
 
     private func bind<T>(_ key: WritableKeyPath<PolishStyle, T>, _ id: String) -> Binding<T> {
         Binding(get: { model.doc.style[keyPath: key] }, set: { v in model.edit(id) { $0.style[keyPath: key] = v } })
     }
 
-    private var isBackground: (PolishStyle.Background) -> Bool { { model.doc.style.background == $0 } }
+    private func slider(_ title: String, _ key: WritableKeyPath<PolishStyle, CGFloat>, to top: CGFloat) -> SliderRow {
+        SliderRow(title: title, value: bind(key, title), range: 0...top, format: { "\(SliderRow.whole($0 / top * 100))" },
+                  editing: { model.hold($0 ? title : nil) })
+    }
 
     var body: some View {
-        Section(title: "Background") {
-            LazyVGrid(columns: Array(repeating: GridItem(.fixed(34), spacing: 6), count: 6), alignment: .leading, spacing: 6) {
-                Swatch(on: isBackground(.none), help: "None") { Checker() }
-                    .onTapGesture { model.edit("bg") { $0.style.background = .none } }
-                Swatch(on: isBackground(.blurred), help: "Blurred screenshot") {
-                    // A control should never redisplay a private original, even as a thumbnail.
-                    LinearGradient(colors: [K.ink, K.focus, K.apricot], startPoint: .bottomLeading, endPoint: .topTrailing)
-                        .overlay(Image(systemName: "drop.halffull").font(.system(size: 13)).foregroundStyle(K.sheet))
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                SectionTitle("Background")
+                Text((hovered ?? model.ground)?.title ?? "Classic").font(.read(11.5)).foregroundStyle(.secondary).lineLimit(1)
+                Spacer(minLength: 0)
+                Button { model.shuffle() } label: {
+                    Label("Shuffle", systemImage: "shuffle").font(.label(11.5)).labelStyle(.titleAndIcon)
+                        .padding(.horizontal, 7).frame(height: 22)
+                        .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .contentShape(Rectangle())
                 }
-                .onTapGesture { model.edit("bg") { $0.style.background = .blurred } }
-                ForEach(Gradients.all.indices, id: \.self) { i in
-                    Swatch(on: isBackground(.gradient(i)), help: Gradients.all[i].name) {
-                        LinearGradient(colors: Gradients.all[i].colors.map { Color(nsColor: $0.ns) }, startPoint: .topLeading, endPoint: .bottomTrailing)
-                    }
-                    .onTapGesture { model.edit("bg") { $0.style.background = .gradient(i) } }
+                .buttonStyle(.plain)
+                .opacity(model.canShuffle ? 1 : 0)
+                .disabled(!model.canShuffle)
+                .help("Arrange it differently  S")
+            }
+            .frame(height: 22)
+            LazyVGrid(columns: Array(repeating: GridItem(.fixed(53), spacing: 8), count: 4), spacing: 8) {
+                ForEach(PolishStyle.Ground.all, id: \.self) { ground in
+                    ChoiceTile(on: model.ground == ground, title: ground.title, size: CGSize(width: 53, height: 38), hovered: { over in
+                        if over { hovered = ground } else if hovered == ground { hovered = nil }
+                    }, action: { model.choose(ground) }) { GroundPreview(ground: ground, model: model) }
                 }
-                ForEach([RGBA.white, Mark.paperColor, Mark.inkColor, RGBA.black], id: \.self) { c in
-                    Swatch(on: isBackground(.solid(c)), help: "Solid") { Color(nsColor: c.ns) }
-                        .onTapGesture { model.edit("bg") { $0.style.background = .solid(c) } }
-                }
-                ColorWell(color: { if case .solid(let c) = model.doc.style.background { return c }; return .white }(),
-                          alpha: false) { c in model.edit("bgcolor") { $0.style.background = .solid(c) } }
-                    .frame(width: 30, height: 30)
-                    .frame(width: 34, height: 34)
-                    .help("Any color")
+            }
+            options
+        }
+        Section(title: "Picture") {
+            VStack(spacing: 6) {
+                slider("Padding", \.padding, to: 0.25)
+                slider("Inset", \.inset, to: 0.1)
+                slider("Corners", \.radius, to: 0.08)
+                slider("Shadow", \.shadow, to: 1)
             }
         }
-        Section(title: "Shape") {
-            SliderRow(title: "Padding", value: bind(\.padding, "padding"), range: 0...0.25,
-                      editing: { model.hold($0 ? "padding" : nil) })
-            SliderRow(title: "Corners", value: bind(\.radius, "radius"), range: 0...0.08,
-                      format: { "\(SliderRow.whole($0 / 0.08 * 100))" }, editing: { model.hold($0 ? "radius" : nil) })
-            SliderRow(title: "Shadow", value: bind(\.shadow, "shadow"), range: 0...1,
-                      editing: { model.hold($0 ? "shadow" : nil) })
-        }
-        Section(title: "Window") {
-            Picker("", selection: bind(\.frame, "frame")) {
-                Text("None").tag(PolishStyle.Frame.none)
-                Text("Light").tag(PolishStyle.Frame.light)
-                Text("Dark").tag(PolishStyle.Frame.dark)
+        Section(title: "Frame and position") {
+            HStack(spacing: 8) {
+                ForEach([PolishStyle.Frame.none, .light, .dark, .glass], id: \.self) { frame in
+                    ChoiceTile(on: style.frame == frame, title: frame.title, size: CGSize(width: 37, height: 38),
+                         action: { model.edit("frame") { $0.style.frame = frame } }) { FramePreview(frame: frame) }
+                }
+                Spacer(minLength: 0).frame(maxWidth: .infinity)
+                PlacePad(place: bind(\.place, "place"))
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
         }
         Section(title: "Size") {
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 4), spacing: 6) {
                 ForEach(PolishStyle.Size.allCases, id: \.self) { s in
-                    Chip(title: s.title, on: model.doc.style.size == s) { model.edit("size") { $0.style.size = s } }
+                    Chip(title: s.title, on: style.size == s) { model.edit("size") { $0.style.size = s } }
                 }
             }
             InspectorHintLabel(text: Text(sizeLine).font(.read(11.5).monospacedDigit()))
         }
-        Section(title: "Crop") {
-            HStack {
-                Button(model.tool == .crop ? "Done Cropping" : "Crop…") {
-                    if model.tool == .crop { model.finishCrop() } else { model.tool = .crop }
-                }
-                if model.doc.crop.size != CGSize(width: model.source.width, height: model.source.height) {
-                    Button("Reset") { model.resetCrop() }
-                }
-            }
-            .controlSize(.small)
-        }
-        Divider()
-        Button { presetName = ""; naming = true } label: { Label("Save Style as Preset…", systemImage: "star") }
-            .buttonStyle(.link)
-            .font(.read(12))
-            .popover(isPresented: $naming, arrowEdge: .leading) {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Name this style").font(.headline)
-                    TextField("My style", text: $presetName).frame(width: 200).onSubmit(save)
-                    HStack {
-                        Spacer()
-                        Button("Cancel") { naming = false }
-                        Button("Save", action: save).buttonStyle(ClipButton(primary: true)).disabled(presetName.trimmingCharacters(in: .whitespaces).isEmpty)
-                    }
-                }
-                .padding(16)
-            }
     }
 
-    private func save() {
-        model.saveAsPreset(presetName)
-        naming = false
+    /// What can be changed about the background that's on.
+    @ViewBuilder private var options: some View {
+        switch model.ground {
+        case .scene(let kind):
+            LazyVGrid(columns: Array(repeating: GridItem(.fixed(34), spacing: 6.4), count: 6), spacing: 6) {
+                tint(.picture, "Colors from this screenshot", model.pictureColors.colors)
+                    .overlay(Image(systemName: "photo").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(.white)
+                        .shadow(color: .black.opacity(0.5), radius: 1.5).allowsHitTesting(false))
+                ForEach(ColorSet.all, id: \.name) { set in tint(.set(set.name), set.name, set.colors) }
+                ColorWell(color: customColor ?? .white, alpha: false, on: customColor != nil) { model.choose(.custom($0), dragging: true) }
+                    .frame(width: 34, height: 20)
+                    .help("Any color")
+            }
+            if kind != .plain { slider("Grain", \.grain, to: 1) }
+        case .blurred: slider("Blur", \.soft, to: 1)
+        case .photo:
+            HStack(spacing: 8) {
+                ForEach(model.photos.prefix(3), id: \.self) { name in
+                    ChoiceTile(on: style.background == .photo(name), title: "Your picture", size: CGSize(width: 36, height: 28),
+                         action: { model.use(photo: name) }) { PhotoPreview(name: name) }
+                }
+                Spacer(minLength: 0)
+                Button("Choose…") { model.choosePhoto() }.buttonStyle(ClipButton()).help("Use a picture of your own")
+                Button("Wallpaper") { model.useWallpaper(NSApp.keyWindow?.screen) }.buttonStyle(ClipButton()).help("Use this Mac’s desktop picture")
+            }
+            .controlSize(.small)
+            slider("Blur", \.soft, to: 1)
+        case .some(.none), nil: EmptyView()
+        }
+    }
+
+    private var customColor: RGBA? { if case .custom(let c) = model.tint { return c }; return nil }
+
+    private func tint(_ tint: Backdrop.Tint, _ name: String, _ colors: [RGBA]) -> some View {
+        ChoiceTile(on: model.tint == tint, title: name, size: CGSize(width: 34, height: 20), action: { model.choose(tint) }) {
+            LinearGradient(colors: colors.map { Color(nsColor: $0.ns) }, startPoint: .leading, endPoint: .trailing)
+        }
     }
 
     private var sizeLine: String {
@@ -1403,26 +1527,132 @@ private struct StylePane: View {
     }
 }
 
-private struct Swatch<Content: View>: View {
+/// A small picture that's a choice.
+private struct ChoiceTile<Content: View>: View {
     let on: Bool
-    let help: String
+    let title: String
+    let size: CGSize
+    var hovered: (Bool) -> Void = { _ in }
+    let action: () -> Void
     @ViewBuilder var content: Content
     @State private var hover = false
 
+    private var corner: CGFloat { min(8, size.height * 0.24) }
+
     var body: some View {
-        content
-            .frame(width: 34, height: 34)
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.primary.opacity(0.12)))
-            .padding(2.5)
-            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.primary, lineWidth: on ? 2 : 0))
-            .scaleEffect(hover ? 1.06 : 1)
-            .animation(Motion.snappy, value: hover)
-            .animation(Motion.snappy, value: on)
-            .onHover { hover = $0 }
-            .contentShape(Rectangle())
-            .help(help)
-            .frame(width: 34, height: 34)
+        Button(action: action) {
+            content
+                .frame(width: size.width, height: size.height)
+                .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: corner, style: .continuous).strokeBorder(Color.primary.opacity(hover ? 0.34 : 0.13)))
+                .overlay(RoundedRectangle(cornerRadius: corner + 2.5, style: .continuous).strokeBorder(Color.primary, lineWidth: 2)
+                    .padding(-3.5).opacity(on ? 1 : 0))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .animation(.easeOut(duration: 0.12), value: hover)
+        .animation(Motion.snappy, value: on)
+        .onHover { hover = $0; hovered($0) }
+        .help(title)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(on ? .isSelected : [])
+    }
+}
+
+/// What a background tile looks like, in the colors that are on.
+private struct GroundPreview: View {
+    let ground: PolishStyle.Ground
+    @ObservedObject var model: PolishModel
+
+    var body: some View {
+        switch ground {
+        case .none: Checker()
+        case .scene(let kind): painting(kind, model.tint)
+        case .blurred:
+            // A control should never redisplay a private original, even as a thumbnail. Its colors are enough.
+            painting(.glow, .picture).overlay(Image(systemName: "drop.halffull").font(.system(size: 13, weight: .medium)).foregroundStyle(.white)
+                .shadow(color: .black.opacity(0.4), radius: 2))
+        case .photo:
+            if let name = model.photos.first { PhotoPreview(name: name) } else {
+                ZStack {
+                    Color.primary.opacity(0.06)
+                    Image(systemName: "photo.badge.plus").font(.system(size: 14)).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func painting(_ kind: Backdrop.Kind, _ tint: Backdrop.Tint) -> some View {
+        let now: Backdrop? = { if case .scene(let scene) = model.doc.style.background, scene.kind == kind { return scene }; return nil }()
+        if let image = Backdrop(kind, tint, seed: now?.seed ?? 0).tile(picture: model.pictureColors, size: CGSize(width: 106, height: 76)) {
+            Image(decorative: image, scale: 2)
+        } else { Color.clear }
+    }
+}
+
+private struct PhotoPreview: View {
+    let name: String
+    var body: some View {
+        if let image = PhotoBackdrop.image(name, side: 240) {
+            Color.clear.overlay(Image(decorative: image, scale: 2).resizable().scaledToFill()).clipped()
+        } else { Color.primary.opacity(0.08) }
+    }
+}
+
+/// A tiny window, with or without its bar or its glass.
+private struct FramePreview: View {
+    let frame: PolishStyle.Frame
+    var body: some View {
+        ZStack {
+            Color.primary.opacity(0.07)
+            if frame == .glass {
+                RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.primary.opacity(0.16))
+                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Color.primary.opacity(0.30), lineWidth: 0.75))
+                    .frame(width: 29, height: 24)
+            }
+            VStack(spacing: 0) {
+                if frame.hasBar {
+                    HStack(spacing: 1.5) {
+                        ForEach([0xFF5F57, 0xFEBC2E, 0x28C840], id: \.self) { Circle().fill(Color(nsColor: RGBA(hex: UInt32($0)).ns)).frame(width: 2.5, height: 2.5) }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 2.5).frame(height: 5.5)
+                    .background(Color(white: frame == .dark ? 0.17 : 0.88))
+                }
+                Color(white: frame == .dark ? 0.32 : 1)
+            }
+            .frame(width: 24, height: 19)
+            .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 3, style: .continuous).strokeBorder(Color.black.opacity(0.22), lineWidth: 0.5))
+        }
+    }
+}
+
+/// Nine spots for the picture: the middle, or run into an edge or a corner.
+private struct PlacePad: View {
+    @Binding var place: PolishStyle.Place
+    @State private var hovered: PolishStyle.Place?
+
+    var body: some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.fixed(16), spacing: 0), count: 3), spacing: 0) {
+            ForEach(PolishStyle.Place.allCases, id: \.self) { spot in
+                Button { place = spot } label: {
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                        .fill(Color.primary.opacity(place == spot ? 1 : hovered == spot ? 0.45 : 0.18))
+                        .frame(width: place == spot ? 9 : 5, height: place == spot ? 7 : 4)
+                        .frame(width: 16, height: 12.6)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .onHover { over in if over { hovered = spot } else if hovered == spot { hovered = nil } }
+                .help(spot.title)
+                .accessibilityLabel(spot.title)
+                .accessibilityAddTraits(place == spot ? .isSelected : [])
+            }
+        }
+        .frame(width: 48, height: 38)
+        .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .animation(Motion.snappy, value: place)
     }
 }
 
@@ -1461,7 +1691,7 @@ private struct Chip: View {
 }
 
 enum InspectorHint: CaseIterable, View {
-    case arrow, text, redact, pick, spotlight, measure, tools, privacy
+    case arrow, text, redact, pick, spotlight, marker, loupe, measure, tools, privacy
 
     private var message: String {
         switch self {
@@ -1470,13 +1700,15 @@ enum InspectorHint: CaseIterable, View {
         case .redact: return "Covered pixels are replaced in the exported image, not just hidden."
         case .pick: return PolishModel.pickHint + " Drag across to hide several. Click a cover again to take it off."
         case .spotlight: return "Everything outside the box is dimmed. Draw several to spotlight more than one thing."
+        case .marker: return "Drag across the words. They stay readable on light and dark screenshots."
+        case .loupe: return "Click what you want enlarged, or drag out from its middle. Covered areas stay covered in the glass."
         case .measure: return "Shows the distance in the screenshot's own pixels. Hold Shift for straight lines."
-        case .tools: return "Pick a tool above, or press its key: A for an arrow, R for a box, T for text, B to redact, X to redact with a click. ⌥-click reaches marks stacked underneath."
+        case .tools: return "Press a key to switch tools at any time. ⌥‑click reaches marks stacked underneath."
         case .privacy: return "Text is read on this Mac. Check the result: anything missed can be covered with the Redact tool."
         }
     }
 
-    var body: some View { InspectorHintLabel(text: Text(message).font(.read(self == .tools ? 12 : 11.5))) }
+    var body: some View { InspectorHintLabel(text: Text(message).font(.read(11.5))) }
 }
 
 private struct InspectorHintLabel: View {
@@ -1498,7 +1730,7 @@ private struct MarkupPane: View {
     var body: some View {
         if let kind {
             Section(title: model.selected != nil ? "Selected \(title(kind))" : "New \(title(kind))") { EmptyView() }
-            if kind != .redact && kind != .highlight { colors }
+            if kind != .redact && kind != .highlight && kind != .loupe { colors(kind) }
             if [.arrow, .line, .rect, .ellipse, .pen].contains(kind) {
                 SliderRow(title: "Width", value: Binding(
                     get: { model.selected.map { $0.width / model.unit } ?? model.ink.width },
@@ -1543,6 +1775,15 @@ private struct MarkupPane: View {
                     set: { v in model.edit("number" + m.id.uuidString) { _ in }; model.update(m.id) { $0.number = max(1, v) } }), in: 1...99)
                     .font(.read(12))
             }
+            if kind == .loupe {
+                SliderRow(title: "Zoom", value: Binding(
+                    get: { model.selected?.size ?? model.ink.zoom ?? 2 },
+                    set: { v in model.style("zoom", ink: { $0.zoom = v }, mark: { $0.size = v }) }),
+                          range: Mark.zoom, format: { String(format: "%.1f×", $0) },
+                          editing: { model.hold($0 ? model.selection.map { "zoom" + $0.uuidString } : nil) })
+                InspectorHint.loupe
+            }
+            if kind == .marker { InspectorHint.marker }
             if kind == .highlight {
                 InspectorHint.spotlight
             }
@@ -1550,21 +1791,22 @@ private struct MarkupPane: View {
                 InspectorHint.measure
             }
             if model.selected != nil {
-                HStack(spacing: 6) {
-                    Button { model.duplicateSelection() } label: { Label("Duplicate", systemImage: "plus.square.on.square") }
+                HStack(spacing: 4) {
+                    Button { model.duplicateSelection() } label: { Image(systemName: "plus.square.on.square").accessibilityLabel("Duplicate") }
                         .help("Duplicate  ⌘D")
-                    Button { model.arrangeSelection(toFront: true) } label: { Image(systemName: "square.3.layers.3d.top.filled") }
+                    Button { model.arrangeSelection(toFront: true) } label: { Image(systemName: "square.3.layers.3d.top.filled").accessibilityLabel("Bring to Front") }
                         .help("Bring to Front  ⌘]")
-                    Button { model.arrangeSelection(toFront: false) } label: { Image(systemName: "square.3.layers.3d.bottom.filled") }
+                    Button { model.arrangeSelection(toFront: false) } label: { Image(systemName: "square.3.layers.3d.bottom.filled").accessibilityLabel("Send to Back") }
                         .help("Send to Back  ⌘[")
                     Spacer(minLength: 0)
-                    Button(role: .destructive) { model.deleteSelection() } label: { Label("Delete", systemImage: "trash") }
+                    Button(role: .destructive) { model.deleteSelection() } label: { Label("Delete", systemImage: "trash").fixedSize() }
                         .help("Delete  ⌫")
                 }
-                .controlSize(.small)
+                .buttonStyle(ClipButton())
             }
             Divider()
         } else {
+            toolList
             InspectorHint.tools
             Divider()
         }
@@ -1572,18 +1814,28 @@ private struct MarkupPane: View {
             .buttonStyle(ClipButton())
     }
 
+    /// Every tool by name, for anyone who doesn't know the icons yet.
+    private var toolList: some View {
+        LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)], spacing: 6) {
+            ForEach(PolishTool.groups.joined().filter { $0 != .select && $0 != .crop }) { tool in ToolRow(tool: tool) { model.tool = tool } }
+        }
+    }
+
     private func title(_ k: Mark.Kind) -> String {
         switch k {
         case .rect: return "box"
         case .highlight: return "spotlight"
+        case .marker: return "highlighter"
+        case .loupe: return "magnifier"
         default: return k.rawValue
         }
     }
 
-    private var colors: some View {
-        let current = model.selected?.color ?? model.ink.color
+
+    private func colors(_ kind: Mark.Kind) -> some View {
+        let current = model.selected?.color ?? model.ink.color(for: kind)
         return HStack(spacing: 4) {
-            ForEach(RGBA.palette, id: \.self) { c in
+            ForEach(kind == .marker ? Mark.markerColors : RGBA.palette, id: \.self) { c in
                 Circle()
                     .fill(Color(nsColor: c.ns))
                     .frame(width: 18, height: 18)
@@ -1591,38 +1843,66 @@ private struct MarkupPane: View {
                     .padding(2)
                     .overlay(Circle().strokeBorder(Color.primary, lineWidth: current == c ? 2 : 0))
                     .contentShape(Circle())
-                    .onTapGesture { model.style("color", ink: { $0.color = c }, mark: { $0.color = c }) }
+                    .onTapGesture { model.style("color", ink: { $0.use(c, for: kind) }, mark: { $0.color = c }) }
             }
-            ColorWell(color: current, alpha: true) { c in model.style("color", ink: { $0.color = c }, mark: { $0.color = c }) }
+            ColorWell(color: current, alpha: true) { c in model.style("color", ink: { $0.use(c, for: kind) }, mark: { $0.color = c }) }
                 .frame(width: 22, height: 22)
                 .help("Any color")
         }
     }
 }
 
-/// A rainbow swatch that opens the system color panel, for any color beyond the presets.
+private struct ToolRow: View {
+    let tool: PolishTool
+    let action: () -> Void
+    @State private var hover = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: tool.symbol).font(.system(size: 12)).frame(width: 17)
+                Text(tool.title).font(.read(12)).lineLimit(1).fixedSize()
+                Spacer(minLength: 0)
+                Text(tool.key.uppercased()).font(.fact(10)).foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 7)
+            .frame(height: 28)
+            .background(Color.primary.opacity(hover ? 0.12 : 0.055), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hover = $0 }
+        .animation(.easeOut(duration: 0.12), value: hover)
+        .accessibilityLabel(tool.title)
+    }
+}
+
+/// A rainbow swatch that opens the system color panel, for any color beyond the presets. Shows the color once it's in use.
 private struct ColorWell: View {
     let color: RGBA
     let alpha: Bool
+    var on = false
     let changed: (RGBA) -> Void
     @State private var hover = false
 
     var body: some View {
         GeometryReader { g in
-            let d = min(g.size.width, g.size.height)
+            let corner = g.size.width > g.size.height * 1.3 ? g.size.height * 0.24 : g.size.height / 2
+            let shape = RoundedRectangle(cornerRadius: corner, style: .continuous), inner = g.size.height * 0.22
             ZStack {
-                Circle().fill(AngularGradient(colors: [.red, .yellow, .green, .cyan, .blue, .purple, .red], center: .center))
-                Circle().fill(Color(nsColor: color.ns)).padding(d * 0.22)
-                    .overlay(Circle().strokeBorder(Color.white.opacity(0.9), lineWidth: 1.5).padding(d * 0.22))
+                shape.fill(AngularGradient(colors: [.red, .yellow, .green, .cyan, .blue, .purple, .red], center: .center))
+                RoundedRectangle(cornerRadius: max(1, corner - inner * 0.6), style: .continuous).fill(Color(nsColor: color.ns)).padding(inner)
+                    .overlay(RoundedRectangle(cornerRadius: max(1, corner - inner * 0.6), style: .continuous).strokeBorder(Color.white.opacity(0.9), lineWidth: 1.25).padding(inner))
             }
-            .frame(width: d, height: d)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay(RoundedRectangle(cornerRadius: corner + 2.5, style: .continuous).strokeBorder(Color.primary, lineWidth: 2).padding(-3.5).opacity(on ? 1 : 0))
         }
-        .scaleEffect(hover ? 1.08 : 1)
-        .animation(Motion.snappy, value: hover)
+        .animation(Motion.snappy, value: on)
+        .brightness(hover ? 0.06 : 0)
         .onHover { hover = $0 }
         .contentShape(Rectangle())
         .onTapGesture { ColorPanelLink.shared.open(color, alpha: alpha, changed) }
+        .accessibilityLabel("Any color")
+        .accessibilityAddTraits(.isButton)
     }
 }
 
@@ -1694,10 +1974,13 @@ private struct PolishBottomBar: View {
                                removable: !PolishPreset.builtIn.contains { $0.name == p.name },
                                apply: { model.apply(p) }, remove: { model.removePreset(p) })
                 }
+                SaveLook(model: model)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
         }
+        // More looks carry on past the edge.
+        .mask(HStack(spacing: 0) { Color.black; LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing).frame(width: 22) })
     }
 
     @ViewBuilder private var actions: some View {
@@ -1726,6 +2009,49 @@ private struct PolishBottomBar: View {
     }
 }
 
+/// The last tile of the strip: keeps the style that's on as a look of your own.
+private struct SaveLook: View {
+    @ObservedObject var model: PolishModel
+    @State private var naming = false
+    @State private var name = ""
+    @State private var hover = false
+
+    var body: some View {
+        Button { name = ""; naming = true } label: {
+            VStack(spacing: 4) {
+                Image(systemName: "plus").font(.system(size: 13, weight: .medium)).foregroundStyle(.secondary)
+                    .frame(width: 66, height: 40)
+                    .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(hover ? 0.5 : 0.24), style: StrokeStyle(lineWidth: 1, dash: [3, 3])))
+                Text("Save look").font(.read(10.5)).foregroundStyle(.secondary).lineLimit(1)
+            }
+            .frame(width: 70)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hover = $0 }
+        .help("Keep this style for other screenshots")
+        .popover(isPresented: $naming, arrowEdge: .top) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Name this look").font(.label(13))
+                TextField("My look", text: $name).frame(width: 200).onSubmit(save)
+                HStack {
+                    Spacer()
+                    Button("Cancel") { naming = false }.buttonStyle(ClipButton())
+                    Button("Save", action: save).buttonStyle(ClipButton(primary: true)).disabled(name.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+            }
+            .padding(16)
+        }
+    }
+
+    private func save() {
+        guard !name.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+        model.saveAsPreset(name)
+        naming = false
+    }
+}
+
 private struct PresetChip: View {
     let preset: PolishPreset
     let image: NSImage?
@@ -1750,7 +2076,7 @@ private struct PresetChip: View {
         .onHover { hover = $0 }
         .contentShape(Rectangle())
         .onTapGesture(perform: apply)
-        .contextMenu { if removable { Button("Remove Preset", role: .destructive, action: remove) } }
+        .contextMenu { if removable { Button("Remove Look", role: .destructive, action: remove) } }
     }
 }
 

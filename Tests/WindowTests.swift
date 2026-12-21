@@ -6,16 +6,30 @@ func windowTests() {
           !prompt.contains("clipboard_history") && !prompt.contains("clipboard_get") && !prompt.contains("clipboard_set"),
           "the setup prompt verifies available tools without reading or changing clips")
     // An unordered panel receives no display frames. Its dismissal must still complete exactly once.
+    // A busy main queue can outlive one run-loop pass, even after the fade deadline has elapsed.
+    func waitForFade(_ ready: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(2)
+        while !ready(), Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        return ready()
+    }
+
     let floating = FloatingPanel(size: NSSize(width: 64, height: 64), keyable: false)
     var finished = 0
     floating.fade.to(0, over: 0.025) { finished += 1 }
-    RunLoop.main.run(until: Date().addingTimeInterval(0.07))
-    check(!floating.isVisible && floating.alphaValue == 0 && finished == 1,
+    let dismissed = waitForFade { finished > 0 }
+    check(dismissed && !floating.isVisible && floating.alphaValue == 0 && finished == 1,
           "an inactive display cannot strand a fading panel")
-    floating.fade.to(0, over: 0.025) { finished += 1 }
+
+    // Wait for the queue to service a later deadline before asserting that the cancelled work never ran.
+    var staleDismissal = false
+    var pastDeadline = false
+    floating.fade.to(0, over: 0.025) { staleDismissal = true }
     floating.fade.to(1, over: 0)
-    RunLoop.main.run(until: Date().addingTimeInterval(0.07))
-    check(floating.alphaValue == 1 && finished == 1,
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { pastDeadline = true }
+    let drained = waitForFade { pastDeadline }
+    check(drained && floating.alphaValue == 1 && !staleDismissal && finished == 1,
           "restoring a panel cancels the previous dismissal deadline")
 
     let nav = AppNav()

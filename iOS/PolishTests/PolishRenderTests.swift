@@ -86,12 +86,16 @@ final class PolishRenderTests: XCTestCase {
     }
 
     func testPaintedBackgroundsCountTowardsTheActionsMemory() {
-        let size = CGSize(width: 1290, height: 2796)
-        var doc = PolishDoc(source: URL(fileURLWithPath: "/phone.png"), size: size, style: PolishPreset.match.style)
-        let painted = PolishActionMemory.exportEstimate(doc, size: size, scale: 1), canvas = PolishLayout(doc: doc).canvas
-        doc.style.background = .solid(.white)
-        let flat = PolishActionMemory.exportEstimate(doc, size: size, scale: 1)
-        XCTAssertEqual(painted - flat, Double(canvas.width * canvas.height * 4), accuracy: 16)
+        func painting(_ size: CGSize) -> (bytes: Double, canvas: Double) {
+            var doc = PolishDoc(source: URL(fileURLWithPath: "/phone.png"), size: size, style: PolishPreset.match.style)
+            let painted = PolishActionMemory.exportEstimate(doc, size: size, scale: 1), canvas = PolishLayout(doc: doc).canvas
+            doc.style.background = .solid(.white)
+            return (painted - PolishActionMemory.exportEstimate(doc, size: size, scale: 1), Double(canvas.width * canvas.height * 4))
+        }
+        let small = painting(CGSize(width: 1000, height: 1400)), tall = painting(CGSize(width: 1290, height: 5600))
+        XCTAssertEqual(small.bytes, small.canvas, accuracy: 16)
+        XCTAssertGreaterThan(tall.bytes, 0)
+        XCTAssertLessThan(tall.bytes, tall.canvas / 2, "a big one is painted smaller and scaled up")
     }
 
     func testActionExportShrinksToFitItsMemory() {

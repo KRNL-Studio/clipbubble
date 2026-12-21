@@ -20,11 +20,20 @@ final class Capture {
             })
     }
 
+    /// What was on the clipboard, by its hash in history and by any other it could come back as.
+    private struct Contents {
+        let hash: String
+        var same: Set<String> = []
+        func has(_ h: String) -> Bool { h == hash || same.contains(h) }
+    }
     private struct Copy {
         let kind, text: String, file: String?, hash: String, png: Data?
         let source: String, polished: Bool, at: Date
+        /// What it replaced, when that's known.
+        var before: Contents?
     }
     private enum Step { case save(Copy), drop(hash: String) }
+    private enum Outcome { case done, later, never }
 
     /// Paste-through tools like Wispr Flow put text on the clipboard, press ⌘V and then restore the old contents. Some
     /// only hand the text over when it's asked for, and take that as the paste. By `settle` that's all over. A copy that
@@ -47,9 +56,11 @@ final class Capture {
     /// What history still has to be told, oldest first. It only holds anything while the database is busy or the disk is full.
     private var steps: [Step] = []
     private var retryAt = Date.distantPast
-    /// The latest capture and the one before it, to spot tools that paste through the clipboard.
-    private var last: (hash: String, at: Date, inserted: Bool)?
-    private var previousHash: String?
+    /// The latest capture and what it replaced, to spot tools that paste through the clipboard.
+    private var last: (contents: Contents, at: Date, inserted: Bool, before: Contents?)?
+    /// Whether `last`, or what's held, is what's on the clipboard. It isn't after a password, or at launch. Then there's
+    /// no telling what a tool puts back from a new copy, so the next one gets the full time to settle.
+    private var known: Bool
     private let timer: DispatchSourceTimer
     private let onChange: (_ copied: Bool) -> Void
 
@@ -76,6 +87,7 @@ final class Capture {
         self.input = input
         self.onChange = onChange
         count = board.changeCount
+        known = board.types?.isEmpty ?? true
         seen = (count, Date(), "", false)
         timer = DispatchSource.makeTimerSource(queue: queue)
         timer.setEventHandler { [weak self] in self?.tick() }
@@ -88,15 +100,19 @@ final class Capture {
     /// Someone is about to look at history: show the newest copy without waiting for it to settle.
     func flush() { queue.async { [weak self] in self?.publishNow() } }
 
-    /// The app is quitting: save what's been copied so far.
-    func finish() {
-        queue.sync {
+    /// The app is quitting: save what's been copied so far. An app that stopped answering can keep its copy back for
+    /// minutes, and quitting doesn't wait for that.
+    func finish(within limit: TimeInterval = 1) {
+        let done = DispatchSemaphore(value: 0)
+        queue.async { [self] in
             look()
             if count != seen.count { read(settled: true) }
             publish()
             retryAt = .distantPast
             work()
+            done.signal()
         }
+        _ = done.wait(timeout: .now() + limit)
     }
 
     private func publishNow() {
@@ -112,11 +128,14 @@ final class Capture {
         let idle = input.idle()
         var (wait, leeway) = idle < 3 ? (0.12, 20) : idle < 60 ? (0.5, 80) : (1, 250)
         if count != seen.count || held != nil {
-            let due = seen.at.addingTimeInterval(count != seen.count && seen.byHand ? Self.handDelay : Self.settle)
+            let due = seen.at.addingTimeInterval(count != seen.count ? delay : Self.settle)
             (wait, leeway) = (min(0.12, max(0.01, due.timeIntervalSinceNow)), 5)
         }
         timer.schedule(deadline: .now() + wait, leeway: .milliseconds(leeway))
     }
+
+    /// How long the clipboard has to be left alone before it's read.
+    private var delay: TimeInterval { seen.byHand && known ? Self.handDelay : Self.settle }
 
     private func look() {
         let current = board.changeCount
@@ -124,7 +143,7 @@ final class Capture {
             seen = (current, Date(), NSWorkspace.shared.frontmostApplication?.localizedName ?? "Mac", input.hand() < 1)
         } else {
             let age = Date().timeIntervalSince(seen.at)
-            if count != current, age >= (seen.byHand ? Self.handDelay : Self.settle) { read(settled: age >= Self.settle) }
+            if count != current, age >= delay { read(settled: age >= Self.settle) }
             if held != nil, count == current, age >= Self.settle { publish() }
         }
         work()
@@ -136,11 +155,14 @@ final class Capture {
         if !settled, types.isEmpty || types.contains("com.apple.is-remote-clipboard") { seen.byHand = false; return }
         count = seen.count
         if let own = Self.ownWrite(count) { publish(); settledOn(own); return }
-        guard !types.isEmpty, types.isDisjoint(with: Self.skipTypes) else { publish(); return }
-        // An agent put an item from history here, in another process.
+        guard !types.isEmpty, types.isDisjoint(with: Self.skipTypes) else { publish(); known = false; return }
+        // An agent put an item from history here, in another process. Or a tool put it back.
         if types.contains(Board.itemType.rawValue), let hash = board.string(forType: Board.itemType), db.exists(hash: hash) {
+            if putBack(hash, at: seen.at) { return }
             publish()
+            let again = last?.contents.hash == hash
             settledOn(hash)
+            if again { return }
             db.bump(hash: hash, to: seen.at.timeIntervalSince1970)
             onChange(true)
             return
@@ -148,7 +170,7 @@ final class Capture {
         let found = contents()
         // Replaced while it was being read, so this might be half of one and half of the other. The next look reads the new one.
         guard board.changeCount == count else { return }
-        guard let found else { publish(); return }
+        guard let found else { publish(); known = false; return }
         let polished = found.kind == "image" && types.contains(Board.polishedType.rawValue)
         let source = polished ? "Polished" : types.contains("com.apple.is-remote-clipboard") ? "iPhone" : seen.app
         arrived(Copy(kind: found.kind, text: found.text, file: found.file, hash: found.hash, png: found.png,
@@ -156,38 +178,56 @@ final class Capture {
         if settled { publish() }
     }
 
-    /// History already has this one, so nothing before it can be a paste-through.
-    private func settledOn(_ hash: String) { last = (hash, seen.at, false); previousHash = nil }
+    /// History already has this one, so nothing before it can be a paste-through. A screenshot is a file in history and
+    /// a picture on the clipboard, which is how a tool would put it back.
+    private func settledOn(_ hash: String) {
+        last = (Contents(hash: hash, same: Set([contents()?.hash].compactMap { $0 })), seen.at, false, nil)
+        known = true
+    }
+
+    /// Whether these contents were there right before the latest copy. Then a tool only pasted that one through the
+    /// clipboard and has put things back: history forgets it, and what's back stays where it was.
+    private func putBack(_ hash: String, at: Date) -> Bool {
+        if let h = held {
+            // It never reached history.
+            guard h.before?.has(hash) == true else { return false }
+            held = nil
+            return true
+        }
+        guard let l = last, let before = l.before, before.has(hash), at.timeIntervalSince(l.at) < Self.pasteThrough else { return false }
+        // It had settled by then, and may have been saved.
+        if isWaiting(l.contents.hash) {
+            steps.removeAll { if case let .save(c) = $0 { return c.hash == l.contents.hash }; return false }
+        } else if l.inserted {
+            steps.append(.drop(hash: l.contents.hash))
+        }
+        last = (before, at, false, nil)
+        known = true
+        return true
+    }
 
     private func arrived(_ copy: Copy) {
+        var copy = copy
         if copy.hash == held?.hash, copy.polished == held?.polished { return }
-        // The earlier contents came straight back, so what's held was a paste-through. It never reached history.
-        if !copy.polished, held != nil, copy.hash == last?.hash { held = nil; return }
+        if !copy.polished, putBack(copy.hash, at: copy.at) { return }
         if let h = held {
             // Copy-on-select takes a word on the second click and its line on the third.
             if h.kind == "text", copy.kind == "text", h.source == copy.source, copy.text.contains(h.text),
                copy.at.timeIntervalSince(h.at) < Self.settle { held = nil } else { publish() }
         }
         // The same copy again is a no-op unless it was deleted or needs the Polished source.
-        if copy.hash == last?.hash,
-           copy.polished ? db.clip(hash: copy.hash)?.source == "Polished" : db.exists(hash: copy.hash) || isWaiting(copy.hash) { return }
+        if let l = last?.contents, l.has(copy.hash),
+           copy.polished ? db.clip(hash: copy.hash)?.source == "Polished" : db.exists(hash: l.hash) || isWaiting(l.hash) {
+            known = true
+            return
+        }
+        copy.before = known && !copy.polished ? last?.contents : nil
+        known = false
         let category = copy.source == "iPhone" ? "iphone" : (["image": "images", "file": "files"][copy.kind] ?? "text")
         guard Prefs.on(category) else { return }
         if copy.source == "iPhone", copy.kind == "file", Self.isEcho(copy.text.components(separatedBy: "\n"), db: db) { return }
-
-        // The same, after what was pasted through had settled and was saved: take it out again, and don't bump the
-        // restored item.
-        if !copy.polished, copy.hash == previousHash, let l = last, copy.at.timeIntervalSince(l.at) < Self.pasteThrough {
-            if isWaiting(l.hash) {
-                steps.removeAll { if case let .save(c) = $0 { return c.hash == l.hash }; return false }
-            } else if l.inserted {
-                steps.append(.drop(hash: l.hash))
-            }
-            last = (copy.hash, copy.at, false)
-            previousHash = nil
-            return
-        }
         held = copy
+        known = true
     }
 
     private func isWaiting(_ hash: String) -> Bool {
@@ -197,8 +237,7 @@ final class Capture {
     private func publish() {
         guard let copy = held else { return }
         held = nil
-        previousHash = copy.polished ? nil : last?.hash
-        last = (copy.hash, copy.at, false)
+        last = (Contents(hash: copy.hash), copy.at, false, copy.before)
         steps.append(.save(copy))
         // A database that stays locked for this long isn't coming back; don't hold ever more images in memory for it.
         if steps.count > 20 { steps.removeFirst() }
@@ -208,22 +247,26 @@ final class Capture {
     private func work() {
         guard !steps.isEmpty, Date() >= retryAt else { return }
         while let step = steps.first {
-            guard perform(step) else { retryAt = Date().addingTimeInterval(0.5); return }
+            let outcome = perform(step)
+            if outcome == .later { retryAt = Date().addingTimeInterval(0.5); return }
             steps.removeFirst()
+            guard outcome == .done else { continue }
             if case .save = step { onChange(true) } else { onChange(false) }
         }
     }
 
-    private func perform(_ step: Step) -> Bool {
+    private func perform(_ step: Step) -> Outcome {
         switch step {
-        case let .drop(hash): return db.delete(hash: hash)
+        case let .drop(hash): return db.delete(hash: hash) ? .done : .later
         case let .save(copy):
-            if let png = copy.png, let path = copy.file, !FileManager.default.fileExists(atPath: path),
-               !FileManager.default.createFile(atPath: path, contents: png) { return false }
+            if let png = copy.png, let path = copy.file, !FileManager.default.fileExists(atPath: path) {
+                // Unlike a busy database this won't pass by itself, and the copies after it shouldn't wait to find out.
+                do { try png.write(to: URL(fileURLWithPath: path), options: .atomic) } catch { return .never }
+            }
             let inserted = !db.exists(hash: copy.hash)
-            guard db.upsert(kind: copy.kind, text: copy.text, file: copy.file, source: copy.source, hash: copy.hash, at: copy.at) else { return false }
-            if last?.hash == copy.hash { last?.inserted = inserted }
-            return true
+            guard db.upsert(kind: copy.kind, text: copy.text, file: copy.file, source: copy.source, hash: copy.hash, at: copy.at) else { return .later }
+            if last?.contents.hash == copy.hash { last?.inserted = inserted }
+            return .done
         }
     }
 

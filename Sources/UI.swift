@@ -164,9 +164,10 @@ final class Model: ObservableObject {
         PictureText.text(of: clip) { [weak self] text in
             guard let self else { return }
             guard let text else { self.tell("No text in that picture"); return }
-            let hash = "t:" + sha(text)
-            self.db.upsert(kind: "text", text: text, file: nil, source: "Picture text", hash: hash)
-            if let copy = self.db.clip(hash: hash) { self.pick(copy, false) }
+            let copy = Clip(id: -1, kind: "text", text: text, file: nil, source: "Picture text", created: Date(), hash: "t:" + sha(text))
+            // With Copied text off it only goes to the clipboard, like any other text.
+            if Prefs.on("text") { self.db.upsert(kind: copy.kind, text: text, file: nil, source: copy.source, hash: copy.hash) }
+            self.pick(self.db.clip(hash: copy.hash) ?? copy, false)
         }
     }
 
@@ -273,7 +274,11 @@ final class Model: ObservableObject {
     func finishDeleting(wait: Bool = false) {
         leavingWork?.cancel()
         let rows = leaving
-        guard !rows.isEmpty else { return }
+        guard !rows.isEmpty else {
+            // One that's already under way counts too.
+            if wait { Self.deletes.sync {} }
+            return
+        }
         withAnimation(Motion.reduced ? nil : Motion.snappy) { leaving = [] }
         let work = { [weak self] in
             let left = rows.filter { !Self.deletesDB.delete(ids: [$0.clip.id], at: $0.at) }
@@ -1642,8 +1647,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ n: Notification) {
-        capture?.finish()
         model.finishDeleting(wait: true)
+        capture?.finish()
+        DB.scrubNow()
         screencapture?.restore()
         PolishHandoffs.clear()
     }

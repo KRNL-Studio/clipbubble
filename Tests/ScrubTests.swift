@@ -30,6 +30,10 @@ func scrubTests() {
     check(db.delete(hash: short) && db.delete(hash: "t:" + sha(long)), "a delete says it worked")
     check(until(4) { !onDisk("PRIVATE-SHORT") && !onDisk("PRIVATE-LONG-") && !onDisk("PRIVATE-TAIL") }, "deleted text is gone from every file")
     check(db.exists(hash: kept) && onDisk("keep me"), "and the rest is still there")
+    let quitting = add("PRIVATE-QUITTING")
+    db.delete(hash: quitting)
+    DB.scrubNow()
+    check(!onDisk("PRIVATE-QUITTING"), "quitting right after a delete doesn't leave it for the next launch")
     add("PRIVATE-CLEARED")
     check(db.deleteAll() && !onDisk("PRIVATE-CLEARED") && !onDisk("keep me"), "Clear all leaves no text behind, at once")
 

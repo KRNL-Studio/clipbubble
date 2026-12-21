@@ -34,14 +34,21 @@ enum PictureText {
             FileHandle.standardOutput.write(Data(text.utf8))
             exit(0)
         }
-        var unreadable: [String] = []
-        for _ in 0..<40 {
-            // An app that quit takes no more interest; one picture is as long as that takes to notice.
-            guard on, suits, getppid() != 1, let clip = db.nextUnread(skipping: unreadable) else { exit(0) }
+        // An app that quit takes no more interest; one picture is as long as that takes to notice.
+        exit(readWaiting(db, while: { on && suits && getppid() != 1 }) ? more : 0)
+    }
+
+    /// Reads up to `limit` pictures. True when it got that far, so there may be more. Ones that can't be opened are left
+    /// for another time and don't count, or enough of them would have the app start a helper over and over.
+    static func readWaiting(_ db: DB, limit: Int = 40, while wanted: () -> Bool = { true }) -> Bool {
+        var unreadable: [String] = [], read = 0
+        while read < limit {
+            guard wanted(), unreadable.count < 500, let clip = db.nextUnread(skipping: unreadable) else { return false }
             guard let text = autoreleasepool(invoking: { words(in: clip) }) else { unreadable.append(clip.hash); continue }
-            guard on, db.saveWords(text, hash: clip.hash) else { exit(0) }
+            guard wanted(), db.saveWords(text, hash: clip.hash) else { return false }
+            read += 1
         }
-        exit(more)
+        return true
     }
 
     /// What a clip's pictures say, empty when that's nothing. Nil when one is there but can't be opened, which may pass.
@@ -49,7 +56,12 @@ enum PictureText {
         let paths = clip.kind == "image" ? [clip.file].compactMap { $0 } : clip.paths.filter(isImagePath)
         var found: [String] = []
         for path in paths.prefix(8) {
-            guard FileManager.default.fileExists(atPath: path) else { continue }
+            guard FileManager.default.fileExists(atPath: path) else {
+                // On a drive that isn't connected it may be back. Anywhere else it's gone.
+                let parts = path.split(separator: "/", maxSplits: 2)
+                if parts.first == "Volumes", parts.count > 1, !FileManager.default.fileExists(atPath: "/Volumes/\(parts[1])") { return nil }
+                continue
+            }
             guard FileManager.default.isReadableFile(atPath: path),
                   let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil) else { return nil }
             // Upright, and no larger than a screen: recognition gains nothing from more.
@@ -92,7 +104,7 @@ enum PictureText {
             DispatchQueue.main.async {
                 helper = nil
                 finished()
-                if again || p.terminationStatus == more { again = false; check() }
+                if again || (p.terminationReason == .exit && p.terminationStatus == more) { again = false; check() }
             }
         }
         do { try p.run(); helper = p } catch { helper = nil }

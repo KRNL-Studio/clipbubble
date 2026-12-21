@@ -83,6 +83,15 @@ func undoTests() {
     model.clearHistory()
     check(model.clips.isEmpty && model.recent.isEmpty && model.leaving.isEmpty, "Clear all empties the lists at once")
     check(until { DB().clips().isEmpty && DB.leaving.sql.isEmpty }, "and history with them")
+
+    // Clear all and quit at once, while something else is writing.
+    fill(all)
+    sqlite3_open(Paths.db.path, &writer)
+    sqlite3_exec(writer, "BEGIN IMMEDIATE", nil, nil, nil)
+    model.clearHistory()
+    DispatchQueue.global().asyncAfter(deadline: .now() + 0.6) { sqlite3_exec(writer, "ROLLBACK", nil, nil, nil); sqlite3_close(writer) }
+    model.finishDeleting(wait: true)
+    check(DB().clips().isEmpty, "quitting waits for Clear all")
 }
 
 /// Finding a picture by its text, from pixels to the row that shows it.
@@ -121,6 +130,18 @@ func pictureTests() {
     chmod(locked.path, 0)
     check(PictureText.words(in: add(locked, ago: 5)) == nil, "one that can't be opened now is left for later")
     check(db.nextUnread(skipping: ["f:" + sha(locked.path)])?.hash == blank.hash, "without holding up the others")
+    // However many can't be opened, the rest are read and there's no reason to start again.
+    let more = (0..<4).map { i -> Clip in
+        let url = testHome.appendingPathComponent("locked \(i).png")
+        try? Data("x".utf8).write(to: url)
+        chmod(url.path, 0)
+        return add(url, ago: Double(i))
+    }
+    check(!PictureText.readWaiting(db, limit: 3), "a run that only met unreadable pictures doesn't ask for another")
+    check(db.words(in: [receipt.hash])[receipt.hash]?.contains("48213") == true, "and still got to the older ones")
+    check(PictureText.words(in: Clip(id: 9, kind: "file", text: "/Volumes/Not Connected/a.png", file: nil, source: "Downloads", created: Date(), hash: "f:drive")) == nil,
+          "one on a drive that isn't connected is left for later")
+    for c in more { db.delete(hash: c.hash) }
     db.delete(hash: "f:" + sha(locked.path))
 
     // A search in the panel and in History.
@@ -146,6 +167,12 @@ func pictureTests() {
     model.pickClip = { c, paste, _, done in picked = paste ? nil : c; done(true) }
     model.copyText(in: receipt)
     check(until { picked != nil } && picked?.kind == "text" && picked?.text == text, "Copy Text copies what was read")
+    Prefs.set("text", false)
+    picked = nil
+    db.delete(hash: "t:" + sha(text ?? ""))
+    model.copyText(in: receipt)
+    check(until { picked != nil } && picked?.text == text && !db.exists(hash: "t:" + sha(text ?? "")), "with Copied text off it isn't saved")
+    Prefs.set("text", true)
     model.copyText(in: blank)
     check(until { model.notice == "No text in that picture" }, "and says when there's none")
 

@@ -93,8 +93,8 @@ final class DB {
     /// call rewrites the file once to drop those. Every call folds the log into the database and empties it.
     /// Slow enough to keep off the main thread. False when another connection was in the way: a later call catches up.
     @discardableResult
-    func scrub() -> Bool {
-        if schemaVersion() == 2, run("VACUUM") { _ = run("PRAGMA user_version = 3") }
+    func scrub(rewriting: Bool = true) -> Bool {
+        if rewriting, schemaVersion() == 2, run("VACUUM") { _ = run("PRAGMA user_version = 3") }
         guard let s = prepare("PRAGMA wal_checkpoint(TRUNCATE)", []) else { return false }
         defer { sqlite3_finalize(s) }
         return sqlite3_step(s) == SQLITE_ROW && sqlite3_column_int(s, 0) == 0
@@ -115,6 +115,12 @@ final class DB {
             // Someone was reading: try again, less and less often.
             if !DB(timeout: 1).scrub(), delay < 600 { scrubSoon(after: delay * 4) }
         }
+    }
+
+    /// The app is quitting, so there's no soon.
+    static func scrubNow() {
+        guard scrubLock.withLock({ scrubPending }) else { return }
+        DB(timeout: 0.25).scrub(rewriting: false)
     }
 
     private func schemaVersion() -> Int? {

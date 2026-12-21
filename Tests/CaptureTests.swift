@@ -19,6 +19,8 @@ private final class Clipboard {
 
     init(_ input: Capture.Input = .atWork) {
         db.deleteAll()
+        // One clipboard's own change must not pass for another's: they all count from the start.
+        Capture.ignoreChange(-1, hash: "")
         capture = Capture(board: board, input: input) { [weak self] c in
             guard let self else { return }
             self.lock.withLock { self.told.append(c) }
@@ -62,8 +64,19 @@ private final class Promise: NSObject, NSPasteboardItemDataProvider {
     init(_ text: String) { self.text = text }
     func pasteboard(_ p: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
         lock.withLock { if at == nil { at = Date() } }
+        if stall > 0 { usleep(UInt32(stall * 1_000_000)) }
         item.setString(text, forType: type)
     }
+    /// How long the app takes to answer.
+    var stall: TimeInterval = 0
+}
+
+private func picture(_ gray: CGFloat) -> Data {
+    let c = CGContext(data: nil, width: 40, height: 30, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    c.setFillColor(CGColor(gray: gray, alpha: 1))
+    c.fill(CGRect(x: 0, y: 0, width: 40, height: 30))
+    return PolishRenderer.png(c.makeImage()!)!
 }
 
 func captureTests() {
@@ -101,6 +114,17 @@ func captureTests() {
         c.put("slow dictation"); pause(1.1); c.put("mine")
         check(until { c.quiet == 1 && !c.has("slow dictation") }, "one that had settled is taken out again")
         check(c.history == ["mine"], "and what was there before stays, got \(c.history)")
+    }
+
+    // Two quick copies right after a screenshot was put on the clipboard are both kept.
+    do {
+        let c = Clipboard()
+        c.board.clearContents()
+        c.board.setData(picture(0.4), forType: .png)
+        Capture.ignoreChange(c.board.changeCount, hash: "f:shot")
+        pause(0.9)
+        c.put("first after a shot"); pause(0.45); c.put("second after a shot")
+        check(until { c.copied == 2 }, "two quick copies after a screenshot are both kept, got \(c.history)")
     }
 
     // Never the first to ask for text that a tool is about to paste.
@@ -152,6 +176,29 @@ func captureTests() {
         c.put("last words")
         c.capture.finish()
         check(c.has("last words"), "and a copy made right before quitting is saved")
+        let stuck = Promise("never mind"), item = NSPasteboardItem()
+        stuck.stall = 2.5
+        item.setDataProvider(stuck, forTypes: [.string])
+        c.board.clearContents()
+        c.board.writeObjects([item])
+        let began = Date()
+        c.capture.finish(within: 0.5)
+        let took = Date().timeIntervalSince(began)
+        check(took < 1.5, "an app that stopped answering doesn't hold up quitting, got \(took) s")
+        RunLoop.current.run(until: Date().addingTimeInterval(2.6))
+    }
+
+    // A picture that can't be written doesn't keep the copies after it out of history.
+    do {
+        let c = Clipboard(), images = Paths.images.path
+        chmod(images, 0o500)
+        c.board.clearContents()
+        c.board.setData(picture(0.2), forType: .png)
+        pause(0.9)
+        c.put("after the picture")
+        check(until { c.has("after the picture") }, "a copy after a picture that can't be written is saved")
+        check(c.copied == 1 && c.history == ["after the picture"], "and the picture isn't announced, got \(c.copied)")
+        chmod(images, 0o700)
     }
 
     // Another process is writing. The copy waits for it, and is only announced once it's saved.
@@ -180,5 +227,51 @@ func captureTests() {
         check(until { c.copied == 1 }, "which counts as a copy")
         check(c.db.clips(limit: 9).map(\.hash) == [hash, "t:" + sha("newer")], "and moves the screenshot up instead of saving it twice")
     }
+    DB().deleteAll()
+}
+
+/// A paste-through when what's put back isn't something history knows by that name: it was there before ClipBubble started,
+/// it's a password, it's the picture of a screenshot, or it's an item that was picked.
+func pasteThroughTests() {
+    let board = NSPasteboard(name: .init("clipbubble-capture-" + UUID().uuidString)), db = DB()
+    let shot = testHome.appendingPathComponent("restored shot.png"), item = "t:" + sha("an item")
+    try? picture(0.5).write(to: shot)
+    func fill(_ before: String) {
+        board.clearContents()
+        switch before {
+        case "a screenshot": board.setData(picture(0.5), forType: .png)
+        case "a password": board.setString("hunter2", forType: .string); board.setString("", forType: .init("org.nspasteboard.ConcealedType"))
+        case "an item": Board.write(db.clip(hash: item)!, to: board)
+        default: board.setString("from before", forType: .string)
+        }
+    }
+    for before in ["something from before launch", "a password", "a screenshot", "an item"] {
+        for stay in [0.3, 0.5] {
+            db.deleteAll()
+            db.insertIfMissing(kind: "text", text: "an item", source: "Notes", hash: item, created: Date())
+            board.clearContents()
+            if before.hasPrefix("something") { fill(before) }
+            let capture = Capture(board: board, input: .atWork) { _ in }
+            pause(0.15)
+            if !before.hasPrefix("something") {
+                fill(before)
+                if before == "a screenshot" {
+                    db.insertIfMissing(kind: "file", text: shot.path, source: "Screenshot", hash: "f:" + sha(shot.path), created: Date())
+                    Capture.ignoreChange(board.changeCount, hash: "f:" + sha(shot.path))
+                }
+                pause(0.9)
+            }
+            let known = db.clips().map(\.hash)
+            board.clearContents()
+            board.setString("dictated", forType: .string)
+            pause(stay)
+            fill(before)
+            pause(1)
+            check(!db.exists(hash: "t:" + sha("dictated")), "text pasted through \(before) for \(stay) s isn't kept")
+            if !before.hasPrefix("something") { check(db.clips().map(\.hash) == known, "and \(before) isn't saved again") }
+            withExtendedLifetime(capture) {}
+        }
+    }
+    board.releaseGlobally()
     DB().deleteAll()
 }

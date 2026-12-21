@@ -1100,7 +1100,7 @@ private struct PolishToolbar: View {
                 Button("Zoom Out  ⌘−") { canvas.zoomStep(in: false) }
             } label: {
                 Text(model.zoom == 1 ? "Fit" : "\(Int((model.zoom * 100).rounded()))%")
-                    .font(.system(size: 11, weight: .medium).monospacedDigit())
+                    .font(.label(11.5).monospacedDigit())
                     .frame(width: 40)
             }
             .menuStyle(.borderlessButton)
@@ -1206,7 +1206,7 @@ private struct ToastPill: View {
 
 private extension View {
     func pill() -> some View {
-        font(.system(size: 12, weight: .medium))
+        font(.label(12.5))
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
             .background(K.key, in: RoundedRectangle(cornerRadius: 8))
@@ -1283,10 +1283,10 @@ private struct SliderRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack {
-                Text(title).font(.system(size: 12))
+                Text(title).font(.read(12))
                 Spacer()
                 Text(format(value))
-                    .font(.system(size: 11, weight: active ? .semibold : .regular).monospacedDigit())
+                    .font((active ? Font.label(11.5) : .read(11.5)).monospacedDigit())
                     .foregroundStyle(active ? Color.primary : Color.secondary)
             }
             Slider(value: $value, in: range) { dragging in
@@ -1361,7 +1361,7 @@ private struct StylePane: View {
                     Chip(title: s.title, on: model.doc.style.size == s) { model.edit("size") { $0.style.size = s } }
                 }
             }
-            InspectorHintLabel(text: Text(sizeLine).font(.system(size: 11).monospacedDigit()))
+            InspectorHintLabel(text: Text(sizeLine).font(.read(11.5).monospacedDigit()))
         }
         Section(title: "Crop") {
             HStack {
@@ -1377,7 +1377,7 @@ private struct StylePane: View {
         Divider()
         Button { presetName = ""; naming = true } label: { Label("Save Style as Preset…", systemImage: "star") }
             .buttonStyle(.link)
-            .font(.system(size: 12))
+            .font(.read(12))
             .popover(isPresented: $naming, arrowEdge: .leading) {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Name this style").font(.headline)
@@ -1447,7 +1447,7 @@ private struct Chip: View {
     var body: some View {
         Button(action: action) {
             Text(title)
-                .font(.system(size: 11, weight: on ? .semibold : .regular))
+                .font(on ? .label(11.5) : .read(11.5))
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
                 .frame(maxWidth: .infinity)
@@ -1476,7 +1476,7 @@ enum InspectorHint: CaseIterable, View {
         }
     }
 
-    var body: some View { InspectorHintLabel(text: Text(message).font(.system(size: self == .tools ? 12 : 11))) }
+    var body: some View { InspectorHintLabel(text: Text(message).font(.read(self == .tools ? 12 : 11.5))) }
 }
 
 private struct InspectorHintLabel: View {
@@ -1520,7 +1520,7 @@ private struct MarkupPane: View {
                 Toggle("Arrow at both ends", isOn: Binding(
                     get: { model.selected?.doubleHead ?? model.ink.doubleHead },
                     set: { v in model.style("double", ink: { $0.doubleHead = v }, mark: { $0.doubleHead = v }) }))
-                    .font(.system(size: 12))
+                    .font(.read(12))
                 InspectorHint.arrow
             }
             if kind == .text || kind == .step {
@@ -1534,14 +1534,14 @@ private struct MarkupPane: View {
                 Toggle("Background pill", isOn: Binding(
                     get: { model.selected?.pill ?? model.ink.pill },
                     set: { v in model.style("pill", ink: { $0.pill = v }, mark: { $0.pill = v }) }))
-                    .font(.system(size: 12))
+                    .font(.read(12))
                 InspectorHint.text
             }
             if kind == .step, let m = model.selected {
                 Stepper("Number \(m.number)", value: Binding(
                     get: { m.number },
                     set: { v in model.edit("number" + m.id.uuidString) { _ in }; model.update(m.id) { $0.number = max(1, v) } }), in: 1...99)
-                    .font(.system(size: 12))
+                    .font(.read(12))
             }
             if kind == .highlight {
                 InspectorHint.spotlight

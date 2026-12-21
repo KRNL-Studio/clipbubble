@@ -46,10 +46,11 @@ struct CoverChoices: View {
             ForEach(Mark.Redaction.allCases, id: \.self) { mode in
                 let active = current == mode
                 Button { choose(mode) } label: {
-                    HStack(spacing: 7) {
-                        CoverSample(mode: mode)
+                    HStack(spacing: 0) {
+                        CoverSample(mode: mode).padding(.trailing, 7)
                         Text(mode.title).font(.label(fontSize, relativeTo: .subheadline))
-                        Spacer(minLength: 0)
+                            .lineLimit(1).minimumScaleFactor(0.85)
+                        Spacer(minLength: 3)
                         if active {
                             Image(systemName: "checkmark").font(.system(size: 10, weight: .bold))
                                 .accessibilityHidden(true)

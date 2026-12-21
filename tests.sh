@@ -1,20 +1,21 @@
 #!/bin/zsh
 # Runs the Swift tests, the Linux suite, and the Windows sync suite when dotnet is installed.
-# Parts that don't depend on each other run at the same time: half as many as this computer has cores, or TEST_JOBS.
+# Parts that don't depend on each other run at the same time: all but two of this computer's cores, or TEST_JOBS.
+# They wait on timers far more than they compute, so even a small machine runs two.
 set -e
 cd "$(dirname "$0")"
 mkdir -p .build
 LOGS=$(mktemp -d)
 trap 'rm -rf "$LOGS"' EXIT
-JOBS=${TEST_JOBS:-$(( $(sysctl -n hw.ncpu) / 2 ))}
-(( JOBS > 0 )) || JOBS=1
+JOBS=${TEST_JOBS:-$(( $(sysctl -n hw.ncpu) - 2 ))}
+(( JOBS > 1 || ${TEST_JOBS:-0} )) || JOBS=2
 
 swiftc -Onone -wmo -num-threads $(sysctl -n hw.ncpu) -swift-version 5 $(ls Sources/*.swift | grep -v main.swift) \
   Tests/*.swift Tests/fixtures/polish/PolishRenderFixtures.swift -o .build/tests
 
 # Each part is one process with its own data. Whatever isn't named here runs together in the first one, so a new group
 # can't be left out. "window" needs the old database that "store" upgrades, so those two stay together.
-PARTS=("bubble" "bubble-shots" "direct" "bubble-use" "bubble-picks" "capture" "editor redact" "folder link" "polish onboarding screencapture")
+PARTS=("capture" "bubble" "link" "direct" "bubble-use" "bubble-picks" "editor redact" "badge folder" "polish onboarding screencapture" "bubble-shots")
 REST=(${(f)"$(.build/tests --groups)"})
 for group in ${=PARTS}; do REST=(${REST:#$group}); done
 PARTS=("$REST" $PARTS)

@@ -848,9 +848,7 @@ struct Row: View, Equatable {
     @ViewBuilder private var name: some View {
         let size = KRNLTokens.FontSize.accessoryRow
         if let match {
-            let hit = Text(verbatim: match.hit).font(.label(size))
-            Text("\(Text(verbatim: match.before))\(hit)\(Text(verbatim: match.after))")
-                .font(.read(size)).foregroundColor(secondary).lineLimit(1).truncationMode(.tail)
+            match.label(look: secondary, size: size)
         } else if let link = clip.rowLink {
             // A single line shares one truncation point, even if the host is wider than the row.
             let host = Text(verbatim: link.host).font(.label(size))
@@ -1042,8 +1040,10 @@ struct Tile: View {
     let clip: Clip
     var compact = false
     var highlighted = false
+    var side: CGFloat?
     @Environment(\.colorScheme) private var scheme
-    private var side: CGFloat { compact ? 22 : KRNLTokens.Size.tile }
+    private var edge: CGFloat { side ?? (compact ? 22 : KRNLTokens.Size.tile) }
+    private var radius: CGFloat { edge < 26 ? 5 : 7 }
     private var accent: Color { scheme == .dark ? K.coral : K.focus }
 
     var body: some View {
@@ -1065,11 +1065,11 @@ struct Tile: View {
                 symbol("text.alignleft", highlighted && compact ? accent : .primary)
             }
         }
-        .frame(width: side, height: side)
-        .clipShape(RoundedRectangle(cornerRadius: compact ? 5 : 7, style: .continuous))
+        .frame(width: edge, height: edge)
+        .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
         .overlay {
             if !compact || clip.imagePath != nil || swatch != nil {
-                RoundedRectangle(cornerRadius: compact ? 5 : 7, style: .continuous).strokeBorder(Color.primary.opacity(0.1))
+                RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(Color.primary.opacity(0.1))
             }
         }
     }
@@ -1128,6 +1128,7 @@ struct DeletedToast: View {
             .background(look.selection, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
             .environment(\.colorScheme, look.selectedScheme)
             .shadow(color: .black.opacity(0.22), radius: 10, y: 4)
+            .lineLimit(1).fixedSize()
             .transition(.move(edge: .bottom).combined(with: .opacity))
     }
 }
@@ -1250,7 +1251,7 @@ struct PanelView: View {
         HStack(spacing: 8) {
             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange).accessibilityHidden(true)
             Text(issue.title + (more > 0 ? " (and \(more) more)" : ""))
-                .font(.system(size: 12, weight: .medium)).lineLimit(1).truncationMode(.middle)
+                .font(.label(12.5)).lineLimit(1).truncationMode(.middle)
             Spacer(minLength: 0)
             Button("Details") { model.openApp(.devices) }.controlSize(.small)
         }
@@ -1337,7 +1338,7 @@ struct PanelView: View {
                 Image(systemName: "exclamationmark.triangle").foregroundStyle(.secondary)
             }
             Text(thumbnail == nil ? "Couldn’t polish image" : "Polished and copied")
-                .font(.system(size: 12, weight: .medium))
+                .font(.label(12.5))
             Spacer(minLength: 0)
             if thumbnail != nil {
                 Button("Edit") { model.openPolishEditor(source) }
@@ -1371,7 +1372,7 @@ struct PanelView: View {
                 shortcut("Delete", "⌘⌫")
                 shortcut("Undo delete", "⌘Z")
             }
-            .padding(.horizontal, 15).padding(.vertical, 9)
+            .padding(.horizontal, 15).padding(.vertical, 7)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(look.page)
@@ -1383,7 +1384,7 @@ struct PanelView: View {
             Spacer()
             ForEach(keys, id: \.self) { key in ShortcutKey(text: key) }
         }
-        .frame(height: 26)
+        .frame(height: 24)
         .accessibilityElement(children: .combine)
     }
 }
@@ -1441,7 +1442,7 @@ struct PreviewPane: View {
             } else if !clip.paths.isEmpty {
                 VStack(spacing: 10) {
                     Image(nsImage: FileIcons.icon(clip.paths[0])).resizable().frame(width: 64, height: 64)
-                    Text(clip.paths.joined(separator: "\n")).font(.system(size: 11.5)).foregroundStyle(.secondary)
+                    Text(clip.paths.joined(separator: "\n")).font(.read(12)).foregroundStyle(.secondary)
                         .multilineTextAlignment(.center).textSelection(.enabled)
                 }
                 .padding(20)
@@ -1479,7 +1480,7 @@ struct PeekView: View {
                 Text(model.leaving.isEmpty ? "RECENT" : "DELETED").font(.fact(11)).tracking(0.7)
                 if !model.leaving.isEmpty {
                     Button { model.undoDelete() } label: {
-                        Text("Undo").font(.label(12)).padding(.horizontal, 7).frame(height: PanelMetrics.hit)
+                        Text("Undo").font(.label(12)).padding(.horizontal, 7).frame(height: 22)
                     }
                     .buttonStyle(HoverButtonStyle(shape: RoundedRectangle(cornerRadius: 6), rest: 0.1))
                     .accessibilityLabel("Undo delete")

@@ -132,9 +132,23 @@ sealed partial class Db : IDisposable
     public Db(int wait = 3000)
     {
         Directory.CreateDirectory(Paths.Images);
-        if (sqlite3_open16(Paths.Db, out h) != 0) throw new IOException("Can't open " + Paths.Db);
-        sqlite3_busy_timeout(h, wait);
-        var rc = sqlite3_exec(h, Encoding.UTF8.GetBytes(@"
+        try
+        {
+            if (sqlite3_open16(Paths.Db, out h) != 0) throw new IOException("Can't open " + Paths.Db);
+            sqlite3_busy_timeout(h, wait);
+            SetUp();
+        }
+        catch
+        {
+            // Nobody gets to dispose a Db that never opened, and one left halfway through an update keeps the file locked.
+            sqlite3_close_v2(h);
+            throw;
+        }
+    }
+
+    void SetUp()
+    {
+        Script("set up", @"
             PRAGMA journal_mode=WAL;
             PRAGMA secure_delete=ON;
             CREATE TABLE IF NOT EXISTS clips(
@@ -142,17 +156,23 @@ sealed partial class Db : IDisposable
               file TEXT, source TEXT NOT NULL DEFAULT '', hash TEXT UNIQUE NOT NULL, created REAL NOT NULL);
             CREATE INDEX IF NOT EXISTS clips_created ON clips(created);
             CREATE TABLE IF NOT EXISTS forgotten(hash TEXT PRIMARY KEY, at REAL NOT NULL);
-            CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY, name TEXT NOT NULL, os TEXT NOT NULL DEFAULT '');" + "\0"), IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
-        if (rc != 0) throw new IOException($"Can't set up {Paths.Db}: " + Marshal.PtrToStringUni(sqlite3_errmsg16(h)));
+            CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY, name TEXT NOT NULL, os TEXT NOT NULL DEFAULT '');");
+        if (Scalar("PRAGMA user_version") >= 1) return;
+        // Another connection may have finished the update while this one waited for the write lock, so look again.
+        Script("update", "BEGIN IMMEDIATE;");
         // The same columns as the Mac's: where a synced item came from, and whether its bytes are still there.
         if (Scalar("PRAGMA user_version") < 1)
-            rc = sqlite3_exec(h, Encoding.UTF8.GetBytes(@"
-                BEGIN;
+            Script("update", @"
                 ALTER TABLE clips ADD COLUMN origin TEXT NOT NULL DEFAULT '';
                 ALTER TABLE clips ADD COLUMN remote INTEGER NOT NULL DEFAULT 0;
-                PRAGMA user_version = 1;
-                COMMIT;" + "\0"), IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
-        if (rc != 0) throw new IOException($"Can't update {Paths.Db}: " + Marshal.PtrToStringUni(sqlite3_errmsg16(h)));
+                PRAGMA user_version = 1;");
+        Script("update", "COMMIT;");
+    }
+
+    void Script(string what, string sql)
+    {
+        if (sqlite3_exec(h, Encoding.UTF8.GetBytes(sql + "\0"), IntPtr.Zero, IntPtr.Zero, IntPtr.Zero) != 0)
+            throw new IOException($"Can't {what} {Paths.Db}: " + Marshal.PtrToStringUni(sqlite3_errmsg16(h)));
     }
 
     /// Called with the hashes of every insert, bump or delete, from any Db in this process. Sync sets it.

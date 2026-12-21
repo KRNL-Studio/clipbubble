@@ -1,4 +1,6 @@
 import os
+import sqlite3
+import threading
 import time
 import unittest
 
@@ -34,6 +36,51 @@ class Store(unittest.TestCase):
         self.assertTrue(self.db.exists("t:y"), "an older delete loses to a newer copy")
         self.db.tombstone(Stamp("t:y", now + 1, True))
         self.assertFalse(self.db.exists("t:y"))
+
+    def make_old(self):
+        """Puts the database back to how versions before sync left it."""
+        self.db.c.executescript("""
+            BEGIN IMMEDIATE;
+            DROP TABLE clips;
+            CREATE TABLE clips(
+              id INTEGER PRIMARY KEY, kind TEXT NOT NULL, text TEXT NOT NULL DEFAULT '',
+              file TEXT, source TEXT NOT NULL DEFAULT '', hash TEXT UNIQUE NOT NULL, created REAL NOT NULL);
+            INSERT INTO clips(kind, text, hash, created) VALUES('text', 'old', 't:old', 1);
+            PRAGMA user_version = 0;
+            COMMIT;
+        """)
+
+    def test_two_connections_can_update_an_older_database_at_once(self):
+        for _ in range(40):
+            self.make_old()
+            errors, together = [], threading.Barrier(3)
+
+            def opened():
+                together.wait()
+                try:
+                    DB().c.close()
+                except sqlite3.Error as e:
+                    errors.append(str(e))
+
+            threads = [threading.Thread(target=opened) for _ in range(3)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            self.assertEqual(errors, [], "every one opens")
+            self.db.upsert("text", "after", None, "T", "t:after")
+            self.assertTrue(self.db.exists("t:old"), "the old row is still there")
+
+    def test_a_database_that_cant_be_updated_isnt_left_locked(self):
+        self.make_old()
+        # One of the two columns is there already, so adding it fails partway.
+        self.db.c.execute("ALTER TABLE clips ADD COLUMN remote INTEGER NOT NULL DEFAULT 0")
+        with self.assertRaises(sqlite3.Error) as failure:
+            DB()
+        self.db.c.execute("PRAGMA busy_timeout = 200")
+        self.db.c.execute("DROP TABLE clips")
+        self.assertIsNotNone(failure.exception)
+        DB().c.close()
 
     @staticmethod
     def on_disk(text):

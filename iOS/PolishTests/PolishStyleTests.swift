@@ -14,6 +14,24 @@ extension XCTestCase {
 
 final class PolishStyleTests: XCTestCase {
     @MainActor
+    func testDismissingStyleRestoresFullCanvasBeforeInsetUpdates() throws {
+        let preview = PolishRenderFixtures.source()
+        let input = PolishInput(url: URL(fileURLWithPath: "/fixture.png"), preview: preview,
+                                originalSize: CGSize(width: preview.width, height: preview.height))
+        let session = PolishSession(input: input, preferences: try isolatedPolishPreferences())
+        let canvas = PolishCanvasView(session: session)
+        canvas.bounds = CGRect(x: 0, y: 0, width: 402, height: 780)
+        canvas.showsStylePreview = true
+        canvas.bottomInset = 426
+        XCTAssertEqual(canvas.stage.height, 354)
+        canvas.bounds.size.height = 554
+        canvas.showsStylePreview = false
+        XCTAssertEqual(canvas.stage, canvas.bounds)
+        canvas.bottomInset = 0
+        XCTAssertEqual(canvas.stage, canvas.bounds)
+    }
+
+    @MainActor
     func testPresetsAndStyleSurviveANewEditor() throws {
         let key = "PolishStyleTests." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: key))

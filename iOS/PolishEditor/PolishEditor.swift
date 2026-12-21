@@ -168,7 +168,11 @@ private struct PolishWorkspace: View {
     @State private var toast: Toast?
     @State private var textAfterInspector: Mark?
     @State private var discard = false
-    @State private var working = false
+    // Lock edits until dismissal, but remove the progress indicator before confirming success.
+    private enum ExportPhase { case idle, preparing, complete }
+    @State private var exportPhase: ExportPhase = .idle
+    private var working: Bool { exportPhase != .idle }
+    private var showingProgress: Bool { exportPhase == .preparing || privacyWork != nil }
     @State private var error: String?
     @State private var sharing: PolishShareFile?
     @State private var lastExportedDoc: PolishDoc?
@@ -399,7 +403,7 @@ private struct PolishWorkspace: View {
             }
             .clipped()
             .overlay {
-                if working || privacyWork != nil {
+                if showingProgress {
                     VStack(spacing: 12) {
                         ProgressView()
                             .controlSize(.regular)
@@ -448,7 +452,7 @@ private struct PolishWorkspace: View {
             .animation(quickMotion, value: hasContextualBar)
             .animation(quickMotion, value: session.selected?.id)
             .animation(quickMotion, value: session.tool)
-            .animation(quickMotion, value: working || privacyWork != nil)
+            .animation(quickMotion, value: showingProgress)
         }
     }
 
@@ -1054,9 +1058,10 @@ private struct PolishWorkspace: View {
         } else {
             exportScale = PolishRenderer.exportScale(for: doc.style, retina: retina)
         }
-        working = true
+        toast = nil
+        exportPhase = .preparing
         Task {
-            defer { working = false }
+            defer { exportPhase = .idle }
             guard let png = await Task.detached(priority: .userInitiated, operation: {
                 autoreleasepool { PolishRenderer.png(doc, scale: exportScale, reuseRedactions: false) }
             }).value else {
@@ -1069,6 +1074,7 @@ private struct PolishWorkspace: View {
                 UIPasteboard.general.setData(png, forPasteboardType: UTType.png.identifier)
                 lastExportedDoc = exportedSnapshot
                 PolishHaptics.success()
+                exportPhase = .complete
                 showToast("Copied to clipboard", symbol: "checkmark.circle.fill", tone: .success)
                 if closeAfter {
                     try? await Task.sleep(for: .milliseconds(650))
@@ -1098,6 +1104,7 @@ private struct PolishWorkspace: View {
                     }
                     lastExportedDoc = exportedSnapshot
                     PolishHaptics.success()
+                    exportPhase = .complete
                     showToast("Saved to Photos", symbol: "photo.badge.checkmark.fill", tone: .success)
                     if closeAfter {
                         try? await Task.sleep(for: .milliseconds(650))
@@ -1119,10 +1126,12 @@ private struct PolishWorkspace: View {
                 if await saveToHistory?(png) == true {
                     lastExportedDoc = exportedSnapshot
                     PolishHaptics.success()
-                    showToast("Saved to History", symbol: "checkmark.circle.fill", tone: .success)
+                    // Recent already confirms the new copy. Don't show an extra banner over the canvas.
+                    exportPhase = .complete
                     if closeAfter {
-                        try? await Task.sleep(for: .milliseconds(650))
                         close()
+                    } else {
+                        showToast("Saved to History", symbol: "checkmark.circle.fill", tone: .success)
                     }
                 } else {
                     PolishHaptics.error()

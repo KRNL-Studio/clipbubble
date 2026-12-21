@@ -175,7 +175,9 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
     var bottomInset: CGFloat = 0 {
         didSet {
             guard abs(bottomInset - oldValue) > 0.5 else { return }
-            if UIAccessibility.isReduceMotionEnabled || window == nil || bounds.height <= 1 {
+            // On dismissal the toolbars take their space back in the same layout pass.
+            // Animating the former sheet inset on that shorter canvas would shrink the image twice.
+            if bottomInset <= 0 || UIAccessibility.isReduceMotionEnabled || window == nil || bounds.height <= 1 {
                 animatingInset = false
                 bottomInsetVelocity = 0
                 currentBottomInset = bottomInset
@@ -188,7 +190,8 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
     }
 
     /// Where the canvas is laid out: the view minus whatever the Style sheet covers, never collapsing completely.
-    private var stage: CGRect {
+    var stage: CGRect {
+        guard showsStylePreview else { return bounds }
         let inset = min(max(0, currentBottomInset), max(0, bounds.height - 120))
         return CGRect(x: bounds.minX, y: bounds.minY, width: bounds.width, height: bounds.height - inset)
     }

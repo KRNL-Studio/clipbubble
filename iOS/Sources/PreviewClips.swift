@@ -12,13 +12,13 @@ enum PreviewClips {
             _ = Inbox.savePNG(data, source: "Screenshot")
         }
         for (index, item) in [
-            ("The proofs are ready. Meet at the studio at ten?", "Messages"),
-            ("https://krnl.studio/clipbubble", "Safari"),
-            ("let preview = history.prefix(3)", "Xcode"),
-            ("Request two sample prints on warm white stock.", "Notes"),
-            ("https://developer.apple.com/design/", "Safari"),
-            ("Studio 4 · West entrance", "Maps"),
-            ("Order three packs of paper.", "Reminders")
+            ("Studio 04, 28 River Road", "Maps"),
+            ("Doors at 18:30. Meet me by the west entrance.", "Messages"),
+            ("https://example.com/night-shift", "Safari"),
+            ("Soundcheck at 16:00", "Calendar"),
+            ("Send the set list to Sam", "Reminders"),
+            ("#FF5010", "Shortcuts"),
+            ("Pick up the posters on the way.", "Notes")
         ].enumerated() {
             db.insertIfMissing(kind: "text", text: item.0, source: item.1, hash: "t:" + sha(item.0),
                                created: Date().addingTimeInterval(-Double(142 * index + 60)))

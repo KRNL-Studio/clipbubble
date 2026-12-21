@@ -22,9 +22,9 @@ struct SampleReceipt: View {
                 artwork.resizable().scaledToFill()
                     .frame(width: 148, height: 116).clipped().cornerRadius(9)
                 VStack(alignment: .leading, spacing: 9) {
-                    Text("Print workshop").font(.label(33)).tracking(-1.3)
-                    Text("Saturday, 10 am").font(.read(19)).foregroundStyle(K.copy)
-                    Text("Studio 4 · One place").font(.read(18)).foregroundStyle(K.copy)
+                    Text("Night Shift").font(.label(33)).tracking(-1.3)
+                    Text("Saturday · Doors at 18:30").font(.read(19)).foregroundStyle(K.copy)
+                    Text("Studio 04 · Admit one").font(.read(18)).foregroundStyle(K.copy)
                 }
             }
             Rectangle().fill(K.line).frame(height: 1)

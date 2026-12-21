@@ -390,7 +390,14 @@ static partial class Program
             }
             Check(Mascots.Builtins.Length == 1, "only one default");
             var mark = (System.Windows.Controls.Viewbox)ClipMark.Design(40);
-            Check(((System.Windows.Controls.Canvas)mark.Child).Children.Count == 2, "the bundled mark has both paths");
+            var canvas = (System.Windows.Controls.Canvas)mark.Child;
+            Check(canvas.Children.Count == 2, "the bundled mark has both paths");
+            Color Fill(System.Windows.Controls.Canvas art, int i) =>
+                ((SolidColorBrush)((System.Windows.Shapes.Path)art.Children[i]).Fill).Color;
+            Check(canvas.Width == 120 && canvas.Height == 120, "use the whole Press canvas");
+            Check(Fill(canvas, 0) == UI.HexColor("#FF5010") && Fill(canvas, 1) == UI.HexColor("#161411"), "use the Press palette");
+            var dark = (System.Windows.Controls.Viewbox)ClipMark.Design(21, Colors.Black);
+            Check(Fill((System.Windows.Controls.Canvas)dark.Child, 1) == Colors.White, "dark custom paper keeps a visible wire");
         }),
         ("mascot files keep the Mac JSON shape; remove deletes only its own files", () =>
         {

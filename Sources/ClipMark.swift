@@ -1,69 +1,85 @@
 import SwiftUI
 
-/// Two offset copies. The return stroke from the rear sheet passes through the C.
-/// This 100-unit drawing also supplies the paths for every packaged icon (Tools/Icons.swift).
-struct ClipPlate: Shape {
-    enum Layer { case front, back }
-    let layer: Layer
+/// Press. The paperclip continues past the edge of a 120-unit print.
+enum PressArtwork {
+    static let side: CGFloat = 120
+    static let orange = Color(.sRGB, red: 1, green: 80 / 255, blue: 16 / 255)
+    static let black = Color(.sRGB, red: 22 / 255, green: 20 / 255, blue: 17 / 255)
+    static let angle = CGFloat.pi * 31 / 180
+    static let center = CGPoint(x: 69, y: 53)
+    static let bend: CGFloat = 33
+    static let tip: CGFloat = 8
+    static let weight: CGFloat = 9.25
 
-    func path(in rect: CGRect) -> Path {
-        var p = Path()
-        func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
-            CGPoint(x: rect.minX + x * rect.width / 100, y: rect.minY + y * rect.height / 100)
+    // A solid cut for the search field, menu-sized art and low-resolution displays.
+    static let solid: CGPath = {
+        let spine = CGMutablePath()
+        spine.move(to: CGPoint(x: -bend, y: side))
+        spine.addLine(to: CGPoint(x: -bend, y: 0))
+        spine.addArc(center: .zero, radius: bend, startAngle: .pi, endAngle: 2 * .pi, clockwise: false)
+        spine.addLine(to: CGPoint(x: bend, y: side))
+        spine.move(to: CGPoint(x: 0, y: side))
+        spine.addLine(to: CGPoint(x: 0, y: tip))
+        let turn = CGAffineTransform(translationX: center.x, y: center.y).rotated(by: angle)
+        return spine.copy(strokingWithWidth: 2 * weight, lineCap: .round, lineJoin: .round,
+                          miterLimit: 1, transform: turn)
+    }()
+
+    /// A 45-degree screen. Dot size follows the distance to the two wire segments.
+    /// Generate it once. The icon builder and the floating bubble use the same master.
+    static let dots: [CGRect] = {
+        let pitch: CGFloat = 2.63, step = pitch / sqrt(2)
+        let cosine = cos(angle), sine = sin(angle)
+        let limit = Int(ceil((side + pitch) / step))
+        var cells = [CGRect]()
+        for column in -2...limit {
+            for row in -2...limit where (column + row).isMultiple(of: 2) {
+                let x = CGFloat(column) * step, y = CGFloat(row) * step
+                let dx = x - center.x + 1.4, dy = y - center.y - 1
+                let u = cosine * dx + sine * dy, v = cosine * dy - sine * dx
+                let arch = abs(hypot(u, min(0, v)) - bend)
+                let wire = hypot(u, min(0, v - tip))
+                let distance = (min(arch, wire) - weight) / 7.6
+                let q = max(0, min(1, (1 - distance) / 2))
+                let fringe = 0.225 * (1 - q) * max(0, 1 - distance / 2.4)
+                let grain = sin(CGFloat(column * 71 + row) * 23.46) * 0.025
+                let radius = pitch * (0.742 * q * q * (3 - 2 * q) + fringe + grain)
+                guard radius >= 0.08 else { continue }
+                cells.append(CGRect(x: x - radius, y: y - radius, width: radius * 2, height: radius * 2))
+            }
         }
-        func line(_ x: CGFloat, _ y: CGFloat) { p.addLine(to: point(x, y)) }
-        func bend(_ x: CGFloat, _ y: CGFloat, _ toX: CGFloat, _ toY: CGFloat) {
-            p.addQuadCurve(to: point(toX, toY), control: point(x, y))
-        }
-        switch layer {
-        case .front:
-            p.move(to: point(70, 48))
-            line(58, 48); line(58, 47); bend(58, 43, 54, 43)
-            line(27, 43); bend(23, 43, 23, 47)
-            line(23, 73); bend(23, 77, 27, 77)
-            line(54, 77); bend(58, 77, 58, 73)
-            line(58, 72); line(70, 72); line(70, 75)
-            bend(70, 89, 56, 89); line(25, 89); bend(11, 89, 11, 75)
-            line(11, 45); bend(11, 31, 25, 31)
-            line(56, 31); bend(70, 31, 70, 45)
-        case .back:
-            p.move(to: point(31, 24))
-            line(31, 18); bend(31, 11, 38, 11)
-            line(74, 11); bend(89, 11, 89, 26)
-            line(89, 52); bend(89, 66, 75, 66)
-            line(41, 66); bend(39, 66, 39, 64)
-            line(39, 56); bend(39, 54, 41, 54)
-            line(72, 54); bend(76, 54, 76, 50)
-            line(76, 28); bend(76, 24, 72, 24)
-        }
-        p.closeSubpath()
-        return p
+        return cells
+    }()
+
+    static let screen: CGPath = {
+        let p = CGMutablePath()
+        for dot in dots { p.addEllipse(in: dot) }
+        return p.copy()!
+    }()
+
+    static func artwork(pixels: CGFloat) -> CGPath {
+        pixels >= 72 ? screen : solid
     }
 }
 
 struct ClipMark: View {
+    @Environment(\.displayScale) private var scale
     var size: CGFloat
-    var paper = KRNLTokens.Color.sheet
-    var signal = KRNLTokens.Color.attention
+    var tint: Color?
+    var lightInk = false
 
     var body: some View {
-        ZStack {
-            ClipPlate(layer: .front).fill(paper)
-            ClipPlate(layer: .back).fill(signal)
+        let substrate = tint ?? PressArtwork.orange
+        let tile = RoundedRectangle(cornerRadius: size * 0.25, style: .continuous)
+        Canvas { context, bounds in
+            let factor = bounds.width / PressArtwork.side
+            context.scaleBy(x: factor, y: factor)
+            let ink = PressArtwork.artwork(pixels: size * scale)
+            context.fill(Path(ink), with: .color(lightInk ? .white : PressArtwork.black))
         }
         .frame(width: size, height: size)
+        .background(substrate)
+        .clipShape(tile)
         .accessibilityHidden(true)
-    }
-}
-
-struct ClipBadge: View {
-    var size: CGFloat
-    var body: some View {
-        let tile = RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
-        ClipMark(size: size * 0.86)
-            .frame(width: size, height: size)
-            .background(KRNLTokens.Color.frame, in: tile)
-            .overlay(tile.strokeBorder(KRNLTokens.Color.smoke, lineWidth: max(0.5, size / 80)))
-            .accessibilityHidden(true)
     }
 }

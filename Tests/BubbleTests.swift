@@ -110,6 +110,11 @@ func shortcutTests() {
 }
 
 func bubbleTests() {
+    let small = PressArtwork.artwork(pixels: 32)
+    check(small.contains(CGPoint(x: 65, y: 60)), "the paperclip has a solid return stroke at small sizes")
+    check(!small.contains(CGPoint(x: 75, y: 43)), "the gap between the tip and the bend stays open")
+    check(!PressArtwork.screen.isEmpty && PressArtwork.artwork(pixels: 80) == PressArtwork.screen,
+          "the Retina bubble uses the screen print")
     check(PanelMetrics.panel == NSSize(width: 400, height: 384), "nine rows plus a compact toolbar and even margins")
     check(PanelMetrics.tile == 40 && PanelMetrics.target == 64 && PanelMetrics.tileInset == 12, "compact tile retains the full pointer target")
     func display(_ file: String, from source: String = "Screenshot") -> String {

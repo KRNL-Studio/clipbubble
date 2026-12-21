@@ -192,32 +192,35 @@ static class Mascots
 /// Render the two paths in the same bundled vector as the Mac and Linux tiles.
 static class ClipMark
 {
-    static readonly Geometry[] Paths = ReadArtwork();
+    static readonly (Geometry Shape, Color Color)[] Paths = ReadArtwork();
 
-    static Geometry[] ReadArtwork()
+    static (Geometry, Color)[] ReadArtwork()
     {
         using var stream = typeof(ClipMark).Assembly.GetManifestResourceStream("ClipBubble.Mark.svg")
             ?? throw new InvalidOperationException("ClipBubble tile artwork missing.");
         using var reader = System.Xml.XmlReader.Create(stream);
-        var paths = new List<Geometry>();
+        var paths = new List<(Geometry, Color)>();
         while (reader.Read())
         {
             if (reader.NodeType != System.Xml.XmlNodeType.Element || reader.LocalName != "path") continue;
             var geometry = Geometry.Parse(reader.GetAttribute("d")!);
             geometry.Freeze();
-            paths.Add(geometry);
+            var color = UI.HexColor(reader.GetAttribute("fill") ?? "")
+                ?? throw new InvalidDataException("Missing tile color.");
+            paths.Add((geometry, color));
         }
         return paths.ToArray();
     }
 
     public static FrameworkElement Design(double size, Color? accent = null)
     {
-        var drawing = new Canvas { Width = 100, Height = 100 };
-        for (var i = 0; i < Paths.Length; i++)
-            drawing.Children.Add(new System.Windows.Shapes.Path
-            {
-                Data = Paths[i], Fill = i == 0 ? UI.Paper : accent is { } tint ? new SolidColorBrush(tint) : UI.AccentBrush,
-            });
+        var bounds = Paths[0].Shape.Bounds;
+        var drawing = new Canvas { Width = bounds.Width, Height = bounds.Height };
+        var paper = accent ?? Paths[0].Color;
+        var luminance = .2126 * paper.ScR + .7152 * paper.ScG + .0722 * paper.ScB;
+        var wire = luminance < .2 ? Colors.White : Paths[1].Color;
+        drawing.Children.Add(new System.Windows.Shapes.Path { Data = Paths[0].Shape, Fill = new SolidColorBrush(paper) });
+        drawing.Children.Add(new System.Windows.Shapes.Path { Data = Paths[1].Shape, Fill = new SolidColorBrush(wire) });
         return new Viewbox { Width = size, Height = size, Child = drawing };
     }
 }
@@ -245,7 +248,7 @@ sealed class MascotView : Grid
             Update(false, false, false);
             Unloaded += (_, _) => gif?.Stop();
         }
-        else Children.Add(ClipMark.Design(32, UI.HexColor(mascot.Color ?? "")));
+        else Children.Add(ClipMark.Design(40, UI.HexColor(mascot.Color ?? "")));
     }
 
     public void Update(bool hover, bool pressed, bool happy)

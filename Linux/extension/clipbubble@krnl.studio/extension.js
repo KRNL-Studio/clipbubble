@@ -342,6 +342,10 @@ export default class ClipBubbleShell extends Extension {
         const path = f[mood] ?? (mood === 'active' ? f.hover : null) ?? f.idle;
         if (path && path !== this._shown) {
             this._shown = path;
+            const side = this._state.fullTile ? TILE : ART;
+            this._art.set_size(side, side);
+            this._art.set_position((SIZE - side) / 2, (SIZE - side) / 2);
+            this._icon.icon_size = side;
             // A frame is a picture's path, or text: and an emoji to draw.
             if (path.startsWith('text:')) {
                 this._emoji.text = path.slice(5);

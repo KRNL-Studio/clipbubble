@@ -37,7 +37,7 @@ struct ProPage: View {
     var body: some View {
         SettingsPage(page: .pro) {
             HStack(spacing: 14) {
-                ClipBadge(size: 43)
+                ClipMark(size: 43)
                 VStack(alignment: .leading, spacing: 4) {
                     Text(pro.isPro ? "ClipBubble Pro" : "ClipBubble Free").font(.label(17))
                     Text(pro.isPro ? "7 days of history · Unlimited linked devices" : "24 hours of history · 1 linked device")

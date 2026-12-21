@@ -1183,7 +1183,7 @@ struct AppearancePage: View {
                         VStack(alignment: .leading, spacing: 10) {
                             HStack(spacing: 0) {
                                 VStack(alignment: .leading, spacing: 5) {
-                                    ClipMark(size: 18, paper: theme.frameText)
+                                    ClipMark(size: 18)
                                     JoinedRow(join: 4, radius: 3).fill(theme.page).frame(height: 12)
                                     Rectangle().fill(theme.quiet).frame(width: 20, height: 2)
                                 }.padding(.leading, 7)
@@ -1314,7 +1314,7 @@ struct AboutPage: View {
             PrintStrip(height: 122, caption: "KRNL   /   CLIPBUBBLE")
             SettingsCard {
                 HStack(spacing: 16) {
-                    ClipBadge(size: 56)
+                    ClipMark(size: 56)
                     VStack(alignment: .leading, spacing: 3) {
                         Text("ClipBubble").font(.label(19)).tracking(-0.55)
                         Text("Version \(Updater.current)").font(.fact(12)).foregroundStyle(.secondary)

@@ -93,7 +93,7 @@ struct ShareCard: View {
         VStack {
             Spacer()
             HStack(spacing: 12) {
-                ClipBadge(size: 38)
+                ClipMark(size: 38)
                 if state.done {
                     Image(systemName: state.saved ? "checkmark" : "exclamationmark.triangle").font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(state.saved ? Brand.success : Brand.danger).accessibilityHidden(true)

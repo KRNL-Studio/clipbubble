@@ -675,7 +675,7 @@ struct HistoryView: View {
         return VStack(spacing: 0) {
             HStack(spacing: 10) {
                 if !isSearching {
-                    ClipMark(size: 25, paper: shellText)
+                    ClipMark(size: 25)
                     Text(current.rawValue)
                         .font(.label(24, relativeTo: .title2)).tracking(-0.8)
                         .lineLimit(1).minimumScaleFactor(0.7)
@@ -838,7 +838,7 @@ struct Welcome: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
                     PrintStrip(height: 145, caption: "KRNL   /   CLIPBUBBLE")
-                        .overlay(alignment: .topTrailing) { ClipBadge(size: 52).padding(14) }
+                        .overlay(alignment: .topTrailing) { ClipMark(size: 52).padding(14) }
                     VStack(alignment: .leading, spacing: 9) {
                         Text("Welcome to ClipBubble").font(.label(32, relativeTo: .largeTitle))
                             .tracking(-1.3).fixedSize(horizontal: false, vertical: true)
@@ -1511,7 +1511,7 @@ struct LinkSheet: View {
 struct Searching: View {
     var body: some View {
         HStack(spacing: 14) {
-            ClipBadge(size: 42)
+            ClipMark(size: 42)
             Text("Looking for nearby computers…").font(.label(16))
                 .foregroundStyle(Brand.text).fixedSize(horizontal: false, vertical: true)
             Spacer()

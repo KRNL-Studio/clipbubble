@@ -143,10 +143,12 @@ def frames(m=None):
     if kind == "emoji":
         return {mood: "text:" + (m.get(mood) or (m.get("hover") if mood == "active" else None) or m.get("idle") or "C")
                 for mood in ("idle", "hover", "active")}
-    if kind == "blob" and hex_rgb(m.get("color")):
-        # Keep the user's custom accent, with the same two paths as the other clients.
+    if kind == "blob" and (rgb := hex_rgb(m.get("color"))):
+        # Custom colors tint the paper. Keep the wire visible on very dark tints.
         color = "#" + m["color"].strip().lstrip("#").upper()
-        svg = MARK.read_text().replace("#ED5017", color)
+        r, g, b = (c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in rgb)
+        ink = "#FFFFFF" if 0.2126 * r + 0.7152 * g + 0.0722 * b < 0.2 else "#161411"
+        svg = MARK.read_text().replace("#161411", ink).replace("#FF5010", color)
         FRAMES.mkdir(parents=True, exist_ok=True)
         path = FRAMES / f"{sha(svg)[:16]}.svg"
         if not path.exists():

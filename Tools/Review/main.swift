@@ -50,15 +50,15 @@ let browser = HistoryBrowser(model: model)
 let printURL = Bundle.main.url(forResource: "KRNLPrint", withExtension: "png")!
 let now = Date()
 let examples = [
-    ("text", "Ship the new clipboard on Friday.\nReview the iPhone keyboard first.", "Notes"),
-    ("text", "https://krnl.studio/clipbubble", "Safari"),
+    ("text", "Studio 04, 28 River Road", "Maps"),
+    ("text", "https://example.com/night-shift", "Safari"),
     ("file", printURL.path, "Screenshot"),
-    ("text", "#ED5017", "Figma"),
-    ("text", "On my way. See you in ten minutes.", "iPhone"),
-    ("file", "/Documents/Field notes.pdf", "Downloads"),
+    ("text", "#FF5010", "Figma"),
+    ("text", "Doors at 18:30. Meet me by the west entrance.", "iPhone"),
+    ("file", "/Documents/Night Shift · Set list.pdf", "Downloads"),
     ("text", "let preview = history.prefix(3)", "Xcode"),
-    ("text", "Your last seven days, within reach.", "Notes"),
-    ("text", "https://developer.apple.com/design/", "Safari"),
+    ("text", "Pick up the posters on the way.", "Notes"),
+    ("text", "Send the set list to Sam", "Reminders"),
     ("text", "#287E70", "Figma"),
     ("text", "A clean copy, ready to paste.", "Notes"),
     ("text", "Press Control Option V to see your clipboard.", "Messages")

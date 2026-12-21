@@ -206,7 +206,7 @@ Try asking your agent *“What was the error I copied an hour ago?”*
 - `Sources/Store.swift` keeps everything in `~/Library/Application Support/ClipBubble/clips.sqlite` (WAL mode, so the MCP server can read while the app writes). Copied images are stored as PNGs next to it.
 - `Sources/UI.swift` uses non-activating windows for the tile, quick panel and hover preview, so your app keeps focus and ↩ can paste into it.
 - `Sources/MCP.swift` is a small JSON-RPC server over stdio, with no SDK.
-- `Sources/ClipMark.swift` supplies the paths for the native mark and platform icons. `Sources/Mascot.swift` loads custom designs.
+- `Sources/ClipMark.swift` draws the Press paperclip, with a solid cut for small icons and halftone dots for larger sizes. Run the command in `Tools/Icons.swift` to regenerate the platform artwork. `Sources/Mascot.swift` loads custom designs.
 - `./Tools/review.sh` renders the Mac screens with sample data in an isolated directory. The PNGs land in `.build/review/`. Use `./Tools/review.sh panel redact` for the two views or `./Tools/review.sh exports` to compare the original pass with four flattened PNGs.
 
 ## License

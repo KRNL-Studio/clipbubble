@@ -224,7 +224,7 @@ private struct PolishActionRootView: View {
 
     private var loadingView: some View {
         VStack(spacing: 18) {
-            ClipBadge(size: 52)
+            ClipMark(size: 52)
 
             VStack(spacing: 6) {
                 HStack(spacing: 10) {

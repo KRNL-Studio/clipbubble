@@ -818,14 +818,16 @@ sealed class BubbleView : Grid
         Width = Height = 64;
         face = new Grid { Width = 40, Height = 40 };
         face.Children.Add(Glass.ShadowOf(new Border { CornerRadius = new CornerRadius(10), Background = Brushes.Black }, 6, 2, 0.24));
+        face.Children.Add(new Border { CornerRadius = new CornerRadius(10), Background = new SolidColorBrush(UI.Panel) });
         plate = new Border
         {
-            CornerRadius = new CornerRadius(10), Background = new SolidColorBrush(UI.Panel),
+            CornerRadius = new CornerRadius(10),
             BorderThickness = new Thickness(1), BorderBrush = UI.White(0.24),
         };
-        face.Children.Add(plate);
+        // Keep the hover and capture ring above the full-bleed Press artwork.
         mascot = new MascotView(model.Mascot);
         face.Children.Add(mascot);
+        face.Children.Add(plate);
         Children.Add(face);
 
         badgeText = new TextBlock { FontFamily = UI.Text, FontSize = 11, FontWeight = FontWeights.Bold, Foreground = UI.Ink, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
@@ -850,7 +852,7 @@ sealed class BubbleView : Grid
     {
         face.Children.Remove(mascot);
         mascot = new MascotView(model.Mascot);
-        face.Children.Add(mascot);
+        face.Children.Insert(face.Children.IndexOf(plate), mascot);
     }
 
     public void SetMood(bool hover, bool pressed, bool happy)

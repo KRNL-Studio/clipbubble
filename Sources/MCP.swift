@@ -104,7 +104,7 @@ enum MCP {
             case "initialize":
                 reply(id, ["protocolVersion": params["protocolVersion"] as? String ?? "2025-06-18",
                            "capabilities": ["tools": [String: Any]()],
-                           "serverInfo": ["name": "clipbubble", "version": "2.1.0"],
+                           "serverInfo": ["name": "clipbubble", "version": "2.1.1"],
                            "instructions": instructions])
             case "tools/list": reply(id, ["tools": tools])
             case "tools/call": reply(id, call(params["name"] as? String ?? "", params["arguments"] as? [String: Any] ?? [:]))

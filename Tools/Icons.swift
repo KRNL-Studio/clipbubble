@@ -1,21 +1,33 @@
 // Run from the repository root on macOS:
-// swiftc Sources/{KRNLTokens,ClipMark}.swift Tools/Icons.swift -o .build/icons && .build/icons
+// swiftc Sources/ClipMark.swift Tools/Icons.swift -o .build/icons && .build/icons
 import AppKit
 import SwiftUI
 
 @main enum Icons {
-    static let master = CGRect(x: 0, y: 0, width: 100, height: 100)
-    static let paths = [ClipPlate.Layer.front, .back].map { ClipPlate(layer: $0).path(in: master).cgPath }
-    static let charcoal = "#181816", bone = "#F5F4ED", orange = "#ED5017"
-    enum Use: Equatable { case mac, ios, dark, tinted, glyph }
+    static let side = PressArtwork.side
+    static let bounds = CGRect(x: 0, y: 0, width: side, height: side)
+    enum Use { case mac, ios, dark, tinted, glyph }
+
+    static func palette(_ use: Use) -> (base: String, ink: String) {
+        switch use {
+        case .dark: return ("#161411", "#FF5010")
+        case .tinted: return ("#101010", "#FFFFFF")
+        default: return ("#FF5010", "#161411")
+        }
+    }
+
     static func color(_ hex: String) -> CGColor {
         let n = Int(hex.dropFirst(), radix: 16)!
         return CGColor(srgbRed: CGFloat(n >> 16) / 255, green: CGFloat(n >> 8 & 255) / 255,
                        blue: CGFloat(n & 255) / 255, alpha: 1)
     }
-    static func palette(_ use: Use) -> [String] {
-        if use == .tinted { return ["#000000", "#FFFFFF", "#A8A8A8"] }
-        return [use == .dark ? "#0E0E0D" : charcoal, bone, orange]
+
+    static func tile(_ use: Use, _ size: Int) -> CGPath {
+        guard use == .mac || use == .glyph else { return CGPath(rect: bounds, transform: nil) }
+        let inset: CGFloat = use == .glyph ? 0 : (size <= 32 ? 3.6 : 12)
+        let rect = bounds.insetBy(dx: inset, dy: inset)
+        let r = rect.width * 0.235
+        return CGPath(roundedRect: rect, cornerWidth: r, cornerHeight: r, transform: nil)
     }
 
     static func png(_ size: Int, _ use: Use) -> Data {
@@ -23,62 +35,60 @@ import SwiftUI
         let context = CGContext(data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: 0,
                                 space: CGColorSpace(name: CGColorSpace.sRGB)!,
                                 bitmapInfo: (alpha ? CGImageAlphaInfo.premultipliedLast : .noneSkipLast).rawValue)!
-        let colors = palette(use).map(color)
+        let colors = palette(use)
+        let scale = CGFloat(size) / side
         context.translateBy(x: 0, y: CGFloat(size))
-        context.scaleBy(x: CGFloat(size) / 100, y: -CGFloat(size) / 100)
-        if use == .mac {
-            let margin: CGFloat = size <= 32 ? 3 : 10
-            let tile = CGPath(roundedRect: master.insetBy(dx: margin, dy: margin), cornerWidth: 18.5,
-                              cornerHeight: 18.5, transform: nil)
-            context.addPath(tile)
-            context.setFillColor(colors[0])
-            context.fillPath()
-            context.setStrokeColor(color("#454542"))
-            context.setLineWidth(0.85)
-            context.addPath(tile)
-            context.strokePath()
-            context.translateBy(x: margin, y: margin)
-            context.scaleBy(x: 1 - margin / 50, y: 1 - margin / 50)
-        } else if use != .glyph {
-            context.setFillColor(colors[0])
-            context.fill(master)
-        }
-        let inset: CGFloat = use == .glyph || size <= 32 ? 0 : 7
-        context.translateBy(x: inset, y: inset)
-        context.scaleBy(x: 1 - inset / 50, y: 1 - inset / 50)
-        for i in paths.indices {
-            context.addPath(paths[i])
-            context.setFillColor(colors[i + 1])
-            context.fillPath()
-        }
+        context.scaleBy(x: scale, y: -scale)
+        let mask = tile(use, size)
+        let box = mask.boundingBoxOfPath
+        context.addPath(mask)
+        context.clip()
+        context.setFillColor(color(colors.base))
+        context.fill(bounds)
+        context.translateBy(x: box.minX, y: box.minY)
+        context.scaleBy(x: box.width / side, y: box.height / side)
+        context.setFillColor(color(colors.ink))
+        context.addPath(PressArtwork.artwork(pixels: box.width * scale))
+        context.fillPath()
         return NSBitmapImageRep(cgImage: context.makeImage()!).representation(using: .png, properties: [:])!
     }
+
+    static func number(_ v: CGFloat) -> String { String(Double((v * 100).rounded() / 100)) }
 
     static func pathData(_ path: CGPath) -> String {
         var result = ""
         path.applyWithBlock { element in
             let command = element.pointee
-            func xy(_ i: Int) -> String { "\(Int(command.points[i].x.rounded())) \(Int(command.points[i].y.rounded()))" }
+            func xy(_ i: Int) -> String { "\(number(command.points[i].x)) \(number(command.points[i].y))" }
             switch command.type {
             case .moveToPoint: result += "M" + xy(0)
             case .addLineToPoint: result += "L" + xy(0)
             case .addQuadCurveToPoint: result += "Q" + xy(0) + " " + xy(1)
+            case .addCurveToPoint: result += "C" + xy(0) + " " + xy(1) + " " + xy(2)
             case .closeSubpath: result += "Z"
-            default: fatalError("Unsupported icon segment")
+            @unknown default: fatalError("Unsupported icon segment")
             }
         }
         return result
     }
 
+    // The small SVG is also a pair of plain, self-contained paths for the Windows renderer.
     static func svg(_ use: Use) -> String {
         let colors = palette(use)
-        let tile = use == .mac
-            ? ##"<rect x="10" y="10" width="80" height="80" rx="18.5" fill="\##(charcoal)" stroke="#454542" stroke-width=".85"/>"##
-            : #"<rect width="100" height="100" fill="\#(colors[0])"/>"#
-        let inset = use == .mac ? 15.6 : 7
-        let art = paths.indices.map { #"<path fill="\#(colors[$0+1])" d="\#(pathData(paths[$0]))"/>"# }.joined()
-        let group = use == .glyph ? art : tile + #"<g transform="translate(\#(inset) \#(inset)) scale(\#(use == .mac ? 0.688 : 0.86))">\#(art)</g>"#
-        return #"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="1024" height="1024">\#(group)</svg>"# + "\n"
+        let mask = tile(use, 1024)
+        let background = #"<path fill="\#(colors.base)" d="\#(pathData(mask))"/>"#
+        let art: String
+        if use == .glyph {
+            let ink = PressArtwork.solid.intersection(mask)
+            art = #"<path fill="\#(colors.ink)" d="\#(pathData(ink))"/>"#
+        } else {
+            let dots = PressArtwork.dots.map {
+                #"<circle cx="\#(number($0.midX))" cy="\#(number($0.midY))" r="\#(number($0.width / 2))"/>"#
+            }.joined()
+            let transform = use == .mac ? "translate(12 12) scale(.8)" : "translate(0 0)"
+            art = #"<defs><clipPath id="tile">\#(background)</clipPath></defs><g clip-path="url(#tile)"><g fill="\#(colors.ink)" transform="\#(transform)">\#(dots)</g></g>"#
+        }
+        return #"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="1024" height="1024">\#(background)\#(art)</svg>"# + "\n"
     }
 
     static func main() throws {

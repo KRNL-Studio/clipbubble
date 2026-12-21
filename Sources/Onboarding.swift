@@ -341,7 +341,7 @@ private struct AppBundleDragTile: View {
 
     var body: some View {
         VStack(spacing: 3) {
-            ClipBadge(size: 55).frame(width: 64, height: 64)
+            ClipMark(size: 55).frame(width: 64, height: 64)
             Text(Self.name).font(.system(size: 11, weight: .medium)).lineLimit(1)
         }
         .frame(width: width, height: 91)
@@ -482,7 +482,7 @@ struct OnboardingView: View {
     private var welcome: some View {
         VStack(alignment: .leading, spacing: 17) {
             PrintStrip(height: 114, caption: "KRNL   /   CLIPBUBBLE")
-                .overlay(alignment: .topTrailing) { ClipBadge(size: 52).padding(13) }
+                .overlay(alignment: .topTrailing) { ClipMark(size: 52).padding(13) }
             heading("Welcome to ClipBubble", "Keep seven days of text, links, files and screenshots on this Mac. Link other devices whenever you want.")
             HStack(spacing: 9) {
                 ShortcutKey(text: Shortcut.panel.label)
@@ -511,7 +511,7 @@ struct OnboardingView: View {
             if state.accessibility == true {
                 SettingsCard {
                     HStack(spacing: 12) {
-                        ClipBadge(size: 38)
+                        ClipMark(size: 38)
                         VStack(alignment: .leading, spacing: 4) {
                             status("Allowed", symbol: "checkmark.circle.fill", tint: .green)
                             Text(state.autoPaste ? "Auto-paste is on. You’re ready for the next step." : "Auto-paste is off.")

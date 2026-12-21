@@ -570,7 +570,7 @@ struct FloatingTile: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
-        TileArtwork(mark: model.mascot, hover: model.bubbleHover, pressed: model.pressed || model.pulse, light: light)
+        TileArtwork(mark: model.mascot, hover: model.bubbleHover, pressed: model.pressed || model.pulse)
             .frame(width: PanelMetrics.tile, height: PanelMetrics.tile)
             .background(light ? K.sheet : (model.bubbleHover ? K.hover : K.frame), in: shape)
             .overlay(shape.strokeBorder(edge, lineWidth: model.pulse ? 2 : 1))
@@ -927,7 +927,7 @@ struct PanelView: View {
                 } label: {
                     Group {
                         if model.previewing { Image(systemName: "chevron.left").font(.system(size: 14, weight: .medium)) }
-                        else { ClipMark(size: 22, paper: look.frameText) }
+                        else { ClipMark(size: 22) }
                     }.frame(width: PanelMetrics.hit, height: PanelMetrics.hit)
                 }
                 .buttonStyle(HoverButtonStyle(shape: RoundedRectangle(cornerRadius: 7)))

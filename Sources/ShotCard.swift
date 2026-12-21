@@ -296,7 +296,7 @@ struct ShotCardView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 7) {
-                ClipMark(size: 19, paper: look.frameText)
+                ClipMark(size: 19)
                 Text(state.polished == nil ? "SCREENSHOT" : "POLISHED").font(.fact(10.5)).tracking(0.6)
                 Spacer()
                 if hoverThumb { Text("Drag to share").font(.read(11)).foregroundStyle(look.quiet) }

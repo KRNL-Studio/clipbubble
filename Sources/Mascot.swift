@@ -139,7 +139,6 @@ struct TileArtwork: View {
     var mark: Mascot
     var hover = false
     var pressed = false
-    var light = false
 
     var value: String? {
         if pressed { return mark.active ?? mark.hover ?? mark.idle }
@@ -152,8 +151,8 @@ struct TileArtwork: View {
         } else if mark.kind == "emoji", let text = value {
             Text(text).font(.system(size: 23))
         } else {
-            ClipMark(size: PanelMetrics.tile * 0.86, paper: light ? K.ink : K.sheet,
-                     signal: mark.color.flatMap { hexColor($0) } ?? K.attention)
+            ClipMark(size: PanelMetrics.tile, tint: mark.color.flatMap(hexColor),
+                     lightInk: (mark.color.flatMap(hexLuminance) ?? 1) < 0.2)
         }
     }
 }

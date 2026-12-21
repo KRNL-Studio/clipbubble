@@ -268,12 +268,15 @@ class App(Gtk.Application):
     # Bubble and peek
 
     def push_bubble(self):
+        full_tile = False
         try:
-            frames = mascots.frames()
+            mascot = mascots.active()
+            frames = mascots.frames(mascot)
+            full_tile = mascot.get("kind") in ("mark", "blob")
         except Exception as e:
             log(f"mascot: {e!r}")
             frames = {}
-        self.shell.set_bubble({"visible": True, "frames": frames, "badge": self.unseen,
+        self.shell.set_bubble({"visible": True, "frames": frames, "badge": self.unseen, "fullTile": full_tile,
                                "paused": bool(Prefs.get("sync.paused")) and bool(Prefs.get("sync.hosts")),
                                "corner": Prefs.get("corner", "br"), "panelOpen": self.win.get_visible()})
 

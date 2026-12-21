@@ -448,7 +448,7 @@ struct KeyboardView: View {
                     .foregroundStyle(note.ok ? Brand.success : Brand.tint)
                 Text(note.text).foregroundStyle(.primary)
             } else {
-                ClipBadge(size: 21)
+                ClipMark(size: 21)
                     .overlay(alignment: .bottomTrailing) {
                         Circle().fill(model.linked ? Brand.success : Brand.tint).frame(width: 6, height: 6)
                             .overlay(Circle().stroke(KeyColor.background, lineWidth: 1.5))
@@ -469,7 +469,7 @@ struct KeyboardView: View {
     private var recentStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
-                ClipBadge(size: 21)
+                ClipMark(size: 21)
                     .overlay(alignment: .bottomTrailing) {
                         Circle().fill(model.linked ? Brand.success : Brand.tint).frame(width: 6, height: 6)
                             .overlay(Circle().stroke(KeyColor.background, lineWidth: 1.5))

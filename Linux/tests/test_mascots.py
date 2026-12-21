@@ -37,7 +37,7 @@ class Mascots(unittest.TestCase):
             mascots.SETTINGS.write_text(json.dumps({"mascot": earlier, "other": 17}))
             self.assertEqual(mascots.active_id(), "krnl")
             self.assertEqual(mascots.frames(), {"idle": str(mascots.MARK)})
-        self.assertIn("#ED5017", mascots.MARK.read_text())
+        self.assertIn("#FF5010", mascots.MARK.read_text())
         mascots.set_active("krnl")
         self.assertEqual(mascots.settings()["other"], 17)
 
@@ -45,5 +45,11 @@ class Mascots(unittest.TestCase):
         m = {"kind": "blob", "color": "#FF6AD5"}
         result = mascots.frames(m)
         self.assertEqual(set(result), {"idle"})
-        self.assertEqual(Path(result["idle"]).read_text(), mascots.MARK.read_text().replace("#ED5017", "#FF6AD5"))
+        self.assertEqual(Path(result["idle"]).read_text(), mascots.MARK.read_text().replace("#FF5010", "#FF6AD5"))
         self.assertEqual(mascots.frames(m), result)
+
+    def test_dark_paper_uses_light_ink(self):
+        path = mascots.frames({"kind": "blob", "color": "#161411"})["idle"]
+        svg = Path(path).read_text()
+        self.assertIn('fill="#FFFFFF"', svg)
+        self.assertIn('fill="#161411"', svg)

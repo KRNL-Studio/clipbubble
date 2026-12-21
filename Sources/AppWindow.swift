@@ -491,7 +491,7 @@ struct Sidebar: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 9) {
-                ClipBadge(size: 31)
+                ClipMark(size: 31)
                 Text("ClipBubble").font(.label(18)).tracking(-0.6).foregroundStyle(look.frameText)
             }
             .padding(.leading, 10).padding(.top, 39).padding(.bottom, 19)

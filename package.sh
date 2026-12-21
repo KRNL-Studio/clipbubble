@@ -34,14 +34,19 @@ cp -R Linux/clipbubble Linux/extension Linux/install.sh Linux/clipbubble.service
 find $APP/Contents/Resources/linux -name __pycache__ -prune -exec rm -rf {} +
 sed -n 's/^VERSION = "\(.*\)"/\1/p' Linux/clipbubble/engine.py > $APP/Contents/Resources/linux/VERSION
 BIN=$APP/Contents/MacOS/ClipBubble
+BUILD=(-O -wmo -num-threads $(sysctl -n hw.ncpu) -swift-version 5)
 if [[ -v CLIPBUBBLE_TIMESTAMP ]]; then
   # A release runs on Intel Macs too. Dev builds skip the second slice to stay quick.
-  swiftc -O -swift-version 5 -target arm64-apple-macos14 Sources/*.swift -o $BIN.arm64
-  swiftc -O -swift-version 5 -target x86_64-apple-macos14 Sources/*.swift -o $BIN.x86_64
+  slices=()
+  for arch in arm64 x86_64; do
+    swiftc $BUILD -target $arch-apple-macos14 Sources/*.swift -o $BIN.$arch &
+    slices+=($!)
+  done
+  for slice in $slices; do wait $slice; done
   lipo -create $BIN.arm64 $BIN.x86_64 -output $BIN
   rm $BIN.arm64 $BIN.x86_64
 else
-  swiftc -O -swift-version 5 -target $(uname -m)-apple-macos14 Sources/*.swift -o $BIN
+  swiftc $BUILD -target $(uname -m)-apple-macos14 Sources/*.swift -o $BIN
 fi
 if [[ -n $ID ]]; then
   codesign --force "${SIGN_OPTIONS[@]}" -s "${ID%% *}" "$APP"

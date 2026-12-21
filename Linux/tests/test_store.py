@@ -35,6 +35,41 @@ class Store(unittest.TestCase):
         self.db.tombstone(Stamp("t:y", now + 1, True))
         self.assertFalse(self.db.exists("t:y"))
 
+    @staticmethod
+    def on_disk(text):
+        """Whether any of the database's files still holds this text."""
+        files = [p for p in store.DIR.iterdir() if p.name.startswith(store.DB_PATH.name)]
+        return any(text.encode() in p.read_bytes() for p in files)
+
+    def test_deleted_text_leaves_the_disk(self):
+        secret = "vermilion otter 4471"
+        self.db.upsert("text", secret, None, "T", "t:secret")
+        self.assertTrue(self.on_disk(secret), "a copy is on the disk")
+        self.db.delete(hash="t:secret")
+        self.assertTrue(self.db.scrub())
+        self.assertFalse(self.on_disk(secret), "a deleted copy isn't")
+
+    def test_text_deleted_by_an_older_version_leaves_the_disk(self):
+        secret = "cobalt heron 9026"
+        self.db.c.execute("PRAGMA secure_delete=OFF")
+        self.db.upsert("text", secret * 400, None, "T", "t:old secret")
+        self.db.c.execute("DELETE FROM clips WHERE hash = 't:old secret'")
+        self.db.c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        self.assertTrue(self.on_disk(secret), "an older version left it behind")
+        self.db.c.execute("PRAGMA user_version = 1")
+        self.assertTrue(DB().scrub())
+        self.assertFalse(self.on_disk(secret), "the first scrub rewrites the file")
+        self.assertEqual(self.db.c.execute("PRAGMA user_version").fetchone()[0], 2, "and does it once")
+
+    def test_a_delete_scrubs_by_itself(self):
+        secret = "saffron lynx 3358"
+        self.db.upsert("text", secret, None, "T", "t:by itself")
+        self.db.delete(hash="t:by itself")
+        deadline = time.time() + 10
+        while self.on_disk(secret) and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(self.on_disk(secret))
+
     def test_hidden_categories(self):
         self.assertTrue(self.db.allowed("text", "Safari"))
         Prefs.set("save.text", False)

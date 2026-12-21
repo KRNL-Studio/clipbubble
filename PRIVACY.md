@@ -4,7 +4,9 @@ ClipBubble keeps your clipboard history on your own devices. ClipBubble requires
 
 ## What ClipBubble stores
 
-ClipBubble saves what you copy (text, images, files, screenshots and downloads on a computer, and what you copy or share on an iPhone) in a database on that device. It deletes items after 7 days. Free desktop search shows the last 24 hours. The remaining history stays on the device until it expires or you delete it. A file that arrives from another device is saved to `Downloads/ClipBubble` on a computer and stays there until you delete it. On a computer you can switch off any kind of item in Settings. Deleting the iPhone app deletes its history. On a computer, deleting the app leaves its data folder behind, so delete that too to remove your history.
+ClipBubble saves what you copy (text, images, files, screenshots and downloads on a computer, and what you copy or share on an iPhone) in a database on that device. It deletes items after 7 days. When an item is deleted on a computer, its text is also wiped from the database file. Free desktop search shows the last 24 hours. The remaining history stays on the device until it expires or you delete it. A file that arrives from another device is saved to `Downloads/ClipBubble` on a computer and stays there until you delete it. On a computer you can switch off any kind of item in Settings. Deleting the iPhone app deletes its history. On a computer, deleting the app leaves its data folder behind, so delete that too to remove your history.
+
+On a Mac, ClipBubble also reads the text in your pictures so that search can find them. This happens on the Mac, with Apple's Vision. The text it finds is kept in the same database, is deleted with the picture, and isn't sent to your other devices. An AI agent you connect can read it, like the rest of your history. You can turn it off in Settings → Capture, which also deletes the text already read.
 
 ## Syncing
 

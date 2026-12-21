@@ -122,13 +122,49 @@ def _notify(hashes):
         changed(list(hashes))
 
 
+_scrub_lock = threading.Lock()
+_scrub_pending = False
+
+
+def _scrub_soon(delay=1):
+    """Scrubs soon after a delete, once for a run of them, away from the main thread."""
+    global _scrub_pending
+    with _scrub_lock:
+        if _scrub_pending:
+            return
+        _scrub_pending = True
+    timer = threading.Timer(delay, _scrub, (delay,))
+    timer.daemon = True
+    timer.start()
+
+
+def _scrub(delay):
+    global _scrub_pending
+    with _scrub_lock:
+        _scrub_pending = False
+    if not DB_PATH.exists():
+        return
+    done = False
+    try:
+        db = DB(timeout=1)
+        try:
+            done = db.scrub()
+        finally:
+            db.c.close()
+    except (OSError, sqlite3.Error):
+        pass
+    if not done and delay < 600:  # Someone was reading: try again, less and less often.
+        _scrub_soon(delay * 4)
+
+
 class DB:
-    def __init__(self):
+    def __init__(self, timeout=3):
         IMAGES.mkdir(parents=True, exist_ok=True)
         os.chmod(DIR, 0o700)
-        self.c = sqlite3.connect(DB_PATH, timeout=3, isolation_level=None, check_same_thread=False)
+        self.c = sqlite3.connect(DB_PATH, timeout=timeout, isolation_level=None, check_same_thread=False)
         self.c.executescript("""
             PRAGMA journal_mode=WAL;
+            PRAGMA secure_delete=ON;
             CREATE TABLE IF NOT EXISTS clips(
               id INTEGER PRIMARY KEY, kind TEXT NOT NULL, text TEXT NOT NULL DEFAULT '',
               file TEXT, source TEXT NOT NULL DEFAULT '', hash TEXT UNIQUE NOT NULL, created REAL NOT NULL);
@@ -144,6 +180,21 @@ class DB:
                 PRAGMA user_version = 1;
                 COMMIT;
             """)
+
+    def scrub(self):
+        """Deleted text also lives on in the write-ahead log, and in pages freed before `secure_delete` was on. The first
+        call rewrites the file once to drop those. Every call folds the log into the database and empties it.
+        False when another connection was in the way: a later call catches up."""
+        try:
+            if self.c.execute("PRAGMA user_version").fetchone()[0] == 1:
+                self.c.execute("VACUUM")
+                self.c.execute("PRAGMA user_version = 2")
+        except sqlite3.OperationalError:
+            pass
+        try:
+            return self.c.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+        except sqlite3.OperationalError:
+            return False
 
     def _select(self, tail, args=()):
         rows = self.c.execute("SELECT id,kind,text,file,source,created,hash,origin,remote FROM clips " + tail, args)
@@ -223,6 +274,8 @@ class DB:
         self._remove_files(rows)
         for c in rows:
             self.c.execute("DELETE FROM clips WHERE id = ?", (c.id,))
+        if rows:
+            _scrub_soon()
         _notify([c.hash for c in rows])
 
     def delete_all(self):
@@ -231,6 +284,7 @@ class DB:
         self._remove_files(rows)
         self.c.execute("DELETE FROM clips")
         shutil.rmtree(DIR / "incoming", ignore_errors=True)
+        _scrub_soon()
         _notify([c.hash for c in rows])
 
     def prune(self):
@@ -239,6 +293,7 @@ class DB:
         self.c.execute("DELETE FROM clips WHERE created < ?", (cutoff,))
         self.c.execute("DELETE FROM forgotten WHERE at < ?", (cutoff - 86400,))
         self._sweep(cutoff)
+        _scrub_soon()
 
     def _sweep(self, cutoff):
         """Images with no row, which older versions saved with Copied images off, and downloads cut off and never
@@ -299,6 +354,8 @@ class DB:
         self.c.execute("DELETE FROM clips WHERE hash = ? AND created <= ?", (st.hash, st.time))
         self.c.execute("INSERT INTO forgotten(hash, at) VALUES(?, ?) ON CONFLICT(hash) DO UPDATE SET at = max(at, excluded.at)",
                        (st.hash, st.time))
+        if rows:
+            _scrub_soon()
         _notify([st.hash])
 
     def received(self, hash, file=None, text=None):

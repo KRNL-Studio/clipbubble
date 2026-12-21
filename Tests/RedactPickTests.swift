@@ -173,18 +173,22 @@ private func swipeTests() {
         Mark(.marker, RedactPick.swipe(from: a, to: b, elements: elements, height: 16, in: pickBounds)).rect
     }
     let page = [photo, first, below, beside]
-    let level = swipe(CGPoint(x: 110, y: 112), CGPoint(x: 220, y: 112), page)
-    check(level.minX == 110 && level.maxX == 220, "a level swipe marks what it passed over: \(level)")
-    check(level.contains(CGRect(x: 110, y: 100, width: 110, height: 20)) && level.height <= 26, "and is as tall as the line of text")
+    let level = swipe(CGPoint(x: 130, y: 112), CGPoint(x: 210, y: 112), page)
+    check(level.minX == 130 && level.maxX == 210, "a level swipe marks what it passed over: \(level)")
+    check(level.contains(CGRect(x: 130, y: 100, width: 80, height: 20)) && level.height <= 26, "and is as tall as the line of text")
     for (from, to) in [(107.0, 118.0), (95, 97), (120, 104)] {
-        let wobbly = swipe(CGPoint(x: 110, y: from), CGPoint(x: 220, y: to), page)
+        let wobbly = swipe(CGPoint(x: 130, y: from), CGPoint(x: 210, y: to), page)
         check(wobbly == level, "an unsteady swipe on that line marks the same: \(wobbly)")
     }
-    check(swipe(CGPoint(x: 220, y: 112), CGPoint(x: 110, y: 112), page) == level, "and so does one from right to left")
-    for (from, to) in [(104.0, 226.0), (94, 235), (227, 105)] {
+    check(swipe(CGPoint(x: 210, y: 112), CGPoint(x: 130, y: 112), page) == level, "and so does one from right to left")
+    for (from, to) in [(104.0, 226.0), (91, 237), (220, 110)] {
         let caught = swipe(CGPoint(x: from, y: 112), CGPoint(x: to, y: 112), page)
         check(caught.minX == 98 && caught.maxX == 232, "ends that nearly reach a word's edge take in the whole word: \(caught)")
     }
+    let over = swipe(CGPoint(x: 40, y: 112), CGPoint(x: 400, y: 112), page)
+    check(over.minX == 98 && over.maxX == 302, "a swipe past the ends of a line stops where its words do: \(over)")
+    let row = swipe(CGPoint(x: 130, y: 112), CGPoint(x: 780, y: 112), page)
+    check(row.minX == 130 && row.maxX == 632 && row.midY == first.rect.midY, "and one across a whole row marks from its label to its value: \(row)")
     check(swipe(CGPoint(x: 90, y: 125), CGPoint(x: 200, y: 134), page).midY == below.rect.midY, "the nearest line wins where two are close")
     check(swipe(CGPoint(x: 510, y: 108), CGPoint(x: 90, y: 108), page).midY == beside.rect.midY, "with two columns, it's the one the swipe began in")
 

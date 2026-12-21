@@ -83,10 +83,10 @@ final class PolishPrivacyTests: XCTestCase {
                                 originalSize: CGSize(width: preview.width, height: preview.height))
         let session = PolishSession(input: input, preferences: try isolatedPolishPreferences())
         func swipe(_ y: CGFloat) -> CGRect {
-            Mark(.marker, session.swipe(from: CGPoint(x: 20, y: y), to: CGPoint(x: 90, y: y))).rect
+            Mark(.marker, session.swipe(from: CGPoint(x: 40, y: y), to: CGPoint(x: 90, y: y))).rect
         }
         let band = swipe(60)
-        XCTAssertEqual(band.width, 70, accuracy: 0.001)
+        XCTAssertEqual(band.width, 50, accuracy: 0.001)
         XCTAssertGreaterThanOrEqual(band.height, 12, "a perfectly level swipe isn't a hairline")
 
         let line = CGRect(x: 10, y: 50, width: 115, height: 24)
@@ -96,7 +96,7 @@ final class PolishPrivacyTests: XCTestCase {
             let fitted = swipe(y)
             XCTAssertEqual(fitted.midY, line.midY, accuracy: 0.001)
             XCTAssertGreaterThan(fitted.height, line.height)
-            XCTAssertEqual(fitted.width, 70, accuracy: 0.001)
+            XCTAssertEqual(fitted.width, 50, accuracy: 0.001)
         }
     }
 

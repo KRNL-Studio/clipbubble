@@ -28,37 +28,37 @@ if ProcessInfo.processInfo.environment["CLIPBUBBLE_CHILD"] == "direct" { runDire
 if child { runChild() }
 
 Tier.set(true) // Plan-specific cases run in proTests().
-syncTests()
-storeTests()
-linkTests()
-directTests()
-boundaryTests()
-sweepTests()
-pairingTests()
-linkHealthTests()
-peerTests()
-updaterTests()
-syncBadgeTests()
-shortcutTests()
-// Exercise the startup sweep before any drag creates a handoff.
-do { try editorHandoffIsolation() }
-catch { check(false, "handoff fixtures: \(error)") }
-oneShotTests()
-boardTests()
-bubbleTests()
-polishTests()
-polishRenderFixtureTests()
-polishEditorTests()
-redactPickTests()
-windowTests()
-guiInstanceLockTests()
-folderWatcherTests()
-screencaptureTests()
-onboardingTests()
-proTests()
-// The quit checks permanently close this process's handoffs.
-do { try editorHandoffQuit() }
-catch { check(false, "handoff quit fixtures: \(error)") }
+/// In the order one process runs them. Each process has its own data folder and defaults, so `tests.sh` spreads
+/// them over a few: name groups to run only those, or `--groups` to list them.
+let groups: [(name: String, run: () -> Void)] = [
+    ("sync", syncTests), ("store", storeTests), ("scrub", scrubTests), ("undo", undoTests), ("pictures", pictureTests), ("capture", captureTests), ("paste-through", pasteThroughTests), ("link", linkTests), ("direct", directTests),
+    ("boundary", boundaryTests), ("sweep", sweepTests), ("pairing", pairingTests), ("health", linkHealthTests),
+    ("peer", peerTests), ("updater", updaterTests), ("badge", syncBadgeTests), ("shortcut", shortcutTests),
+    // Exercise the startup sweep before any drag creates a handoff.
+    ("handoff", {
+        do { try editorHandoffIsolation() }
+        catch { check(false, "handoff fixtures: \(error)") }
+    }),
+    ("oneshot", oneShotTests), ("board", boardTests), ("bubble", bubbleTests), ("bubble-use", bubbleUseTests),
+    ("bubble-shots", bubbleShotTests), ("bubble-picks", bubblePickTests), ("polish", polishTests),
+    ("fixtures", polishRenderFixtureTests), ("editor", polishEditorTests), ("redact", redactPickTests),
+    ("window", windowTests), ("lock", guiInstanceLockTests), ("folder", folderWatcherTests),
+    ("screencapture", screencaptureTests), ("onboarding", onboardingTests), ("pro", proTests),
+    // The quit checks permanently close this process's handoffs.
+    ("quit", {
+        do { try editorHandoffQuit() }
+        catch { check(false, "handoff quit fixtures: \(error)") }
+    }),
+]
+let wanted = CommandLine.arguments.dropFirst().filter { !$0.hasPrefix("-") }
+if CommandLine.arguments.contains("--groups") { print(groups.map(\.name).joined(separator: "\n")); exit(0) }
+let unknown = wanted.filter { name in !groups.contains { $0.name == name } }
+guard unknown.isEmpty else { print("Unknown test groups: \(unknown.joined(separator: ", "))"); exit(2) }
+for group in groups where wanted.isEmpty || wanted.contains(group.name) {
+    let began = Date()
+    group.run()
+    if CommandLine.arguments.contains("--times") { print(String(format: "%6.1fs  %@", Date().timeIntervalSince(began), group.name)) }
+}
 
 check(strayWindows.isEmpty, "no test window reached a real display: \(strayWindows.sorted())")
 try? FileManager.default.removeItem(at: testHome)

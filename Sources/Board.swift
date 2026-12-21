@@ -14,6 +14,9 @@ extension Clip {
 /// Writes clips back to the macOS clipboard.
 enum Board {
     static let polishedType = NSPasteboard.PasteboardType("studio.krnl.clipbubble.polished")
+    /// Names the history item behind what an agent put on the clipboard, so the app moves that item up instead of
+    /// saving it again: a screenshot's pixels would otherwise become a second, unrelated image.
+    static let itemType = NSPasteboard.PasteboardType("studio.krnl.clipbubble.item")
 
     /// A file URL alongside a PNG can be promoted to text by a chat composer.
     /// Paste one image as pixels. Keep explicit file copies, Finder and groups as files.
@@ -38,9 +41,60 @@ enum Board {
         }
     }
 
+    /// The picture as a PNG at its original size, or nil when it isn't one, or isn't ready within `limit`. Slow for a
+    /// JPEG or HEIC the first time, so call it off the main thread; after that it's kept for a while.
+    static func pngData(_ path: String, within limit: TimeInterval? = nil) -> Data? {
+        let work = Conversion.of(path)
+        guard work.group.wait(timeout: limit.map { .now() + $0 } ?? .distantFuture) == .success else { return nil }
+        return work.data
+    }
+
+    /// Gets a picture ready for a drag or a pick that looks likely.
+    static func warm(_ path: String) { _ = Conversion.of(path) }
+
+    /// One conversion of one version of a file, shared by everyone who asks for it meanwhile.
+    private final class Conversion {
+        let group = DispatchGroup()
+        private(set) var data: Data?
+
+        private static let lock = NSLock()
+        private static var running: [NSString: Conversion] = [:]
+        private static let queue = DispatchQueue(label: "clipbubble.png", qos: .userInitiated, attributes: .concurrent)
+        private static let kept: NSCache<NSString, Conversion> = {
+            let c = NSCache<NSString, Conversion>()
+            c.name = "clipbubble.png"
+            c.totalCostLimit = 64 * 1024 * 1024
+            return c
+        }()
+
+        static func of(_ path: String) -> Conversion {
+            var info = stat()
+            // Nothing there (or no longer): that's quick to find out, and not worth remembering.
+            let known = stat(path, &info) == 0
+            let key = "\(info.st_size)|\(info.st_mtimespec.tv_sec).\(info.st_mtimespec.tv_nsec)|\(path)" as NSString
+            return lock.withLock {
+                if known, let hit = kept.object(forKey: key) ?? running[key] { return hit }
+                let work = Conversion()
+                running[key] = work
+                work.group.enter()
+                queue.async {
+                    let (data, converted) = autoreleasepool { Board.convert(path) }
+                    work.data = data
+                    lock.withLock {
+                        running[key] = nil
+                        // Reading a PNG again is as quick as keeping it.
+                        if converted, let data { kept.setObject(work, forKey: key, cost: data.count) }
+                    }
+                    work.group.leave()
+                }
+                return work
+            }
+        }
+    }
+
     /// No AppKit drawing and no per-pixel conversion for a PNG. Decode other formats
-    /// with ImageIO on a worker, including EXIF orientation, at their original size.
-    static func pngData(_ path: String) -> Data? {
+    /// with ImageIO, including EXIF orientation, at their original size.
+    private static func convert(_ path: String) -> (data: Data?, converted: Bool) {
         let url = URL(fileURLWithPath: path, isDirectory: false)
         guard let info = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
               info.isRegularFile == true, let size = info.fileSize, size > 0, size <= 96 * 1024 * 1024,
@@ -49,17 +103,16 @@ enum Board {
               CGImageSourceGetStatus(src) == .statusComplete,
               let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
               let w = props[kCGImagePropertyPixelWidth] as? Int, let h = props[kCGImagePropertyPixelHeight] as? Int,
-              w > 0, h > 0, w <= 64_000_000 / h else { return nil }
+              w > 0, h > 0, w <= 64_000_000 / h else { return (nil, false) }
         if CGImageSourceGetType(src) as String? == UTType.png.identifier {
-            guard data.suffix(12).elementsEqual([0,0,0,0,73,69,78,68,174,66,96,130]) else { return nil }
-            return data
+            return (data.suffix(12).elementsEqual([0,0,0,0,73,69,78,68,174,66,96,130]) ? data : nil, false)
         }
         let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
                                         kCGImageSourceCreateThumbnailWithTransform: true,
                                         kCGImageSourceThumbnailMaxPixelSize: max(w, h)]
         guard let image = CGImageSourceCreateThumbnailAtIndex(src, 0, options as CFDictionary),
-              CGImageSourceGetStatusAtIndex(src, 0) == .statusComplete else { return nil }
-        return PolishRenderer.png(image)
+              CGImageSourceGetStatusAtIndex(src, 0) == .statusComplete else { return (nil, false) }
+        return (PolishRenderer.png(image), true)
     }
 
     static func prepare(_ c: Clip, asFile: Bool = false) -> Payload? {
@@ -80,7 +133,12 @@ enum Board {
     /// Synchronous for the command-line process. UI callers use Delivery below.
     @discardableResult
     static func write(_ c: Clip, to board: NSPasteboard = .general, asFile: Bool = false) -> Bool {
-        prepare(c, asFile: asFile)?.write(to: board) ?? false
+        guard prepare(c, asFile: asFile)?.write(to: board) == true else { return false }
+        if !c.hash.isEmpty {
+            board.addTypes([itemType], owner: nil)
+            board.setString(c.hash, forType: itemType)
+        }
+        return true
     }
 
     enum Receipt: Equatable { case copied(Int), failed, cancelled }
@@ -104,7 +162,8 @@ enum Board {
             self.timeout = timeout
             queue.name = "clipbubble.clipboard"
             queue.qualityOfService = .userInitiated
-            queue.maxConcurrentOperationCount = 2
+            // Room for a few stuck on a drive that stopped answering, without holding up the next pick.
+            queue.maxConcurrentOperationCount = 6
         }
 
         func submit(_ clip: Clip, asFile: Bool, done: @escaping (Receipt) -> Void) {

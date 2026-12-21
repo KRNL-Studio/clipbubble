@@ -205,20 +205,20 @@ struct UpdateRow: View {
     @ObservedObject var updater: Updater
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 10) {
+        VStack(alignment: .leading, spacing: 1) {
+            HStack(spacing: 12) {
                 SettingIcon(symbol: "arrow.down.circle", tint: .blue)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("ClipBubble \(Updater.current)").font(.system(size: 13, weight: .medium))
+                    Text("ClipBubble \(Updater.current)").font(.label(14))
                     detail
                 }
-                Spacer(minLength: 8)
+                Spacer(minLength: 12)
                 action
             }
-            Toggle("Check for updates automatically", isOn: $updater.automatic)
-                .toggleStyle(.checkbox).font(.system(size: 11)).foregroundStyle(.secondary).padding(.leading, 34)
+            .padding(.vertical, 6)
+            RowDivider()
+            ToggleRow(icon: "clock.arrow.circlepath", tint: .blue, title: "Check for updates automatically", isOn: $updater.automatic)
         }
-        .padding(.vertical, 5)
     }
 
     @ViewBuilder private var detail: some View {
@@ -229,15 +229,15 @@ struct UpdateRow: View {
         case .available(let r):
             HStack(spacing: 6) {
                 note("Version \(r.version) is available.")
-                Link("What's new", destination: r.page).font(.system(size: 11))
+                Link("What's new", destination: r.page).font(.read(12))
             }
             if !Updater.signedByTeam {
                 note("macOS will ask for ClipBubble's permissions again after updating.")
             }
         case .installing(let s): note(s)
         case .failed(let s):
-            Text(s).font(.system(size: 11)).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
-            Link("Open the releases page", destination: Updater.releases).font(.system(size: 11))
+            Text(s).font(.read(12)).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            Link("Open the releases page", destination: Updater.releases).font(.read(12))
         }
     }
 
@@ -251,6 +251,6 @@ struct UpdateRow: View {
     }
 
     private func note(_ s: String) -> some View {
-        Text(s).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        Text(s).font(.read(12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
     }
 }

@@ -14,8 +14,9 @@ final class SyncEngine {
     var apply: (Clip) -> Void = Platform.apply
     /// Main thread: history changed, or a link's state changed (for Settings).
     var onReceived: () -> Void = {}
-    /// Main thread, after `onReceived`: that change was an item arriving or moving up (for the bubble).
-    var onNew: () -> Void = {}
+    /// Main thread, after `onReceived`: this many items arrived or moved up (for the bubble).
+    var onNew: (Int) -> Void = { _ in }
+    private var toTell: Int?
     var onStatus: () -> Void = {}
     /// Main thread: files moving right now, about four times a second while any are.
     var onTransfers: ([String: Transfer]) -> Void = { _ in }
@@ -517,7 +518,21 @@ final class SyncEngine {
         notifyUI()
     }
 
-    private func notifyUI(new: Bool = false) { DispatchQueue.main.async { self.onReceived(); if new { self.onNew() } } }
+    /// Linking a device can bring hundreds of items at once. The lists follow in steps, not once for each of them.
+    private func notifyUI(new: Bool = false) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        let waiting = toTell != nil
+        toTell = (toTell ?? 0) + (new ? 1 : 0)
+        guard !waiting else { return }
+        queue.asyncAfter(deadline: .now() + 0.02) { [self] in
+            let news = toTell ?? 0
+            toTell = nil
+            DispatchQueue.main.async {
+                self.onReceived()
+                if news > 0 { self.onNew(news) }
+            }
+        }
+    }
 
     /// `--peer-stdio`: one session on this process's stdin and stdout, with no UI. For tests and interop checks.
     func serveStdio() {

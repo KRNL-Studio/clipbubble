@@ -19,11 +19,11 @@ struct SyncSettings: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             Text("Copy on one machine, paste on another. Works with ClipBubble on your other Macs, Linux and Windows machines, and your iPhone.")
-                .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).padding(.bottom, 6)
+                .font(.read(12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).padding(.bottom, 6)
             PhonePairing()
-            HStack(spacing: 10) {
+            HStack(spacing: 12) {
                 SettingIcon(symbol: "desktopcomputer", tint: .green)
-                Text("Another computer").font(.system(size: 13, weight: .medium))
+                Text("Another computer").font(.label(14))
                 Spacer(minLength: 8)
                 Button(adding ? "Cancel" : "Add a computer…") { relink = nil; adding.toggle() }.controlSize(.small)
             }
@@ -44,9 +44,9 @@ struct SyncSettings: View {
                     .font(.read(12)).foregroundStyle(.secondary)
             }
             Text("This Mac shows up as \(SyncEngine.shared.name). Files up to 25 MB move on their own. Password-manager copies never leave this Mac.")
-                .font(.system(size: 10.5)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true).padding(.top, 2)
+                .font(.read(11)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true).padding(.top, 2)
             if let id = HostIdentity.mine {
-                Text("This Mac's identity: \(id)").font(.system(size: 10.5, design: .monospaced)).foregroundStyle(.tertiary)
+                Text("This Mac's identity: \(id)").font(.fact(10.5)).foregroundStyle(.tertiary)
                     .textSelection(.enabled).padding(.top, 2)
             }
         }
@@ -60,10 +60,10 @@ struct SyncSettings: View {
     private func hostRow(_ host: String) -> some View {
         let peer = peers.first { $0.alias == host }
         return VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 10) {
+            HStack(spacing: 12) {
                 SettingIcon(symbol: peer == nil ? "server.rack" : "desktopcomputer", tint: .green)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(peer?.name ?? host).font(.system(size: 13, weight: .medium))
+                    Text(peer?.name ?? host).font(.label(14))
                     if enabled.contains(host) {
                         TimelineView(.periodic(from: .now, by: 1)) { _ in
                             let state = model.syncPaused ? nil : model.links[host]
@@ -72,13 +72,13 @@ struct SyncSettings: View {
                                     .frame(width: 6, height: 6)
                                 Text(model.syncPaused ? "Paused" : state?.text ?? "Connecting…").fixedSize(horizontal: false, vertical: true)
                             }
-                            .font(.system(size: 11)).foregroundStyle(.secondary)
+                            .font(.read(12)).foregroundStyle(.secondary)
                         }
                     } else if let peer {
                         Text("Off. Connects as \(peer.user)@\(peer.host)").font(.read(12)).foregroundStyle(.secondary)
                     }
                     if let note = setup[host] {
-                        Text(note).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        Text(note).font(.read(12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 Spacer(minLength: 8)
@@ -162,7 +162,7 @@ struct AddComputer: View {
         VStack(alignment: .leading, spacing: 8) {
             if let found {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Ready to link with \(found.name)").font(.system(size: 12, weight: .semibold))
+                    Text("Ready to link with \(found.name)").font(.label(13))
                     detail("Connects as \(found.summary).")
                     if let id = fingerprint(found.hostKey) {
                         detail("Its identity is \(id). It should match the one in ClipBubble's settings on \(found.name).")
@@ -187,7 +187,7 @@ struct AddComputer: View {
                         .disabled(busy || LinkClient.target(address: address, code: code) == nil)
                 }
                 .textFieldStyle(.roundedBorder).controlSize(.small)
-                if let error { Text(error).font(.system(size: 11)).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
+                if let error { Text(error).font(.read(12)).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
                 detail("This uses ClipBubble's own key, \(Peers.keyDisplay), and leaves ~/.ssh/config alone. Only the public half is sent.")
             }
         }
@@ -195,7 +195,7 @@ struct AddComputer: View {
     }
 
     private func detail(_ s: String) -> some View {
-        Text(s).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        Text(s).font(.read(12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
     }
 
     private func link() {
@@ -237,10 +237,10 @@ struct IdentityCheck: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             if let scanned, let id = fingerprint(scanned.key) {
-                Text("It says its identity is").font(.system(size: 11)).foregroundStyle(.secondary)
-                Text(id).font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
+                Text("It says its identity is").font(.read(12)).foregroundStyle(.secondary)
+                Text(id).font(.fact(11)).textSelection(.enabled)
                 Text("On that computer, ClipBubble shows its identity under Devices → Advanced. Trust it only if they match.")
-                    .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    .font(.read(12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 HStack {
                     Button("They match, trust it") { trust(scanned) }
                     Button("Cancel") { done(false) }
@@ -248,7 +248,7 @@ struct IdentityCheck: View {
                 .controlSize(.small)
             } else if failed {
                 Text("Couldn't ask it for its identity. Check that it's on and reachable, then try again.")
-                    .font(.system(size: 11)).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                    .font(.read(12)).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                 Button("Close") { done(false) }.controlSize(.small)
             } else {
                 ProgressView().controlSize(.small)
@@ -284,11 +284,11 @@ struct PhonePairing: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 10) {
+            HStack(spacing: 12) {
                 SettingIcon(symbol: "iphone", tint: .green)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("iPhone").font(.system(size: 13, weight: .medium))
-                    if let note { Text(note).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+                    Text("iPhone").font(.label(14))
+                    if let note { Text(note).font(.read(12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
                 }
                 Spacer(minLength: 8)
                 Button(server == nil ? "Link iPhone (SSH)…" : "Done") { server == nil ? start() : stop() }.controlSize(.small)
@@ -299,15 +299,15 @@ struct PhonePairing: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Linking another computer instead? In its Add a computer…, enter")
                     HStack(spacing: 14) {
-                        Text(server.typedAddress).font(.system(size: 12, weight: .semibold, design: .monospaced)).textSelection(.enabled)
-                        Text(LinkCode.display(server.shortCode)).font(.system(size: 12, weight: .semibold, design: .monospaced)).textSelection(.enabled)
+                        Text(server.typedAddress).font(.fact(12)).textSelection(.enabled)
+                        Text(LinkCode.display(server.shortCode)).font(.fact(12)).textSelection(.enabled)
                     }
                 }
-                .font(.system(size: 11)).foregroundStyle(.secondary).padding(.leading, 34)
+                .font(.read(12)).foregroundStyle(.secondary).padding(.leading, 34)
             }
             ForEach(phones, id: \.key) { p in
                 HStack {
-                    Text(p.name).font(.system(size: 12)).foregroundStyle(.secondary).padding(.leading, 34)
+                    Text(p.name).font(.read(12)).foregroundStyle(.secondary).padding(.leading, 34)
                     Spacer(minLength: 8)
                     Button("Unlink") { unlink(p.key) }.controlSize(.small)
                 }
@@ -503,10 +503,10 @@ struct PermissionRow<Extra: View>: View {
                 Text(title).font(.label(14))
                 if let folder {
                     Text((folder.path as NSString).abbreviatingWithTildeInPath)
-                        .font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
+                        .font(.fact(11)).foregroundStyle(.secondary)
                         .lineLimit(1).truncationMode(.middle)
                 }
-                if let note { Text(note).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+                if let note { Text(note).font(.read(12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
                 HStack(spacing: 6) {
                     switch ok {
                     case .some(true): Label("Allowed", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
@@ -518,7 +518,7 @@ struct PermissionRow<Extra: View>: View {
                         else { Label("Off", systemImage: "minus.circle").foregroundStyle(.tertiary) }
                     }
                 }
-                .font(.system(size: 11, weight: .medium)).labelStyle(.titleAndIcon)
+                .font(.label(11.5)).labelStyle(.titleAndIcon)
                 extra()
             }
             Spacer(minLength: 12)
@@ -621,7 +621,7 @@ struct GeneralPage: View {
                 ToggleRow(icon: "power", tint: .green, title: "Open at login", detail: loginNote, isOn: $openAtLogin)
                 RowDivider()
                 SettingRow(icon: "wand.and.stars", tint: .indigo, title: "ClipBubble setup") {
-                    Button("Run setup…") { nav.runSetup() }
+                    Button("Run setup…") { nav.runSetup() }.controlSize(.small)
                 }
             }
             SettingsCard(title: "History", footer: "Clearing removes every saved item and image, here and on your linked devices. It can't be undone.") {
@@ -629,13 +629,14 @@ struct GeneralPage: View {
                     Button("Clear…") {
                         Dialogs.confirm("Clear all clipboard history?",
                                         "This removes every saved item and image, here and on your linked devices. It can't be undone.",
-                                        ok: "Clear") { model.db.deleteAll(); model.reload(); model.reloadRecent(); model.historyChanged() }
+                                        ok: "Clear") { model.clearHistory() }
                     }
+                    .controlSize(.small)
                 }
             }
             HStack {
                 Spacer()
-                Button("Quit ClipBubble") { NSApp.terminate(nil) }.controlSize(.regular)
+                Button("Quit ClipBubble") { NSApp.terminate(nil) }.controlSize(.small)
             }
         }
         .onChange(of: openAtLogin) { _, on in loginNote = LoginItem.set(on) }
@@ -647,6 +648,7 @@ struct CapturePage: View {
     @EnvironmentObject private var nav: AppNav
     @StateObject private var access = Access()
     @State private var autoPaste = UserDefaults.standard.object(forKey: "autoPaste") as? Bool ?? true
+    @State private var readPictures = PictureText.on
 
     var body: some View {
         SettingsPage(page: .capture) {
@@ -656,6 +658,10 @@ struct CapturePage: View {
                     if i > 0 { RowDivider() }
                     ToggleRow(icon: c.icon, tint: .blue, title: c.title, detail: c.detail, isOn: model.pref(c.key))
                 }
+            }
+            SettingsCard(title: "Search") {
+                ToggleRow(icon: "text.viewfinder", tint: .blue, title: "Find pictures by the text in them",
+                          detail: "Reads screenshots and copied images on this Mac. Nothing is sent anywhere.", isOn: $readPictures)
             }
             SettingsCard(title: "Permissions",
                          footer: "macOS doesn't let apps change these themselves. Switching one on asks for access; if it was blocked, Fix opens the right page in System Settings.") {
@@ -669,6 +675,7 @@ struct CapturePage: View {
         }
         .onReceive(nav.windowVisibility) { $0 ? access.start() : access.stop() }
         .onDisappear { access.stop() }
+        .onChange(of: readPictures) { _, on in PictureText.set(on) }
         .onChange(of: autoPaste) { _, on in
             UserDefaults.standard.set(on, forKey: "autoPaste")
             if on && !AXIsProcessTrusted() {
@@ -718,7 +725,7 @@ struct ScreenshotsPage: View {
                             }
                         }
                     }
-                    .buttonStyle(.link).font(.system(size: 11))
+                    .buttonStyle(.link).font(.read(12))
                 }
                 RowDivider()
                 ToggleRow(icon: "doc.on.clipboard", tint: .pink, title: "Also copy new ones to the clipboard",
@@ -747,7 +754,7 @@ struct ScreenshotsPage: View {
                         if !polishFolder.isEmpty { Button("Next to Original") { polishFolder = "" }.buttonStyle(.link) }
                         Button("Change…", action: pickPolishFolder).controlSize(.small)
                     }
-                    .font(.system(size: 11))
+                    .font(.read(12))
                 }
                 RowDivider()
                 ToggleRow(icon: "arrow.down.right.and.arrow.up.left", tint: .gray, title: "Export at 1×",
@@ -943,16 +950,15 @@ struct DevicesPage: View {
                         Image(systemName: "lock.fill").font(.system(size: 10)).foregroundStyle(.secondary)
                         note("Free ClipBubble links one device. To link a different one, unlink this one first.")
                         Spacer(minLength: 8)
-                        Button("ClipBubble Pro") { MainMenu.openPage(.pro) }.buttonStyle(.link).font(.system(size: 11.5))
+                        Button("ClipBubble Pro") { MainMenu.openPage(.pro) }.buttonStyle(.link).font(.read(12))
                     }
                     .padding(.vertical, 4)
                 }
                 Divider().padding(.vertical, 5)
-                Toggle("Pause sync", isOn: Binding(get: { model.syncPaused }, set: {
+                ToggleRow(icon: "pause.circle", title: "Pause sync", isOn: Binding(get: { model.syncPaused }, set: {
                     model.syncPaused = $0
                     SyncEngine.shared.setPaused($0)
                 }))
-                .toggleStyle(.switch).controlSize(.small).padding(.vertical, 4)
             }
             SettingsCard(title: "Nearby Devices") {
                 if nearbyRows.isEmpty { note("Looking for nearby ClipBubble devices…").padding(.vertical, 6) }
@@ -994,10 +1000,10 @@ struct DevicesPage: View {
     }
 
     private func issueRow(_ issue: LinkIssue) -> some View {
-        HStack(alignment: .top, spacing: 10) {
+        HStack(alignment: .top, spacing: 12) {
             SettingIcon(symbol: "exclamationmark.triangle.fill", tint: .orange).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
-                Text(issue.title).font(.system(size: 13, weight: .medium))
+                Text(issue.title).font(.label(14))
                 note(issue.detail)
             }
             Spacer(minLength: 8)
@@ -1064,7 +1070,7 @@ struct DevicesPage: View {
             if let attempt {
                 Group {
                     if let code = attempt.code {
-                        let formatted = Text(code).font(.system(.body, design: .monospaced).weight(.semibold))
+                        let formatted = Text(code).font(.fact(13))
                         Text("Confirm \(formatted) on \(attempt.peer.name)…")
                     } else {
                         note("Connecting to \(attempt.peer.name)…")
@@ -1078,17 +1084,17 @@ struct DevicesPage: View {
 
     private func deviceLabel(_ name: String, os: String) -> some View {
         let kind = DirectDeviceKind(rawValue: os) ?? .macos
-        return HStack(spacing: 10) {
+        return HStack(spacing: 12) {
             SettingIcon(symbol: kind.symbol, tint: .blue).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
-                Text(name).font(.system(size: 13, weight: .medium))
+                Text(name).font(.label(14))
                 note(kind.name)
             }
         }
     }
 
     private func note(_ text: String) -> some View {
-        Text(text).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        Text(text).font(.read(12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
     }
 
     private func pairNearby(_ peer: DiscoveredPeer) {
@@ -1293,7 +1299,7 @@ struct AgentsPage: View {
                 }
                 RowDivider()
                 if let arguments = json(args) {
-                    SettingRow(icon: "list.bullet", tint: .gray, title: "Args", detail: arguments) {
+                    SettingRow(icon: "list.bullet", tint: .gray, title: "Args", detail: args.map { "\"\($0)\"" }.joined(separator: ", ")) {
                         Button("Copy args") { Board.writeText(arguments, transient: true) }.controlSize(.small)
                     }
                 }
@@ -1319,7 +1325,7 @@ struct AboutPage: View {
                         Text("ClipBubble").font(.label(19)).tracking(-0.55)
                         Text("Version \(Updater.current)").font(.fact(12)).foregroundStyle(.secondary)
                         Text("Your clipboard history on every computer and your iPhone, with no account and no cloud.")
-                            .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            .font(.read(12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 .padding(.vertical, 8)

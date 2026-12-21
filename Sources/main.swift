@@ -4,7 +4,7 @@ import AppKit
 signal(SIGPIPE, SIG_IGN)
 
 // A typo'd or newer option shouldn't open a second bubble next to the running one.
-let options = ["--peer", "--peer-stdio", "--pair", "--status", "--update", "--mcp", "--background"]
+let options = ["--peer", "--peer-stdio", "--pair", "--status", "--update", "--mcp", "--background", PictureText.option]
 if let unknown = CommandLine.arguments.dropFirst().first(where: { $0.hasPrefix("--") && !options.contains($0) }) {
     print("ClipBubble: unknown option \(unknown). Options: \(options.joined(separator: ", "))")
     exit(2)
@@ -42,6 +42,7 @@ if CommandLine.arguments.contains("--status") {
     exit(0)
 }
 if CommandLine.arguments.contains("--update") { Updater.runFromTerminal() }
+if CommandLine.arguments.contains(PictureText.option) { PictureText.run(CommandLine.arguments) }
 if CommandLine.arguments.contains("--mcp") {
     ProLaunch.install(gui: false)
     MCP.run()

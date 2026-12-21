@@ -66,6 +66,23 @@ private func checkAttachments() throws {
     }
     check(attachment(AttachmentDrag(screenshot: image)) && noText() && paths() == [image.path] &&
           board.data(forType: .png) == png, "card drags one file and pixels even with spaces, percent signs and non-ASCII names")
+    // A photo that still has to become a PNG doesn't hold up the drag, and is only converted once.
+    let large = folder.appendingPathComponent("Large.jpg")
+    let canvas = CGContext(data: nil, width: 3000, height: 2000, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                           bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    for i in 0..<4000 {
+        canvas.setFillColor(red: Double(i * 37 % 255) / 255, green: Double(i * 91 % 255) / 255, blue: Double(i * 13 % 255) / 255, alpha: 1)
+        canvas.fill(CGRect(x: i * 71 % 3000, y: i * 53 % 2000, width: 60, height: 40))
+    }
+    let writer = CGImageDestinationCreateWithURL(large as CFURL, UTType.jpeg.identifier as CFString, 1, nil)!
+    CGImageDestinationAddImage(writer, canvas.makeImage()!, nil)
+    check(CGImageDestinationFinalize(writer), "a large fixture JPEG encoded")
+    check(Board.pngData(large.path, within: 0) == nil, "a photo isn't ready the first time")
+    let first = Board.pngData(large.path)
+    let again = Date()
+    check(first != nil && Board.pngData(large.path, within: 0) == first && Date().timeIntervalSince(again) < 0.02, "and is at once after that")
+    try png.write(to: large)
+    check(Board.pngData(large.path) == png, "a file saved over is read afresh")
     let group = clip(image.path + "\n" + file.path)
     check(Board.write(group, to: board) && paths() == [image.path, file.path], "group includes every file in order")
     check(attachment(AttachmentDrag(group)) && paths() == [image.path, file.path] && noText(), "the whole group drags")

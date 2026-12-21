@@ -112,6 +112,21 @@ for page in AppPage.allCases {
     shot(page.rawValue, root(), 1020, 660)
 }
 nav.page = .history
+if let doomed = browser.clips.last {
+    browser.delete(doomed)
+    shot("history-undo", root(), 1020, 660)
+    shot("panel-undo", PanelView(model: model), PanelMetrics.panel.width, PanelMetrics.panel.height)
+    shot("recent-undo", PeekView(model: model), PanelMetrics.peekWidth, PanelMetrics.peekSize(rows: 3).height)
+    browser.undoDelete()
+}
+model.db.saveWords("KRNL print shop\nOrder 48213 is ready to collect at the west entrance", hash: sha(printURL.path))
+browser.query = "48213"
+model.query = "48213"
+shot("history-match", root(), 1020, 400)
+shot("panel-match", PanelView(model: model), PanelMetrics.panel.width, PanelMetrics.panel.height)
+browser.query = ""
+model.query = ""
+nav.page = .history
 browser.selection = browser.clips.first?.id
 shot("detail", root(), 1020, 660)
 browser.selection = browser.clips.first(where: { $0.polishPath != nil })?.id
@@ -120,6 +135,9 @@ shot("image-detail", root(), 1020, 660)
 browser.selection = nil
 UserDefaults.standard.set(true, forKey: "history.grid")
 shot("grid", root(), 1020, 660)
+browser.query = "west"
+shot("grid-match", root(), 1020, 660)
+browser.query = ""
 UserDefaults.standard.set(false, forKey: "history.grid")
 let setup = OnboardingState(isTrusted: { false }, readFolder: { _ in false }, folderURL: { _ in home })
 setup.begin()

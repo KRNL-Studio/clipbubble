@@ -129,13 +129,14 @@ sealed partial class Db : IDisposable
     public static readonly double Retention = 7 * 24 * 3600;
     readonly IntPtr h;
 
-    public Db()
+    public Db(int wait = 3000)
     {
         Directory.CreateDirectory(Paths.Images);
         if (sqlite3_open16(Paths.Db, out h) != 0) throw new IOException("Can't open " + Paths.Db);
-        sqlite3_busy_timeout(h, 3000);
+        sqlite3_busy_timeout(h, wait);
         var rc = sqlite3_exec(h, Encoding.UTF8.GetBytes(@"
             PRAGMA journal_mode=WAL;
+            PRAGMA secure_delete=ON;
             CREATE TABLE IF NOT EXISTS clips(
               id INTEGER PRIMARY KEY, kind TEXT NOT NULL, text TEXT NOT NULL DEFAULT '',
               file TEXT, source TEXT NOT NULL DEFAULT '', hash TEXT UNIQUE NOT NULL, created REAL NOT NULL);
@@ -159,6 +160,37 @@ sealed partial class Db : IDisposable
     static void Notify(IReadOnlyList<string> hashes) { if (hashes.Count > 0) Changed?.Invoke(hashes); }
 
     public void Dispose() => sqlite3_close_v2(h);
+
+    /// Deleted text also lives on in the write-ahead log, and in pages freed before `secure_delete` was on. The first
+    /// call rewrites the file once to drop those. Every call folds the log into the database and empties it.
+    /// False when another connection was in the way: a later call catches up.
+    public bool Scrub()
+    {
+        if (Scalar("PRAGMA user_version") == 1)
+            try { Run("VACUUM"); Run("PRAGMA user_version = 2"); }
+            catch (InvalidOperationException) { }
+        var s = Prepare("PRAGMA wal_checkpoint(TRUNCATE)", new object?[0]);
+        try { return sqlite3_step(s) == SQLITE_ROW && sqlite3_column_int64(s, 0) == 0; }
+        finally { sqlite3_finalize(s); }
+    }
+
+    static int scrubPending;
+
+    /// Soon after a delete, once for a run of them, away from the thread that asked.
+    static void ScrubSoon(double seconds = 1)
+    {
+        if (System.Threading.Interlocked.Exchange(ref scrubPending, 1) == 1) return;
+        System.Threading.Tasks.Task.Delay(TimeSpan.FromSeconds(seconds)).ContinueWith(_ =>
+        {
+            System.Threading.Interlocked.Exchange(ref scrubPending, 0);
+            if (!File.Exists(Paths.Db)) return;
+            var done = false;
+            // A short wait, so a scrub stuck behind a reader never holds up a copy being saved.
+            try { using var db = new Db(wait: 1000); done = db.Scrub(); }
+            catch (Exception e) when (e is IOException or InvalidOperationException or UnauthorizedAccessException) { }
+            if (!done && seconds < 600) ScrubSoon(seconds * 4);
+        });
+    }
 
     static double Now => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0;
 
@@ -306,6 +338,7 @@ sealed partial class Db : IDisposable
         DeleteWhere("WHERE created < ?", forget: false, Now - Retention);
         Run("DELETE FROM forgotten WHERE at < ?", Now - Retention - 86400);
         Sweep(DateTime.UtcNow.AddSeconds(-Retention));
+        ScrubSoon();
     }
 
     /// Downloads cut off and never resumed, and images with no row. Only ones older than the window, so a capture or a
@@ -347,6 +380,7 @@ sealed partial class Db : IDisposable
             throw;
         }
         RemoveFiles(gone);
+        if (gone.Count > 0) ScrubSoon();
         if (forget) Notify(gone.Select(c => c.Hash).ToList());
     }
 
@@ -421,6 +455,7 @@ sealed partial class Db : IDisposable
         Run("DELETE FROM clips WHERE hash = ? AND created <= ?", st.Hash, st.Time);
         Run("INSERT INTO forgotten(hash, at) VALUES(?, ?) ON CONFLICT(hash) DO UPDATE SET at = max(at, excluded.at)", st.Hash, st.Time);
         RemoveFiles(gone);
+        if (gone.Count > 0) ScrubSoon();
         Notify(new[] { st.Hash });
     }
 

@@ -342,7 +342,7 @@ private struct AppBundleDragTile: View {
     var body: some View {
         VStack(spacing: 3) {
             ClipMark(size: 55).frame(width: 64, height: 64)
-            Text(Self.name).font(.system(size: 11, weight: .medium)).lineLimit(1)
+            Text(Self.name).font(.label(11.5)).lineLimit(1)
         }
         .frame(width: width, height: 91)
         .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
@@ -371,12 +371,12 @@ private struct AccessibilityDragCard: View {
             AppBundleDragTile(width: 94)
             AccessibilityDragArrow(size: 15)
             VStack(alignment: .leading, spacing: 6) {
-                Text("Drag into Accessibility").font(.system(size: 13, weight: .semibold))
+                Text("Drag into Accessibility").font(.label(13.5))
                 Text("Drop ClipBubble.app onto the list in System Settings.")
-                    .font(.system(size: 11.5)).foregroundStyle(.secondary)
+                    .font(.read(12)).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 Label("Waiting for access…", systemImage: "clock")
-                    .font(.system(size: 10, weight: .medium)).foregroundStyle(.secondary)
+                    .font(.label(10.5)).foregroundStyle(.secondary)
                     .padding(.horizontal, 7).padding(.vertical, 3)
                     .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 6))
             }
@@ -515,7 +515,7 @@ struct OnboardingView: View {
                         VStack(alignment: .leading, spacing: 4) {
                             status("Allowed", symbol: "checkmark.circle.fill", tint: .green)
                             Text(state.autoPaste ? "Auto-paste is on. You’re ready for the next step." : "Auto-paste is off.")
-                                .font(.system(size: 12)).foregroundStyle(.secondary)
+                                .font(.read(12)).foregroundStyle(.secondary)
                         }
                         Spacer(minLength: 0)
                         if !state.autoPaste { Button("Turn on Auto-paste") { state.enableAutoPaste() } }
@@ -532,7 +532,7 @@ struct OnboardingView: View {
                 }
                 .controlSize(.large)
                 Text("A floating drag card follows you to System Settings. If ClipBubble is already listed, turn it on. You can also add ClipBubble.app with the + button.")
-                    .font(.system(size: 12)).foregroundStyle(.secondary)
+                    .font(.read(12)).foregroundStyle(.secondary)
             }
         }
     }
@@ -545,9 +545,9 @@ struct OnboardingView: View {
 
                 VStack(alignment: .leading, spacing: 5) {
                     SettingIcon(symbol: "gearshape", tint: .gray, size: 25).accessibilityHidden(true)
-                    Text(AppBundleDragTile.label).font(.system(size: 13, weight: .semibold))
+                    Text(AppBundleDragTile.label).font(.label(13.5))
                     Text(AppBundleDragTile.bundled ? "Privacy & Security → Accessibility" : "Use the installed ClipBubble.app to grant access.")
-                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                        .font(.read(12)).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 0)
             }
@@ -601,7 +601,7 @@ struct OnboardingView: View {
                         .buttonStyle(.link)
                 }
             }
-            .controlSize(.small)
+            .buttonStyle(ClipButton()).controlSize(.small)
             .disabled(state.checkingFolder != nil)
             .padding(.leading, 34).padding(.bottom, 5)
         }
@@ -650,7 +650,7 @@ struct OnboardingView: View {
 
     private func summaryRow(_ label: String, _ active: Bool, inactive: String) -> some View {
         HStack {
-            Text(label).font(.system(size: 12, weight: .medium))
+            Text(label).font(.label(13))
             Spacer()
             status(active ? "On" : inactive, symbol: active ? "checkmark.circle.fill" : "circle",
                    tint: active ? .green : .secondary)
@@ -661,10 +661,10 @@ struct OnboardingView: View {
 
     private func shortcut(_ key: String, _ description: String) -> some View {
         HStack(spacing: 9) {
-            Text(key).font(.system(size: 11, weight: .medium)).monospaced()
+            Text(key).font(.fact(11))
                 .frame(width: 68, alignment: .center).padding(.vertical, 3)
                 .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 5))
-            Text(description).font(.system(size: 12)).foregroundStyle(.secondary)
+            Text(description).font(.read(12)).foregroundStyle(.secondary)
         }
         .accessibilityElement(children: .combine)
     }
@@ -679,7 +679,7 @@ struct OnboardingView: View {
 
     private func status(_ title: String, symbol: String, tint: Color) -> some View {
         Label(title, systemImage: symbol)
-            .font(.system(size: 11, weight: .medium)).foregroundStyle(tint)
+            .font(.label(11.5)).foregroundStyle(tint)
             .padding(.horizontal, 8).padding(.vertical, 4)
             .background(tint.opacity(0.10), in: Capsule())
     }

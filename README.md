@@ -24,14 +24,15 @@
 ## What it does
 
 - **Open the floating tile.** Drag the square tile to a corner, hover to preview the last three clips, or click to search history. Turn on **Hide tile until needed** on Mac or Windows to show it only when you copy or use your shortcut.
-- **Find a clip.** Search text, images, files, screenshots and downloads. Switch between the list and grid on Mac. On iPhone, use Recent for a list or Library for a grid grouped by day.
+- **Find a clip.** Search text, images, files, screenshots and downloads. On Mac, search also finds a screenshot by the text in it, read on your Mac by Apple's Vision. Switch between the list and grid on Mac. On iPhone, use Recent for a list or Library for a grid grouped by day.
 - **Prepare a screenshot on Mac or iPhone.** Open **Redact** to pick individual words, faces or images. Draw over anything else. **Polish** also handles crops, arrows, steps, text and backgrounds. On Mac, <kbd>⌘E</kbd> copies a styled PNG immediately, using Clean if the starting style is None. Choose **Edit** or press <kbd>⇧⌘E</kbd> to change the image before copying.
 - **Open the full window.** Use Finder, Spotlight, the Dock or the panel’s settings button. ClipBubble runs in the background at login.
 - **You choose what shows up.** Settings → **Capture** has a switch for each kind. Off means it isn't saved and is hidden everywhere, your agents included.
+- **Undo a delete.** On Mac, press <kbd>⌘Z</kbd> or click **Undo** within five seconds to bring a clip back.
 - **Drag straight into a chat.** On Mac, hover over the floating tile and drag a screenshot from Recent into WhatsApp or another app. You can also drag from Quick Search, History or the screenshot card. The source file stays in place.
 - **Paste an earlier copy.** Press <kbd>⌃⌥V</kbd> anywhere, type to search and press <kbd>↩</kbd> to paste into the app you were in. Option-click copies a single image as pixels for <kbd>⌘V</kbd>. For the original file, right-click and choose **Copy as File**. Groups of files stay together.
 - **Built-in MCP server.** Claude Code, Codex, Cursor and Claude Desktop can read your clipboard history (and actually see the images), put things on your clipboard, and change the tile artwork.
-- **Local history.** Clips stay in a SQLite database on each device. ClipBubble skips copies marked as secret and removes history after seven days. Files delivered to `Downloads/ClipBubble` stay there until you delete them. See the [privacy policy](PRIVACY.md) for sync, update and license checks.
+- **Local history.** Clips stay in a SQLite database on each device. ClipBubble skips copies marked as secret and removes history after seven days. On a computer, deleted text is also wiped from the database file. Files delivered to `Downloads/ClipBubble` stay there until you delete them. See the [privacy policy](PRIVACY.md) for sync, update and license checks.
 
 ## Desktop plans and iPhone
 
@@ -146,6 +147,7 @@ The advanced SSH settings list the hosts in your `~/.ssh/config`, with a switch 
 | <kbd>⌘1</kbd>–<kbd>⌘9</kbd> | Paste one of the first nine items |
 | <kbd>⌘Y</kbd> | Full-size preview |
 | <kbd>⌘⌫</kbd> | Delete from history |
+| <kbd>⌘Z</kbd> | Undo a delete, for five seconds (Mac) |
 | <kbd>⌘E</kbd> | Polish and copy the selected image or screenshot (Mac) |
 | <kbd>⇧⌘E</kbd> or <kbd>⌥</kbd>-click the Polish button | Edit the original in Polish (Mac) |
 | <kbd>⇧⌘X</kbd> | Open the selected screenshot in Redact (Mac) |
@@ -203,8 +205,9 @@ Try asking your agent *“What was the error I copied an hour ago?”*
 
 ## How it works
 
-- `Sources/Capture.swift` polls the clipboard every 0.4 s and waits for it to settle first, so paste-through tools like Wispr Flow (which paste and then restore your clipboard) aren't disturbed and don't clutter history. Copies marked as concealed or transient by password managers are never stored.
-- `Sources/Store.swift` keeps everything in `~/Library/Application Support/ClipBubble/clips.sqlite` (WAL mode, so the MCP server can read while the app writes). Copied images are stored as PNGs next to it.
+- `Sources/Capture.swift` checks the clipboard about eight times a second while you're typing or clicking, and once or twice a second when you're not. It notes the app and time of a copy at once, then waits for the clipboard to settle before reading it, so paste-through tools like Wispr Flow (which paste and then restore your clipboard) aren't disturbed and don't clutter history. A quick second copy never replaces the first. Copies marked as concealed or transient by password managers are never stored.
+- `Sources/Store.swift` keeps everything in `~/Library/Application Support/ClipBubble/clips.sqlite` (WAL mode, so the MCP server can read while the app writes). Deleted rows are overwritten, not just unlinked, and the write-ahead log is emptied after a delete. Copied images are stored as PNGs next to it.
+- `Sources/PictureText.swift` reads the text in pictures in a short-lived helper process, so the app itself stays small. It rests in Low Power Mode or when the Mac is hot. Turn it off in **Settings → Capture**.
 - `Sources/UI.swift` uses non-activating windows for the tile, quick panel and hover preview, so your app keeps focus and ↩ can paste into it.
 - `Sources/MCP.swift` is a small JSON-RPC server over stdio, with no SDK.
 - `Sources/ClipMark.swift` draws the Press paperclip, with a solid cut for small icons and halftone dots for larger sizes. Run the command in `Tools/Icons.swift` to regenerate the platform artwork. `Sources/Mascot.swift` loads custom designs.

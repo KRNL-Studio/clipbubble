@@ -200,9 +200,48 @@ static partial class Program
             using var db = new Db();
             var c = db.ByHash("t:old");
             Check(c != null && c.Origin == "" && !c.Remote && Math.Abs(c.Time - (Engine.Now - 60)) < 2, "old row reads with defaults");
-            Check(db.Scalar("PRAGMA user_version") == 1, "user_version 1");
+            Check(db.Scalar("PRAGMA user_version") is 1 or 2, "user_version 1, or 2 once a scrub has rewritten the file");
             using (new Db()) { }   // opening again doesn't try to add the columns twice
             db.DeleteAll();
+        }),
+
+        ("deleted text leaves the disk", () =>
+        {
+            static bool OnDisk(string text)
+            {
+                // Windows opens the database as UTF-16. One the Mac or Linux app made is UTF-8.
+                var wanted = new[] { Encoding.Unicode.GetBytes(text), Encoding.UTF8.GetBytes(text) };
+                foreach (var f in new[] { Paths.Db, Paths.Db + "-wal" }.Where(File.Exists))
+                {
+                    using var s = Store.OpenShared(f);
+                    var all = new MemoryStream();
+                    s.CopyTo(all);
+                    if (wanted.Any(w => all.ToArray().AsSpan().IndexOf(w) >= 0)) return true;
+                }
+                return false;
+            }
+            using var db = new Db();
+            db.Upsert(ClipKind.Text, "vermilion otter 4471", null, "Notepad", "t:secret");
+            Check(OnDisk("vermilion otter 4471"), "a copy is on the disk");
+            db.Delete("t:secret");
+            Check(db.Scrub() && !OnDisk("vermilion otter 4471"), "a deleted copy isn't");
+
+            // What a version without secure delete left in the file's free pages.
+            using (var raw = new RawDb(Paths.Db))
+            {
+                raw.Exec("PRAGMA secure_delete=OFF");
+                raw.Exec("INSERT INTO clips(kind,text,source,hash,created) VALUES('text','" + string.Concat(Enumerable.Repeat("cobalt heron 9026 ", 400)) + "','Notepad','t:older',1)");
+                raw.Exec("DELETE FROM clips WHERE hash = 't:older'");
+                raw.Exec("PRAGMA user_version = 1");
+            }
+            Check(OnDisk("cobalt heron 9026"), "an older version left it behind");
+            Check(db.Scrub() && !OnDisk("cobalt heron 9026"), "the first scrub rewrites the file");
+            Check(db.Scalar("PRAGMA user_version") == 2, "and does it once");
+
+            db.Upsert(ClipKind.Text, "saffron lynx 3358", null, "Notepad", "t:itself");
+            db.Delete("t:itself");
+            for (var i = 0; i < 200 && OnDisk("saffron lynx 3358"); i++) Thread.Sleep(50);
+            Check(!OnDisk("saffron lynx 3358"), "a delete scrubs by itself");
         }),
 
         ("deletes are remembered and beat older copies", () =>

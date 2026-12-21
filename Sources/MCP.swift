@@ -8,7 +8,7 @@ enum MCP {
         ClipBubble shows the user's available clipboard history on their Mac: text, images, files, screenshots, \
         downloads and copies from their iPhone. When they mention something they copied, a screenshot they took, a file \
         they downloaded or "that thing from earlier", look it up with clipboard_history (use query, kind or source to \
-        narrow it) and read it in full with clipboard_get, which returns images so you can see them. Use clipboard_set to \
+        narrow it; query also finds screenshots and images by the text in them) and read it in full with clipboard_get, which returns images so you can see them. Use clipboard_set to \
         hand the user something to paste. The mascot_* tools manage optional custom tile artwork.
         """
 
@@ -37,7 +37,7 @@ enum MCP {
             "inputSchema": ["type": "object", "properties": [
                 "limit": ["type": "integer", "description": "Max items, default 20, max 100"],
                 "kind": ["type": "string", "enum": ["text", "image", "file"]],
-                "query": ["type": "string", "description": "Substring to search text, file paths and source app"],
+                "query": ["type": "string", "description": "Substring to search text, the text in screenshots and images, file paths and source app"],
                 "source": ["type": "string", "description": "Source app name, \"iPhone\" for items copied on iPhone, \"Screenshot\" / \"Downloads\", or a linked device's name (e.g. \"ROG\") for everything synced from it"],
                 "since_hours": ["type": "number", "description": "Only items from the last N hours"],
             ] as [String: Any]] as [String: Any],
@@ -104,7 +104,7 @@ enum MCP {
             case "initialize":
                 reply(id, ["protocolVersion": params["protocolVersion"] as? String ?? "2025-06-18",
                            "capabilities": ["tools": [String: Any]()],
-                           "serverInfo": ["name": "clipbubble", "version": "2.1.2"],
+                           "serverInfo": ["name": "clipbubble", "version": "2.2.0"],
                            "instructions": instructions])
             case "tools/list": reply(id, ["tools": tools])
             case "tools/call": reply(id, call(params["name"] as? String ?? "", params["arguments"] as? [String: Any] ?? [:]))
@@ -126,6 +126,7 @@ enum MCP {
             guard let clip = db.clip(id: id), clip.created >= Date().addingTimeInterval(-3600 * Tier.historyHours()) else { return nil }
             return clip
         }
+        func short(_ s: String) -> String { String(s.prefix(300)) + (s.count > 300 ? "…" : "") }
         func int(_ k: String) -> Int64? { (a[k] as? NSNumber)?.int64Value }
 
         switch name {
@@ -134,9 +135,10 @@ enum MCP {
                                  source: a["source"] as? String, query: a["query"] as? String,
                                  sinceHours: Tier.historyHours((a["since_hours"] as? NSNumber)?.doubleValue))
             if clips.isEmpty { return text("No clipboard items match.") }
+            let words = db.words(in: clips.filter { $0.imagePath != nil }.map(\.hash))
             return text(clips.map { c in
-                let body = c.kind == "image" ? (c.file ?? "") : String(c.text.prefix(300)) + (c.text.count > 300 ? "…" : "")
-                return header(c) + "\n" + body
+                let body = c.kind == "image" ? (c.file ?? "") : short(c.text)
+                return header(c) + "\n" + body + (words[c.hash].map { "\nText in the picture: " + short($0) } ?? "")
             }.joined(separator: "\n\n"))
         case "clipboard_get":
             guard let id = int("id"), let c = visible(id) else { return text("No item with that id.", error: true) }
@@ -144,7 +146,8 @@ enum MCP {
             let limit = 200_000
             let body = c.kind == "image" ? (c.file ?? "")
                 : c.text.count > limit ? String(c.text.prefix(limit)) + "\n… (cut: \(c.text.count) characters in all)" : c.text
-            var content: [[String: Any]] = [["type": "text", "text": header(c) + "\n" + body]]
+            let words = db.words(in: [c.hash])[c.hash].map { "\nText in the picture:\n" + $0 } ?? ""
+            var content: [[String: Any]] = [["type": "text", "text": header(c) + "\n" + body + words]]
             if let p = c.imagePath, let b64 = imageBase64(p) { content.append(["type": "image", "data": b64, "mimeType": "image/png"]) }
             return ["content": content]
         case "clipboard_set":

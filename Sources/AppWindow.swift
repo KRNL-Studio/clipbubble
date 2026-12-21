@@ -240,6 +240,11 @@ final class AppWindow: NSObject, NSWindowDelegate {
         w.contentViewController = NSHostingController(rootView: AppRootView(model: model, nav: nav, history: history).environmentObject(nav))
     }
 
+    /// Pictures were read: a search that's on screen may find more now.
+    func picturesRead() {
+        if !history.query.isEmpty { historyChanged() }
+    }
+
     /// History changed somewhere: the History page follows while it's on screen.
     func historyChanged() {
         guard isVisible, nav.page == .history else { return }
@@ -259,6 +264,7 @@ final class AppWindow: NSObject, NSWindowDelegate {
             model.editInPolish(clip)
             return nil
         }
+        if isUndo(e), history.undoDelete() { return nil }
         if modifiers == .command, e.charactersIgnoringModifiers?.lowercased() == "f" {
             history.focusSearch.send()
             return nil
@@ -576,6 +582,8 @@ final class HistoryBrowser: ObservableObject {
     let model: Model
     @Published private(set) var clips: [Clip] = []
     @Published private(set) var count = 0
+    /// What the search found in pictures, by hash.
+    @Published private(set) var matches: [String: PictureMatch] = [:]
     /// Kept items older than the free tier shows, for the row that offers Pro.
     @Published private(set) var locked = 0
     @Published var query = "" { didSet { if query != oldValue { reload(resetPages: true) } } }
@@ -610,6 +618,7 @@ final class HistoryBrowser: ObservableObject {
         guard let total = matchingCount(), let rows = matchingClips(limit: limit) else { return }
         count = total
         clips = rows
+        matches = Model.matches(query, in: rows, db: model.db)
         locked = lockedCount() ?? 0
         if selection != nil, selected == nil { selection = nil }
         Thumbs.prewarm(clips.prefix(60))
@@ -620,6 +629,7 @@ final class HistoryBrowser: ObservableObject {
               let rows = matchingClips(limit: Self.pageSize, after: last), let total = matchingCount() else { return }
         count = total
         clips += rows
+        if !query.isEmpty { matches.merge(Model.matches(query, in: rows, db: model.db)) { $1 } }
     }
 
     private func matchingCount() -> Int? {
@@ -701,11 +711,20 @@ final class HistoryBrowser: ObservableObject {
     func delete(_ c: Clip) {
         let wasSelected = selection == c.id
         let index = clips.firstIndex { $0.id == c.id }
-        model.db.delete(id: c.id)
         if wasSelected { selection = nil }
-        model.reloadRecent()
-        reload()
+        model.delete(c)
+        // The window follows by itself while it's on screen.
+        if clips.contains(where: { $0.id == c.id }) { reload() }
         if wasSelected, let index, !clips.isEmpty { selection = clips[min(index, clips.count - 1)].id }
+    }
+
+    /// Whether there was a deleted card to bring back. It comes back selected, so it's easy to see which one it was.
+    @discardableResult
+    func undoDelete() -> Bool {
+        guard let clip = model.undoDelete() else { return false }
+        if !clips.contains(where: { $0.id == clip.id }) { reload() }
+        if clips.contains(where: { $0.id == clip.id }) { selection = clip.id }
+        return true
     }
 }
 
@@ -726,6 +745,7 @@ struct HistoryPage: View {
                 let width: CGFloat = bounds.size.width < 620 ? 251 : 274
                 HStack(spacing: 0) {
                     content.frame(width: max(1, bounds.size.width - (selected == nil ? 0 : width + 1)))
+                        .overlay(alignment: .bottom) { DeletedToast(model: model, look: look) { browser.undoDelete() } }
                     if let c = selected {
                         Rectangle().fill(look.line).frame(width: 1)
                         HistoryInspector(clip: c, device: model.devices[c.origin], linked: model.linked,
@@ -825,10 +845,12 @@ struct HistoryPage: View {
                         ForEach(browser.clips) { c in
                             Group {
                                 if grid {
-                                    HistoryCard(clip: c, selected: c.id == browser.selection, device: model.devices[c.origin])
+                                    HistoryCard(clip: c, selected: c.id == browser.selection, device: model.devices[c.origin],
+                                                look: look, match: browser.matches[c.hash])
                                 } else {
                                     HistoryLine(clip: c, selected: c.id == browser.selection, device: model.devices[c.origin],
-                                                look: look, inspecting: browser.selection != nil, redact: { model.redact(c) })
+                                                look: look, inspecting: browser.selection != nil, match: browser.matches[c.hash],
+                                                redact: { model.redact(c) }, polish: { model.polish(c) })
                                 }
                             }
                                 .id(c.id)
@@ -881,46 +903,78 @@ private struct HistoryLine: View {
     let device: String?
     let look: ClipAppearance
     let inspecting: Bool
-    let redact: () -> Void
+    let match: PictureMatch?
+    let redact: () -> Void, polish: () -> Void
     @State private var hover = false
 
+    /// Wide enough for "Rohit’s MacBook · Safari" to say what matters before it's cut.
+    static let sourceWidth: CGFloat = 148
+    private var secondary: Color { selected ? look.hoverText : look.muted }
+
+    @ViewBuilder private var title: some View {
+        if let match { match.label(look: secondary) }
+        else {
+            Text(clip.clipboardTitle).font(.read(13.5)).lineLimit(1)
+                .truncationMode(clip.kind == "file" ? .middle : .tail)
+        }
+    }
+
     var body: some View {
-        HStack(spacing: 12) {
-            Tile(clip: clip)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(clip.clipboardTitle).font(.label(14)).lineLimit(1)
-                    .truncationMode(clip.kind == "file" ? .middle : .tail)
-                Text([device, clip.source, clip.remote ? "Waiting for download" : nil]
-                    .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
-                    .font(.read(12)).lineLimit(1).foregroundStyle(selected ? look.hoverText : look.muted)
+        HStack(spacing: 11) {
+            Tile(clip: clip, side: 24)
+            title.frame(maxWidth: .infinity, alignment: .leading)
+            // The inspector says where it came from, and leaves less room for it here.
+            if !inspecting {
+                Group {
+                    if hover, clip.polishPath != nil {
+                        HStack(spacing: 4) {
+                            action("Redact", "eye.slash", "⇧⌘X", redact)
+                            action("Polish and copy", "sparkles", "⌘E", polish)
+                        }
+                    } else {
+                        Text([device, clip.source].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
+                            .font(.read(12.5)).lineLimit(1).truncationMode(.tail).foregroundStyle(secondary)
+                    }
+                }
+                .frame(width: Self.sourceWidth, alignment: .leading)
             }
-            Spacer(minLength: 0)
-            if clip.polishPath != nil && !inspecting {
-                ViewThatFits(in: .horizontal) {
-                    Button(action: redact) { Label("Redact", systemImage: "eye.slash").fixedSize() }
-                        .buttonStyle(ClipButton()).controlSize(.small).fixedSize()
-                    Button(action: redact) { Image(systemName: "eye.slash").frame(width: 28, height: 28) }
-                        .buttonStyle(.plain).accessibilityLabel("Redact")
-                }.help("Redact this image")
+            Group {
+                if clip.remote {
+                    Image(systemName: "icloud.and.arrow.down").font(.system(size: 12, weight: .medium))
+                        .help("Still on \(device ?? "the other device")").accessibilityLabel("Waiting for download")
+                } else {
+                    Text(ago(clip.created)).font(.fact(11.5)).lineLimit(1).fixedSize()
+                }
             }
-            if clip.remote {
-                Image(systemName: "icloud.and.arrow.down").foregroundStyle(selected ? look.hoverText : look.muted)
-            }
-            Text(ago(clip.created)).font(.fact(11.5)).lineLimit(1).fixedSize()
-                .foregroundStyle(selected ? look.hoverText : look.muted)
-                .frame(minWidth: 24, alignment: .trailing)
+            .foregroundStyle(secondary).frame(width: 30, alignment: .trailing)
         }
-        .padding(.horizontal, 12).frame(height: 57)
+        .padding(.horizontal, 12).frame(height: Self.height)
         .foregroundStyle(selected ? look.selectedText : look.text)
-        .background(selected ? look.selection : look.text.opacity(hover ? 0.06 : 0), in: RoundedRectangle(cornerRadius: 9))
-        .overlay(alignment: .bottom) {
-            if !selected && !hover { Rectangle().fill(look.line.opacity(0.66)).frame(height: 0.5).padding(.leading, 55).padding(.trailing, 12) }
-        }
-        .contentShape(Rectangle()).onHover { hover = $0 }
+        .background(selected ? look.selection : look.text.opacity(hover ? 0.06 : 0), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .contentShape(Rectangle()).onHover { hover = $0 }.warmsDrag(clip, hover)
         .environment(\.colorScheme, selected ? look.selectedScheme : look.scheme)
         .accessibilityElement(children: .contain)
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
         .accessibilityHint("Double-click to copy")
+    }
+
+    static let height: CGFloat = 36
+
+    private func action(_ name: String, _ symbol: String, _ keys: String, _ run: @escaping () -> Void) -> some View {
+        Button(action: run) {
+            Image(systemName: symbol).font(.system(size: 12, weight: .medium)).frame(width: 28, height: 26)
+        }
+        .buttonStyle(HoverButtonStyle(shape: RoundedRectangle(cornerRadius: 6, style: .continuous), rest: 0.08))
+        .accessibilityLabel(name).help(name + "  " + keys)
+    }
+}
+
+extension PictureMatch {
+    /// The words around a match, with the match itself standing out.
+    func label(look secondary: Color, size: CGFloat = 13.5) -> some View {
+        let found = Text(verbatim: hit).font(.label(size)).foregroundColor(.primary)
+        return Text("\(Text(verbatim: before))\(found)\(Text(verbatim: after))")
+            .font(.read(size)).foregroundColor(secondary).lineLimit(1).truncationMode(.tail)
     }
 }
 
@@ -928,8 +982,9 @@ struct HistoryCard: View {
     let clip: Clip
     let selected: Bool
     let device: String?
+    let look: ClipAppearance
+    let match: PictureMatch?
     @State private var hover = false
-    @AppStorage(ClipAppearance.key) private var look = ClipAppearance.mixed
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -938,8 +993,12 @@ struct HistoryCard: View {
                 .clipped()
             HStack(spacing: 5) {
                 Image(systemName: symbol).font(.system(size: 10)).foregroundStyle(.secondary)
-                Text([device, clip.source, ago(clip.created)].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
-                    .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                if let match {
+                    match.label(look: .secondary, size: 12)
+                } else {
+                    Text([device, clip.source, ago(clip.created)].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
+                        .font(.read(12)).foregroundStyle(.secondary).lineLimit(1)
+                }
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 10).frame(height: 32)
@@ -951,7 +1010,7 @@ struct HistoryCard: View {
             .strokeBorder(selected ? look.text : (hover ? look.muted : look.line), lineWidth: selected ? 2 : 1))
         .animation(.easeOut(duration: 0.12), value: hover)
         .animation(.easeOut(duration: 0.15), value: selected)
-        .onHover { hover = $0 }
+        .onHover { hover = $0 }.warmsDrag(clip, hover)
         .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
@@ -968,7 +1027,7 @@ struct HistoryCard: View {
             VStack(spacing: 6) {
                 Image(nsImage: FileIcons.icon(p)).resizable().frame(width: 48, height: 48)
                 Text(clip.paths.map { ($0 as NSString).lastPathComponent }.joined(separator: ", "))
-                    .font(.system(size: 11.5, weight: .medium)).lineLimit(2).multilineTextAlignment(.center).padding(.horizontal, 10)
+                    .font(.read(12)).lineLimit(2).multilineTextAlignment(.center).padding(.horizontal, 10)
             }
         } else if let c = hexColor(clip.text) {
             // A pale swatch gets dark text, so #FFFFFF or a pastel never hides its own label.
@@ -976,7 +1035,7 @@ struct HistoryCard: View {
             ZStack(alignment: .bottomLeading) {
                 c
                 Text(clip.text.trimmingCharacters(in: .whitespacesAndNewlines))
-                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .font(.fact(12))
                     .foregroundStyle(light ? Color.black.opacity(0.75) : Color.white)
                     .shadow(color: light ? .clear : .black.opacity(0.35), radius: 2)
                     .padding(10)
@@ -1023,6 +1082,7 @@ struct HistoryActions: View {
                 Button("Polish") { model.polish(clip) }
                 Button("Edit in Polish…") { model.editInPolish(clip) }
             }
+            if clip.imagePath != nil { Button("Copy Text") { model.copyText(in: clip) } }
             if let p = clip.imagePath ?? clip.paths.first {
                 Button("Open") { NSWorkspace.shared.open(URL(fileURLWithPath: p)) }
                 Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: p)]) }
@@ -1122,7 +1182,7 @@ struct HistoryInspector: View {
             VStack(spacing: 8) {
                 Image(nsImage: FileIcons.icon(p)).resizable().frame(width: 64, height: 64)
                 Text(clip.paths.map { ($0 as NSString).lastPathComponent }.joined(separator: "\n"))
-                    .font(.system(size: 12)).multilineTextAlignment(.center).textSelection(.enabled)
+                    .font(.read(12)).multilineTextAlignment(.center).textSelection(.enabled)
             }
             .padding(20)
         } else {

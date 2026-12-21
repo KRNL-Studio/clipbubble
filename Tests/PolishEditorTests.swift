@@ -591,6 +591,23 @@ func polishEditorInteractions(_ model: PolishModel, _ canvas: PolishCanvas, _ wi
     let rect = model.mark(box.id)?.rect ?? .zero
     check(abs(rect.maxX - 280) < 1 && abs(rect.width - 80) < 1, "resizing across the opposite edge keeps the anchor")
 
+    model.doc.marks = []
+    model.tool = .marker
+    func swipe(to end: CGPoint, mods: NSEvent.ModifierFlags = []) -> CGRect? {
+        let start = CGPoint(x: 280, y: 100)
+        model.doc.marks = []
+        editorMouse(.leftMouseDown, start, on: canvas, mods: mods)
+        editorMouse(.leftMouseDragged, CGPoint(x: (start.x + end.x) / 2, y: (start.y + end.y) / 2), on: canvas, mods: mods)
+        editorMouse(.leftMouseDragged, end, on: canvas, mods: mods)
+        editorMouse(.leftMouseUp, end, on: canvas, mods: mods)
+        return model.doc.marks.first?.rect
+    }
+    let level = swipe(to: CGPoint(x: 420, y: 100)) ?? .zero
+    check(abs(level.width - 140) < 1 && level.height >= 12 && abs(level.midY - 100) < 1, "a perfectly level highlighter swipe draws a band: \(level)")
+    let own = swipe(to: CGPoint(x: 420, y: 108), mods: .shift) ?? .zero
+    check(abs(own.minY - 100) < 1 && abs(own.height - 8) < 1, "Shift draws exactly the box that's dragged: \(own)")
+    check(swipe(to: CGPoint(x: 280, y: 160)) == nil, "a swipe with no width leaves nothing behind")
+
     box = Mark(.line, [.zero, CGPoint(x: 100, y: 100)])
     let steps = (7...9).map { n -> Mark in var s = Mark(.step, [.zero]); s.number = n; return s }
     model.doc.marks = steps + [box]

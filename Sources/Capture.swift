@@ -8,16 +8,19 @@ import AppKit
 /// 2. Read, once the clipboard has been left alone for a moment.
 /// 3. Published to history when it has settled, or as soon as another copy replaces it.
 final class Capture {
-    /// How long ago anyone used this Mac, and last pressed a key or clicked. Neither needs a permission.
+    /// How long ago anyone used this Mac, how long ago they last pressed a key or clicked, and whether ⌘ is down.
+    /// None of it needs a permission.
     struct Input {
         var idle: () -> TimeInterval
         var hand: () -> TimeInterval
+        var command: () -> Bool
         static let live = Input(
             idle: { CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!) },
             hand: {
                 [CGEventType.keyDown, .leftMouseDown, .leftMouseUp, .rightMouseUp]
                     .map { CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) }.min() ?? .infinity
-            })
+            },
+            command: { CGEventSource.flagsState(.combinedSessionState).contains(.maskCommand) })
     }
 
     /// What was on the clipboard, by its hash in history and by any other it could come back as.
@@ -40,6 +43,8 @@ final class Capture {
     /// follows a key press or a click is read a little sooner, after any paste would have happened, so that copying
     /// several things quickly keeps every one of them.
     private static let handDelay: TimeInterval = 0.25, settle: TimeInterval = 0.6
+    /// How long an app that has emptied the clipboard gets to fill it. The change count only moves for the emptying.
+    private static let filling: TimeInterval = 10
     /// Contents that come back within this long of something else were being restored, not copied.
     private static let pasteThrough: TimeInterval = 2.5
 
@@ -51,6 +56,8 @@ final class Capture {
     /// The clipboard as last noticed, and the last change that has been dealt with.
     private var seen: (count: Int, at: Date, app: String, byHand: Bool)
     private var count: Int
+    /// The clipboard has settled with nothing on it, which might be an app still working on what it's copying.
+    private var empty = false
     /// Read, but not in history yet.
     private var held: Copy?
     /// What history still has to be told, oldest first. It only holds anything while the database is busy or the disk is full.
@@ -127,9 +134,11 @@ final class Capture {
         // Someone at the Mac might copy at any moment. With nobody there, and all day long, this shouldn't cost battery.
         let idle = input.idle()
         var (wait, leeway) = idle < 3 ? (0.12, 20) : idle < 60 ? (0.5, 80) : (1, 250)
-        if count != seen.count || held != nil {
+        // ⌘C is probably next. The sooner a copy is noticed, the sooner it's read, and the next one might come quickly.
+        if input.command() { (wait, leeway) = (0.03, 5) }
+        if (count != seen.count && !empty) || held != nil {
             let due = seen.at.addingTimeInterval(count != seen.count ? delay : Self.settle)
-            (wait, leeway) = (min(0.12, max(0.01, due.timeIntervalSinceNow)), 5)
+            (wait, leeway) = (min(wait, 0.12, max(0.01, due.timeIntervalSinceNow)), 5)
         }
         timer.schedule(deadline: .now() + wait, leeway: .milliseconds(leeway))
     }
@@ -141,6 +150,7 @@ final class Capture {
         let current = board.changeCount
         if current != seen.count {
             seen = (current, Date(), NSWorkspace.shared.frontmostApplication?.localizedName ?? "Mac", input.hand() < 1)
+            empty = false
         } else {
             let age = Date().timeIntervalSince(seen.at)
             if count != current, age >= delay { read(settled: age >= Self.settle) }
@@ -153,6 +163,8 @@ final class Capture {
         let types = Set((board.types ?? []).map(\.rawValue))
         // Not filled in yet, or it still has to come over from the iPhone: give it the full time.
         if !settled, types.isEmpty || types.contains("com.apple.is-remote-clipboard") { seen.byHand = false; return }
+        if types.isEmpty, Date().timeIntervalSince(seen.at) < Self.filling { publish(); known = false; empty = true; return }
+        empty = false
         count = seen.count
         if let own = Self.ownWrite(count) { publish(); settledOn(own); return }
         guard !types.isEmpty, types.isDisjoint(with: Self.skipTypes) else { publish(); known = false; return }

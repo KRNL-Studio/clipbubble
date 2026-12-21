@@ -15,9 +15,10 @@ if !child {
 var failures = 0
 var ran = 0
 
-func check(_ ok: @autoclosure () -> Bool, _ what: String, file: String = #fileID, line: Int = #line) {
+/// `what` is only put together when the check fails, so it says how things were then.
+func check(_ ok: @autoclosure () -> Bool, _ what: @autoclosure () -> String, file: String = #fileID, line: Int = #line) {
     ran += 1
-    if !ok() { failures += 1; print("FAIL \(file):\(line) \(what)") }
+    if !ok() { failures += 1; print("FAIL \(file):\(line) \(what())") }
 }
 
 if CommandLine.arguments.contains("--write-fixtures") {
@@ -40,7 +41,7 @@ let groups: [(name: String, run: () -> Void)] = [
         catch { check(false, "handoff fixtures: \(error)") }
     }),
     ("oneshot", oneShotTests), ("board", boardTests), ("bubble", bubbleTests), ("bubble-use", bubbleUseTests),
-    ("bubble-shots", bubbleShotTests), ("bubble-picks", bubblePickTests), ("polish", polishTests),
+    ("bubble-shots", bubbleShotTests), ("bubble-picks", bubblePickTests), ("polish", polishTests), ("looks", lookTests),
     ("fixtures", polishRenderFixtureTests), ("editor", polishEditorTests), ("redact", redactPickTests),
     ("window", windowTests), ("lock", guiInstanceLockTests), ("folder", folderWatcherTests),
     ("screencapture", screencaptureTests), ("onboarding", onboardingTests), ("pro", proTests),

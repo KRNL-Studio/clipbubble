@@ -25,7 +25,7 @@
 
 - **Open the floating tile.** Drag the square tile to a corner, hover to preview the last three clips, or click to search history. Turn on **Hide tile until needed** on Mac or Windows to show it only when you copy or use your shortcut.
 - **Find a clip.** Search text, images, files, screenshots and downloads. On Mac, search also finds a screenshot by the text in it, read on your Mac by Apple's Vision. Switch between the list and grid on Mac. On iPhone, use Recent for a list or Library for a grid grouped by day.
-- **Prepare a screenshot on Mac or iPhone.** Open **Redact** to pick individual words, faces or images. Draw over anything else. **Polish** also handles crops, arrows, steps, text and backgrounds. On Mac, <kbd>⌘E</kbd> copies a styled PNG immediately, using Clean if the starting style is None. Choose **Edit** or press <kbd>⇧⌘E</kbd> to change the image before copying.
+- **Prepare a screenshot on Mac or iPhone.** Open **Redact** to pick individual words, faces or images. Draw over anything else. **Polish** puts a painted background behind it in the screenshot’s own colors, and adds arrows, steps, text, a highlighter and a magnifier. On Mac, <kbd>⌘E</kbd> copies a styled PNG immediately, using Clean if the starting style is None. Choose **Edit** or press <kbd>⇧⌘E</kbd> to change the image before copying.
 - **Open the full window.** Use Finder, Spotlight, the Dock or the panel’s settings button. ClipBubble runs in the background at login.
 - **You choose what shows up.** Settings → **Capture** has a switch for each kind. Off means it isn't saved and is hidden everywhere, your agents included.
 - **Undo a delete.** On Mac, press <kbd>⌘Z</kbd> or click **Undo** within five seconds to bring a clip back.
@@ -155,7 +155,7 @@ The advanced SSH settings list the hosts in your `~/.ssh/config`, with a switch 
 | <kbd>⌘/</kbd> | Show or hide keyboard shortcuts on Mac |
 | <kbd>Esc</kbd> | Dismiss shortcuts or the preview, clear search, or close the panel |
 
-In the Polish editor: <kbd>V</kbd> select, <kbd>C</kbd> crop, <kbd>A</kbd> arrow, <kbd>L</kbd> line, <kbd>R</kbd> box, <kbd>O</kbd> ellipse, <kbd>P</kbd> pen, <kbd>T</kbd> text, <kbd>N</kbd> numbered step, <kbd>M</kbd> measure, <kbd>H</kbd> spotlight, <kbd>X</kbd> click to redact, <kbd>B</kbd> draw a cover. Hold <kbd>⇧</kbd> for straight lines and squares. <kbd>⌘C</kbd> copies, <kbd>↩</kbd> copies and closes, <kbd>⌘S</kbd> saves a copy, <kbd>⇧⌘R</kbd> hides sensitive info, <kbd>⇧⌘C</kbd> copies the text in the image, <kbd>⌘Z</kbd> undoes, and pinch or <kbd>⌘+</kbd>/<kbd>⌘−</kbd> zoom.
+In the Polish editor: <kbd>V</kbd> select, <kbd>C</kbd> crop, <kbd>A</kbd> arrow, <kbd>L</kbd> line, <kbd>R</kbd> box, <kbd>O</kbd> ellipse, <kbd>P</kbd> pen, <kbd>K</kbd> highlighter, <kbd>T</kbd> text, <kbd>N</kbd> numbered step, <kbd>M</kbd> measure, <kbd>Z</kbd> magnifier, <kbd>H</kbd> spotlight, <kbd>X</kbd> click to redact, <kbd>B</kbd> draw a cover. Hold <kbd>⇧</kbd> for straight lines and squares. <kbd>S</kbd> rearranges a painted background. <kbd>⌘C</kbd> copies, <kbd>↩</kbd> copies and closes, <kbd>⌘S</kbd> saves a copy, <kbd>⇧⌘R</kbd> hides sensitive info, <kbd>⇧⌘C</kbd> copies the text in the image, <kbd>⌘Z</kbd> undoes, and pinch or <kbd>⌘+</kbd>/<kbd>⌘−</kbd> zoom.
 
 ## Redact a screenshot
 

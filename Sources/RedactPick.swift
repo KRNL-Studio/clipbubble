@@ -38,6 +38,47 @@ struct RedactCover: Equatable {
 }
 
 enum RedactPick {
+    // MARK: Highlighter
+
+    /// The corners of what a highlighter dragged from `start` to `end` marks. A swipe that keeps to one line of
+    /// text is as tall as that line, stops where its words do, and catches on the edges of words close by.
+    /// Anywhere else it's at least `height` tall, so a level swipe is a band and not a hairline, and a taller
+    /// drag is the box it draws.
+    static func swipe(from start: CGPoint, to end: CGPoint, elements: [RedactElement], height: CGFloat, in bounds: CGRect) -> [CGPoint] {
+        func aside(_ r: CGRect) -> CGFloat { distance(start.x, r) }
+        let crossed = elements.filter { e in
+            // A finger or pointer rides a little above or below the words.
+            let slack = e.rect.height * 0.35, reach = (e.rect.minY - slack)...(e.rect.maxY + slack)
+            return e.kind == .text && reach.contains(start.y) && reach.contains(end.y)
+                && max(start.x, end.x) > e.rect.minX && min(start.x, end.x) < e.rect.maxX
+        }
+        // With columns side by side, the one the swipe began in. With lines close together, the nearest.
+        let line = crossed.min { a, b in
+            let l = aside(a.rect), r = aside(b.rect)
+            return l == r ? abs(a.rect.midY - start.y) < abs(b.rect.midY - start.y) : l < r
+        }?.rect
+        var left = min(start.x, end.x), right = max(start.x, end.x), top = min(start.y, end.y), bottom = max(start.y, end.y)
+        if let line {
+            // A row's label and its value are found as two lines, and a swipe across both marks both.
+            let row = crossed.filter { abs($0.rect.midY - line.midY) < line.height / 2 }
+            let words = row.flatMap { $0.words.isEmpty ? [$0.rect] : $0.words }, pad = line.height * 0.1
+            func caught(_ x: CGFloat, _ edges: [CGFloat]) -> CGFloat? {
+                // Within about a letter's width.
+                edges.filter { abs($0 - x) < line.height * 0.6 }.min { abs($0 - x) < abs($1 - x) }
+            }
+            let first = (words.map(\.minX).min() ?? left) - pad, last = (words.map(\.maxX).max() ?? right) + pad
+            let from = caught(left, words.map(\.minX)).map { $0 - pad } ?? max(left, first)
+            let to = caught(right, words.map(\.maxX)).map { $0 + pad } ?? min(right, last)
+            if from < to { (left, right) = (from, to) }
+            (top, bottom) = (line.minY - pad, line.maxY + pad)
+        } else if bottom - top < height {
+            let half = min(height, bounds.height) / 2, middle = min(max((top + bottom) / 2, bounds.minY + half), bounds.maxY - half)
+            (top, bottom) = (middle - half, middle + half)
+        }
+        let marked = CGRect(x: left, y: top, width: right - left, height: bottom - top).intersection(bounds)
+        return marked.isNull ? [start, start] : [marked.origin, CGPoint(x: marked.maxX, y: marked.maxY)]
+    }
+
     // MARK: Padding
 
     /// How far a cover reaches past what it hides, so the edges of letters don't peek out.

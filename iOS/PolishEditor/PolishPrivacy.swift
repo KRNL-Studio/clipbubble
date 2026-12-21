@@ -105,6 +105,11 @@ extension PolishSession {
         }
     }
 
+    /// What a highlighter dragged from `start` to `end` marks, fitted to the line of text it follows.
+    func swipe(from start: CGPoint, to end: CGPoint) -> [CGPoint] {
+        RedactPick.swipe(from: start, to: end, elements: allTargets ?? [], height: 16 * inkUnit, in: doc.crop)
+    }
+
     private var covers: [RedactCover] {
         doc.marks.filter { $0.kind == .redact }.map { RedactCover(id: $0.id, rect: $0.rect) }
     }

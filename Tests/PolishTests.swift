@@ -122,7 +122,7 @@ func polishTests() {
     renderRegressionTests(in: dir)
 
     // Every kind of mark draws without trouble, through the same path as export.
-    doc.style = PolishPreset.builtIn[2].style
+    doc.style = PolishPreset.match.style
     doc.marks = Mark.Kind.allCases.map { kind in
         var m = Mark(kind, [CGPoint(x: 20, y: 20), CGPoint(x: 180, y: 120)])
         if kind == .pen { m.points = (0..<30).map { CGPoint(x: CGFloat($0) * 5, y: 50 + sin(CGFloat($0) / 3) * 20) } }

@@ -116,7 +116,7 @@ private func checkOneShot() throws {
     check(!app.shotCard.isVisible, "a failed one-shot doesn't show the card")
 
     defaults.set(false, forKey: "polish.export1x")
-    let clean = editorPNG(style: PolishPreset.clean.style)
+    let clean = editorPNG(style: PolishPreset.clean.style), start = editorPNG(style: PolishPreset.match.style)
     PolishPreset.last = PolishPreset.builtIn[0].style
     check(PolishPreset.last.isPlain, "the starting style can be set to None")
     app.screenshotAdded(source, at: Date())
@@ -172,7 +172,7 @@ private func checkOneShot() throws {
     defaults.removeObject(forKey: "polish.last")
     app.model.polish(clip)
     check(waitForOneShot { writes == 3 }, "a missing starting preference still copies")
-    check(matchesStartingStyle(board.data(forType: .png), clean), "a missing starting preference uses the built-in Clean style")
+    check(matchesStartingStyle(board.data(forType: .png), start), "a missing starting preference uses the built-in Match style")
     let files = try FileManager.default.contentsOfDirectory(atPath: folder.path)
     check(files == [source.lastPathComponent],
           "one-shot leaves the screenshot and editor output folders untouched")

@@ -3,8 +3,8 @@ import SQLite3
 
 extension Capture.Input {
     /// Someone at the Mac who just pressed ⌘C, and a tool that wrote to the clipboard on its own.
-    static let atWork = Capture.Input(idle: { 0 }, hand: { 0 })
-    static let unattended = Capture.Input(idle: { 0 }, hand: { .infinity })
+    static let atWork = Capture.Input(idle: { 0 }, hand: { 0 }, command: { true })
+    static let unattended = Capture.Input(idle: { 0 }, hand: { .infinity }, command: { false })
 }
 
 /// A real Capture on a clipboard of its own.
@@ -148,6 +148,18 @@ func captureTests() {
         check(marked.asked == nil, "text marked as passing through is never asked for")
     }
 
+    // An app can empty the clipboard and take its time to fill it, which doesn't count as another change.
+    do {
+        let c = Clipboard()
+        c.put("before the big one"); pause(0.45)
+        c.board.clearContents(); pause(1.1)
+        check(c.history == ["before the big one"], "an emptied clipboard changes nothing, got \(c.history)")
+        c.board.setString("a big selection", forType: .string)
+        check(until { c.copied == 2 }, "a copy that takes a while to arrive is kept, got \(c.history)")
+        pause(0.3)
+        check(c.history == ["a big selection", "before the big one"], "once, got \(c.history)")
+    }
+
     // Secrets are skipped, and don't take the copy before them down with them.
     do {
         let c = Clipboard()
@@ -197,7 +209,7 @@ func captureTests() {
         pause(0.9)
         c.put("after the picture")
         check(until { c.has("after the picture") }, "a copy after a picture that can't be written is saved")
-        check(c.copied == 1 && c.history == ["after the picture"], "and the picture isn't announced, got \(c.copied)")
+        check(until { c.copied == 1 } && c.history == ["after the picture"], "and the picture isn't announced, got \(c.copied)")
         chmod(images, 0o700)
     }
 

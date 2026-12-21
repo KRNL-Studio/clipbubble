@@ -165,6 +165,41 @@ private func pickDetailTests() {
           "a flat box isn't a picture")
 }
 
+private func swipeTests() {
+    let first = line(100, 100, words: [0, 70, 140])     // 100…300 wide, 100…120 tall
+    let below = line(100, 126, words: [0, 70]), beside = line(500, 104, words: [0, 70])
+    let photo = RedactElement(kind: .image, rect: CGRect(x: 50, y: 50, width: 700, height: 300))
+    func swipe(_ a: CGPoint, _ b: CGPoint, _ elements: [RedactElement]) -> CGRect {
+        Mark(.marker, RedactPick.swipe(from: a, to: b, elements: elements, height: 16, in: pickBounds)).rect
+    }
+    let page = [photo, first, below, beside]
+    let level = swipe(CGPoint(x: 130, y: 112), CGPoint(x: 210, y: 112), page)
+    check(level.minX == 130 && level.maxX == 210, "a level swipe marks what it passed over: \(level)")
+    check(level.contains(CGRect(x: 130, y: 100, width: 80, height: 20)) && level.height <= 26, "and is as tall as the line of text")
+    for (from, to) in [(107.0, 118.0), (95, 97), (120, 104)] {
+        let wobbly = swipe(CGPoint(x: 130, y: from), CGPoint(x: 210, y: to), page)
+        check(wobbly == level, "an unsteady swipe on that line marks the same: \(wobbly)")
+    }
+    check(swipe(CGPoint(x: 210, y: 112), CGPoint(x: 130, y: 112), page) == level, "and so does one from right to left")
+    for (from, to) in [(104.0, 226.0), (91, 237), (220, 110)] {
+        let caught = swipe(CGPoint(x: from, y: 112), CGPoint(x: to, y: 112), page)
+        check(caught.minX == 98 && caught.maxX == 232, "ends that nearly reach a word's edge take in the whole word: \(caught)")
+    }
+    let over = swipe(CGPoint(x: 40, y: 112), CGPoint(x: 400, y: 112), page)
+    check(over.minX == 98 && over.maxX == 302, "a swipe past the ends of a line stops where its words do: \(over)")
+    let row = swipe(CGPoint(x: 130, y: 112), CGPoint(x: 780, y: 112), page)
+    check(row.minX == 130 && row.maxX == 632 && row.midY == first.rect.midY, "and one across a whole row marks from its label to its value: \(row)")
+    check(swipe(CGPoint(x: 90, y: 125), CGPoint(x: 200, y: 134), page).midY == below.rect.midY, "the nearest line wins where two are close")
+    check(swipe(CGPoint(x: 510, y: 108), CGPoint(x: 90, y: 108), page).midY == beside.rect.midY, "with two columns, it's the one the swipe began in")
+
+    let empty = swipe(CGPoint(x: 110, y: 250), CGPoint(x: 220, y: 250), page)
+    check(empty == CGRect(x: 110, y: 242, width: 110, height: 16), "with no text under it, a level swipe is a band: \(empty)")
+    let edge = swipe(CGPoint(x: 110, y: 399), CGPoint(x: 220, y: 400), page)
+    check(edge.height == 16 && edge.maxY == 400, "that stays in the picture: \(edge)")
+    let tall = swipe(CGPoint(x: 90, y: 95), CGPoint(x: 310, y: 150), page)
+    check(tall == CGRect(x: 90, y: 95, width: 220, height: 55), "a drag over two lines is the box it draws: \(tall)")
+}
+
 private func pickPump(_ seconds: TimeInterval = 3, until test: () -> Bool) -> Bool {
     let deadline = Date().addingTimeInterval(seconds)
     while !test() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
@@ -208,6 +243,8 @@ private func pickModelTests() {
     check(model.elements?.count == 5, "Words exposes individual words without an Option key")
     model.scope = .images
     check(model.elements?.isEmpty == true, "Images excludes text")
+    let swiped = Mark(.marker, model.swipe(from: CGPoint(x: 110, y: 110), to: CGPoint(x: 250, y: 110))).rect
+    check(swiped.minY < first.rect.minY && swiped.maxY > first.rect.maxY, "a highlighter fits lines of text whatever Redact is set to")
     model.scope = .items
     check(scans == 1 && model.elements?.count == 2, "switching targets reuses the original scan")
     model.useInkForEffects()
@@ -225,10 +262,10 @@ private func pickModelTests() {
     check(model.tool == .select && model.pane == .style, "leaving the redaction inspector stops covering items")
     let previousStyle = PolishPreset.last
     defer { PolishPreset.last = previousStyle }
-    PolishPreset.last = PolishPreset.gradient.style
+    PolishPreset.last = PolishPreset.match.style
     model.beginRedacting(original: true)
     model.rememberStyle()
-    check(PolishPreset.last == PolishPreset.gradient.style, "redacting does not reset the regular editor's style")
+    check(PolishPreset.last == PolishPreset.match.style, "redacting does not reset the regular editor's style")
     check(model.tool == .pick && model.pane == .redact && model.doc.style.isPlain,
           "direct redaction opens the original image with manual picking active")
     check(PolishTool.allCases.filter { $0.key == PolishTool.pick.key }.count == 1, "the click-to-redact key is its own")
@@ -241,5 +278,6 @@ func redactPickTests() {
     pickCleanTests()
     pickWordTests()
     pickDetailTests()
+    swipeTests()
     pickModelTests()
 }

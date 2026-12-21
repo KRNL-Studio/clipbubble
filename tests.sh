@@ -15,7 +15,7 @@ swiftc -Onone -wmo -num-threads $(sysctl -n hw.ncpu) -swift-version 5 $(ls Sourc
 
 # Each part is one process with its own data. Whatever isn't named here runs together in the first one, so a new group
 # can't be left out. "window" needs the old database that "store" upgrades, so those two stay together.
-PARTS=("capture" "paste-through" "bubble" "link" "direct" "bubble-use" "bubble-picks" "editor redact" "badge folder" "polish onboarding screencapture" "bubble-shots")
+PARTS=("capture" "paste-through" "bubble" "link" "direct" "bubble-use" "bubble-picks" "editor redact" "badge folder" "polish looks onboarding screencapture" "bubble-shots")
 REST=(${(f)"$(.build/tests --groups)"})
 for group in ${=PARTS}; do REST=(${REST:#$group}); done
 PARTS=("$REST" $PARTS)

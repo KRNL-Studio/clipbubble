@@ -462,13 +462,13 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
         guard showsStylePreview, styleRender == nil, stylePreview?.doc != session.doc else { return }
         let doc = session.doc
         let source = session.input.preview
-        let units = session.input.originalUnits
+        let units = session.input.originalUnits, colors = session.pictureColors
         let size = layout(for: doc).canvas
         let maxDim = max(size.width, size.height)
         let scale = maxDim > 0 ? min(1, 960 / maxDim) : 1
         styleRender = Task { [weak self] in
             let image = await Task.detached(priority: .userInitiated) {
-                autoreleasepool { PolishRenderer.render(doc, source: source, scale: scale, originalUnits: units) }
+                autoreleasepool { PolishRenderer.render(doc, source: source, scale: scale, originalUnits: units, picture: colors) }
             }.value
             guard let self, !Task.isCancelled else { return }
             if let image { stylePreview = (doc, image) }
@@ -492,7 +492,7 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
         if drag != nil, doc.style.background == .blurred, isEditingRedaction { return }
 
         let source = session.input.preview
-        let units = session.input.originalUnits
+        let units = session.input.originalUnits, colors = session.pictureColors
         let computedLayout = layout(for: base)
         let maxDim = max(computedLayout.canvas.width, computedLayout.canvas.height)
         let scale = maxDim > Self.maxLiveBaseSide ? Self.maxLiveBaseSide / maxDim : 1
@@ -500,7 +500,7 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
         baseRender = Task { [weak self] in
             let image = await Task.detached(priority: .userInitiated) {
                 autoreleasepool {
-                    PolishRenderer.render(base, source: source, scale: scale, marks: false, originalUnits: units)
+                    PolishRenderer.render(base, source: source, scale: scale, marks: false, originalUnits: units, picture: colors)
                 }
             }.value
             guard let self, !Task.isCancelled else { return }
@@ -588,8 +588,7 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
             requestBaseRender()
         }
 
-        context.addPath(CGPath(roundedRect: g.layout.card, cornerWidth: g.layout.radius,
-                               cornerHeight: g.layout.radius, transform: nil))
+        context.addPath(g.layout.outline())
         context.clip()
         var marks = session.doc.marks
         if let draft { marks.append(draft) }
@@ -601,30 +600,17 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
     private func drawFastFallbackBase(_ g: Geometry, in context: CGContext) {
         let canvas = CGRect(origin: .zero, size: g.layout.canvas)
         let style = g.doc.style
-        switch style.background {
-        case .none: break
-        case .solid(let c):
-            context.setFillColor(c.cg)
-            context.fill(canvas)
-        case .gradient(let i):
-            let idx = min(max(i, 0), Gradients.all.count - 1)
-            let colors = Gradients.all[idx].colors.map(\.cg) as CFArray
-            if let space = CGColorSpace(name: CGColorSpace.sRGB),
-               let gradient = CGGradient(colorsSpace: space, colors: colors, locations: [0, 1]) {
-                context.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: canvas.maxX, y: canvas.maxY),
-                                           options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
-            }
-        case .blurred:
+        if !PolishRenderer.paintBackground(style, picture: session.pictureColors, in: canvas, ctx: context, quick: true) {
             context.setFillColor(UIColor.secondarySystemFill.resolvedColor(with: traitCollection).cgColor)
             context.fill(canvas)
         }
+        PolishRenderer.drawRim(style, in: context, L: g.layout)
 
         let source = session.input.preview
         let sourceBounds = CGRect(x: 0, y: 0, width: source.width, height: source.height)
         let bounds = g.doc.crop.integral.intersection(sourceBounds)
         let cropped = bounds == sourceBounds ? source : (bounds.isEmpty ? nil : source.cropping(to: bounds))
-        let cardPath = CGPath(roundedRect: g.layout.card, cornerWidth: g.layout.radius,
-                              cornerHeight: g.layout.radius, transform: nil)
+        let cardPath = g.layout.outline()
 
         context.saveGState()
         context.addPath(cardPath)
@@ -638,13 +624,13 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
             context.fill(bar)
         }
         if let cropped {
+            if style.inset > 0 { PolishRenderer.fillInset(PolishRenderer.edgeColor(of: cropped), in: context, L: g.layout) }
             PolishRenderer.drawImage(cropped, in: g.layout.image, ctx: context)
         }
         context.restoreGState()
 
         if g.layout.titleBar > 0 || g.layout.radius > 0, !style.isPlain {
-            context.addPath(CGPath(roundedRect: g.layout.card.insetBy(dx: 0.5, dy: 0.5),
-                                   cornerWidth: g.layout.radius, cornerHeight: g.layout.radius, transform: nil))
+            context.addPath(PolishRenderer.hairline(g.layout))
             context.setStrokeColor(gray: 0, alpha: style.frame == .dark ? 0.5 : 0.12)
             context.setLineWidth(max(1, g.layout.scale))
             context.strokePath()
@@ -1314,6 +1300,12 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
                         result.points.append(next)
                     }
                 }
+            } else if mark.kind == .loupe {
+                // A round glass from the middle out.
+                let r = point.distance(to: start)
+                result.points = [CGPoint(x: start.x - r, y: start.y - r), CGPoint(x: start.x + r, y: start.y + r)]
+            } else if mark.kind == .marker {
+                result.points = session.swipe(from: start, to: point)
             } else {
                 let snap = snapped(point, from: start, kind: mark.kind, g)
                 if snap.didSnap && !wasShapeSnapped { selectionFeedback.selectionChanged() }
@@ -1478,6 +1470,13 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
                 }
                 session.commit(savedBefore)
                 return
+            case .loupe:
+                let glass = currentDraft ?? session.magnifier(mark, around: currentStart)
+                guard !glass.rect.isEmpty else { return }
+                session.doc.marks.append(glass)
+                lightImpact.impactOccurred()
+                session.commit(savedBefore)
+                return
             default:
                 if let finalMark = currentDraft, finalMark.points.count > 1 {
                     if finalMark.isBoxy && finalMark.rect.isEmpty { return }
@@ -1631,7 +1630,7 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
                          clampToCrop: Bool = true) -> (point: CGPoint, didSnap: Bool) {
         let candidate: CGPoint
         switch kind {
-        case .rect, .ellipse: candidate = Mark.square(anchor, point)
+        case .rect, .ellipse, .loupe: candidate = Mark.square(anchor, point)
         case .arrow, .line, .measure: candidate = Mark.snap45(anchor, point)
         default: return (point, false)
         }
@@ -1981,7 +1980,10 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
         cachedAccessibility = key
 
         let zoomLabel = "zoom \(key.zoomPercent) percent"
-        accessibilityValue = selected.map { "Selected \($0.kind.rawValue), \(zoomLabel)" }
+        accessibilityValue = selected.map { mark in
+            let name = PolishTool.allCases.first { $0.mark == mark.kind }?.title ?? mark.kind.rawValue
+            return "Selected \(name.lowercased()), \(zoomLabel)"
+        }
             ?? "\(session.tool.title), \(zoomLabel)"
         var actions = [
             UIAccessibilityCustomAction(name: "Fit to Screen", target: self, selector: #selector(accessibleFit)),
@@ -2022,6 +2024,7 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
         }
         return tools + [
             UIKeyCommand(title: "Undo", action: #selector(undoKey), input: "z", modifierFlags: .command),
+            UIKeyCommand(title: "Shuffle Background", action: #selector(shuffleKey), input: "s", modifierFlags: []),
             UIKeyCommand(title: "Redo", action: #selector(redoKey), input: "z", modifierFlags: [.command, .shift]),
             UIKeyCommand(title: "Hide Sensitive Info", action: #selector(hideSensitiveKey), input: "r",
                          modifierFlags: [.command, .shift]),
@@ -2046,6 +2049,7 @@ final class PolishCanvasView: UIView, UIGestureRecognizerDelegate {
 
     @objc private func undoKey() { session.undo() }
     @objc private func redoKey() { session.redo() }
+    @objc private func shuffleKey() { if session.tool != .crop { session.shuffle() } }
     @objc private func deleteKey() { session.deleteSelection() }
     @objc private func hideSensitiveKey() { onPrivacyAction?(.hide) }
     @objc private func copyTextKey() { onPrivacyAction?(.read) }

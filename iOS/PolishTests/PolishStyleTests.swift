@@ -41,7 +41,7 @@ final class PolishStyleTests: XCTestCase {
         let input = PolishInput(url: URL(fileURLWithPath: "/fixture.png"), preview: preview,
                                 originalSize: CGSize(width: preview.width, height: preview.height))
         let first = PolishSession(input: input, preferences: preferences)
-        XCTAssertEqual(first.doc.style, PolishPreset.clean.style)
+        XCTAssertEqual(first.doc.style, PolishPreset.match.style)
 
         let window = try XCTUnwrap(PolishPreset.builtIn.first { $0.name == "Window" })
         first.applyPreset(window)
@@ -73,19 +73,92 @@ final class PolishStyleTests: XCTestCase {
         XCTAssertEqual(second.doc, beforeDrag)
     }
 
+    @MainActor
+    func testBackgroundsKeepTheirColorsAndUndoAsOneStep() throws {
+        let preferences = try isolatedPolishPreferences()
+        let preview = PolishRenderFixtures.source()
+        let input = PolishInput(url: URL(fileURLWithPath: "/fixture.png"), preview: preview,
+                                originalSize: CGSize(width: preview.width, height: preview.height))
+        let session = PolishSession(input: input, preferences: preferences)
+        session.applyPreset(try XCTUnwrap(PolishPreset.builtIn.first))
+        XCTAssertTrue(session.doc.style.isPlain)
+
+        session.choose(.scene(.silk))
+        XCTAssertGreaterThan(session.doc.style.padding, 0, "a background on a bare picture makes room to be seen")
+        session.choose(.set("Moss"))
+        session.shuffle()
+        XCTAssertEqual(session.doc.style.background, .scene(Backdrop(.silk, .set("Moss"), seed: 1)))
+        XCTAssertEqual(preferences.lastStyle, session.doc.style)
+        session.undo()
+        XCTAssertEqual(session.doc.style.background, .scene(Backdrop(.silk, .set("Moss"))))
+
+        session.choose(PolishStyle.Ground.none)
+        XCTAssertTrue(session.doc.style.isPlain)
+        session.choose(.scene(.dots))
+        XCTAssertEqual(session.tint, .set("Moss"), "the colors are remembered")
+
+        // Dragging through the color picker is one step.
+        let before = session.doc
+        session.choose(.custom(RGBA(1, 0, 0)), commit: false)
+        session.choose(.custom(RGBA(0, 1, 0)), commit: false)
+        session.commit(before)
+        session.undo()
+        XCTAssertEqual(session.doc, before)
+    }
+
+    @MainActor
+    func testMagnifierKeepsItsZoomAtFullSizeAndMarkersTheirOwnInk() throws {
+        let preferences = try isolatedPolishPreferences()
+        let preview = PolishRenderFixtures.source()
+        let input = PolishInput(url: URL(fileURLWithPath: "/fixture.png"), preview: preview,
+                                originalSize: CGSize(width: preview.width * 3, height: preview.height * 3))
+        let session = PolishSession(input: input, preferences: preferences)
+        session.use(.loupe)
+        let glass = session.magnifier(session.mark(.loupe, at: CGPoint(x: 200, y: 140)), around: CGPoint(x: 200, y: 140))
+        XCTAssertEqual(glass.size, 2)
+        XCTAssertEqual(glass.rect.midX, 200, accuracy: 0.001)
+        XCTAssertEqual(glass.rect.width, glass.rect.height, accuracy: 0.001)
+        session.add(glass)
+        let full = try XCTUnwrap(input.original(session.doc).marks.first)
+        XCTAssertEqual(full.size, 2, "a zoom is the same at any resolution")
+        XCTAssertEqual(full.rect.width, glass.rect.width * 3, accuracy: 0.001)
+
+        session.use(.marker)
+        XCTAssertEqual(session.mark(.marker, at: .zero).color, Mark.markerColor)
+        session.setColor(Mark.markerColors[1])
+        XCTAssertEqual(session.mark(.marker, at: .zero).color, Mark.markerColors[1])
+        XCTAssertEqual(session.mark(.arrow, at: .zero).color, RGBA.palette[0], "arrows keep theirs")
+        XCTAssertEqual(preferences.ink.marker, Mark.markerColors[1])
+
+        // Coloring a magnifier's rim changes that one, not what arrows are drawn with.
+        session.use(.select)
+        session.selection = glass.id
+        session.setColor(.black)
+        XCTAssertEqual(session.selected?.color, .black)
+        XCTAssertEqual(session.ink.color, RGBA.palette[0])
+
+        // Ink saved before either tool existed still opens.
+        preferences.defaults.set(Data(#"{"color":{"r":0,"g":0,"b":1,"a":1},"width":9,"size":40,"fill":"stroke","pill":true,"doubleHead":false}"#.utf8), forKey: "polish.ink")
+        XCTAssertEqual(preferences.ink.width, 9)
+        XCTAssertEqual(preferences.ink.marker, Mark.markerColor)
+        XCTAssertEqual(preferences.ink.zoom, 2)
+    }
+
     func testPreferencesCleanWhatTheyReadBack() throws {
         let preferences = try isolatedPolishPreferences()
         var wild = PolishStyle(background: .gradient(99), padding: 1e9, radius: -4, shadow: 7, frame: .dark, size: .square)
         let stored = [
             PolishPreset(name: "  Launch ", style: wild),
-            PolishPreset(name: "launch", style: PolishPreset.gradient.style),
+            PolishPreset(name: "launch", style: PolishPreset.match.style),
             PolishPreset(name: "Window", style: wild),
             PolishPreset(name: "   ", style: wild),
-            PolishPreset(name: "Notes\nsecond line", style: PolishPreset.gradient.style)
+            PolishPreset(name: "Notes\nsecond line", style: PolishPreset.match.style)
         ]
         preferences.defaults.set(try JSONEncoder().encode(stored), forKey: "polish.presets")
-        XCTAssertEqual(preferences.savedPresets.map(\.name), ["launch", "Notes"])
-        XCTAssertEqual(preferences.savedPresets.first?.style, PolishPreset.gradient.style)
+        // A look saved before there was a built-in one with its name keeps its style under a new name.
+        XCTAssertEqual(preferences.savedPresets.map(\.name), ["launch", "Window 2", "Notes"])
+        XCTAssertEqual(preferences.savedPresets[1].style, wild.sanitized)
+        XCTAssertEqual(preferences.savedPresets.first?.style, PolishPreset.match.style)
 
         preferences.defaults.set(try JSONEncoder().encode(wild), forKey: "polish.last")
         let style = preferences.lastStyle
@@ -130,7 +203,7 @@ final class PolishStyleTests: XCTestCase {
         session.savePreset(named: "PRESET 6")
         XCTAssertEqual(session.savedPresets.last?.name, "PRESET 6")
         XCTAssertEqual(session.savedPresets.count, PolishPreferences.maxSavedPresets)
-        session.removePreset(PolishPreset(name: "preset 6", style: PolishPreset.gradient.style))
+        session.removePreset(PolishPreset(name: "preset 6", style: PolishPreset.match.style))
         XCTAssertFalse(session.savedPresets.contains { $0.name.lowercased() == "preset 6" })
     }
 }

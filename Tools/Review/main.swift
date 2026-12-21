@@ -16,7 +16,7 @@ let target = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appe
 try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
 let requested = Set(CommandLine.arguments.dropFirst())
 func shot<T: View>(_ name: String, _ view: @autoclosure () -> T, _ width: CGFloat, _ height: CGFloat, settle: Double = 0.20) {
-    guard requested.isEmpty || requested.contains(name) else { return }
+    guard requested.isEmpty || requested.contains(name) || name.hasPrefix("look-") else { return }
     autoreleasepool {
         let bounds = CGRect(x: offscreenX, y: 20, width: width, height: height)
         let w = NSPanel(contentRect: bounds, styleMask: [.borderless, .nonactivatingPanel],
@@ -146,7 +146,8 @@ for step in OnboardingState.Step.allCases {
     if step != .ready { setup.next() }
 }
 setup.cancel()
-if requested.isEmpty || !requested.isDisjoint(with: ["exports", "polish", "redact", "redacted", "effects", "screenshot-card", "adjust", "crop"]) {
+let editorShots = ["looks", "markup", "marks", "style-small", "style-Light", "style-Dark", "style-photo"]
+if requested.isEmpty || !requested.isDisjoint(with: ["exports", "polish", "redact", "redacted", "effects", "screenshot-card", "adjust", "crop"] + editorShots) {
     let original = MainActor.assumeIsolated {
         let fixture = ImageRenderer(content: SampleReceipt())
         fixture.scale = 2
@@ -201,6 +202,52 @@ if requested.isEmpty || !requested.isDisjoint(with: ["exports", "polish", "redac
     shot("adjust", PolishView(model: edit, canvas: canvas), 900, 600)
     if let id = edit.selection { edit.update(id) { $0.redaction = .pixelate } }
     shot("effects", PolishView(model: edit, canvas: canvas), 1040, 700)
+    // The looks on the pass and on a window full of text, and the marks that read the picture.
+    if requested.isEmpty || !requested.isDisjoint(with: editorShots) {
+        let window = home.appendingPathComponent("Window.png")
+        let source = target.appendingPathComponent("history.png")
+        for (kind, file) in [("pass", url), ("window", FileManager.default.fileExists(atPath: source.path) ? source : url)] {
+            try? FileManager.default.removeItem(at: window)
+            try FileManager.default.copyItem(at: file, to: window)
+            guard let image = PolishRenderer.load(window) else { continue }
+            let model = PolishModel(url: window, image: image), canvas = PolishCanvas(frame: .zero)
+            canvas.model = model
+            let view = PolishView(model: model, canvas: canvas)
+            for preset in PolishPreset.builtIn where requested.isEmpty || requested.contains("looks") {
+                model.apply(preset)
+                let name = "look-\(kind)-\(preset.name)"
+                let shown = name == "look-pass-Match" || name == "look-window-Glass" || name == "look-window-Peek" || name == "look-pass-None"
+                if shown { shot(name, view, 1180, 760, settle: 0.9) }
+                try PolishRenderer.png(model.doc)!.write(to: target.appendingPathComponent(name + "-export.png"))
+            }
+            guard kind == "pass" else { continue }
+            model.apply(PolishPreset.match)
+            model.showPane(.markup)
+            shot("markup", view, 1040, 700, settle: 0.6)
+            var line = model.newMark(.marker, at: .zero), glass = model.newMark(.loupe, at: .zero), arrow = model.newMark(.arrow, at: .zero)
+            line.points = [CGPoint(x: 590, y: 274), CGPoint(x: 858, y: 324)]
+            glass.points = [CGPoint(x: 856, y: 476), CGPoint(x: 1136, y: 756)]
+            arrow.points = [CGPoint(x: 560, y: 640), CGPoint(x: 800, y: 620)]
+            model.doc.marks = [line, arrow, glass]
+            model.selection = glass.id
+            shot("marks", view, 1040, 700, settle: 0.6)
+            model.selection = nil
+            model.showPane(.style)
+            shot("style-small", view, 900, 600, settle: 0.6)
+            for theme in [ClipAppearance.light, .dark] {
+                UserDefaults.standard.set(theme.rawValue, forKey: ClipAppearance.key)
+                shot("style-\(theme.rawValue)", view, 1040, 700, settle: 0.6)
+            }
+            UserDefaults.standard.removeObject(forKey: ClipAppearance.key)
+            let pictures = URL(fileURLWithPath: "/System/Library/Desktop Pictures")
+            if let photo = try? FileManager.default.contentsOfDirectory(at: pictures, includingPropertiesForKeys: nil).first(where: { $0.pathExtension == "heic" }) {
+                model.add(photo: photo)
+                let stop = Date().addingTimeInterval(8)
+                while model.photos.isEmpty, Date() < stop { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+                shot("style-photo", view, 1040, 760, settle: 0.6)
+            }
+        }
+    }
 }
 for theme in [ClipAppearance.light, .dark] {
     UserDefaults.standard.set(theme.rawValue, forKey: ClipAppearance.key)

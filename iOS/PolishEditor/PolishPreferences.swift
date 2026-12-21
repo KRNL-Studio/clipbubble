@@ -11,7 +11,7 @@ struct PolishPreferences {
     static let maxSavedPresets = 50
 
     var lastStyle: PolishStyle {
-        get { (read("polish.last") as PolishStyle?)?.sanitized ?? PolishPreset.clean.style }
+        get { (read("polish.last") as PolishStyle?)?.sanitized ?? PolishPreset.match.style }
         nonmutating set { write(newValue.sanitized, key: "polish.last") }
     }
 
@@ -55,9 +55,10 @@ struct PolishPreferences {
     }
 
     /// Valid names only, one preset per name (the later one wins, in its place), and at most `maxSavedPresets`.
+    /// One saved before a built-in look took its name keeps its style under a new one.
     static func clean(_ presets: [PolishPreset]) -> [PolishPreset] {
         var out: [PolishPreset] = []
-        for preset in presets {
+        for preset in PolishPreset.besideBuiltIn(presets) {
             guard let name = presetName(preset.name) else { continue }
             out.removeAll { $0.name.caseInsensitiveCompare(name) == .orderedSame }
             out.append(PolishPreset(name: name, style: preset.style.sanitized))

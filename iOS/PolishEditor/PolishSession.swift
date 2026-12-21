@@ -67,7 +67,8 @@ struct PolishInput {
             var result = mark
             result.points = mark.points.map { $0.applying(transform) }
             result.width *= scale
-            result.size *= scale
+            // A magnifier's size is how much it enlarges, which is the same at any resolution.
+            if mark.kind != .loupe { result.size *= scale }
             return result
         }
         return full
@@ -75,7 +76,7 @@ struct PolishInput {
 }
 
 enum PolishTool: String, CaseIterable, Identifiable {
-    case select, crop, arrow, line, box, ellipse, pen, text, step, redact, pick, highlight, measure
+    case select, crop, arrow, text, marker, loupe, box, ellipse, line, pen, step, redact, pick, highlight, measure
 
     var id: Self { self }
     var title: String {
@@ -83,6 +84,8 @@ enum PolishTool: String, CaseIterable, Identifiable {
         case .pick: "Tap to redact"
         case .redact: "Draw cover"
         case .highlight: "Spotlight"
+        case .marker: "Highlighter"
+        case .loupe: "Magnifier"
         default: rawValue.capitalized
         }
     }
@@ -96,6 +99,8 @@ enum PolishTool: String, CaseIterable, Identifiable {
         case .box: "rectangle"
         case .ellipse: "oval"
         case .pen: "scribble"
+        case .marker: "highlighter"
+        case .loupe: "plus.magnifyingglass"
         case .text: "textformat"
         case .step: "1.circle"
         case .redact: "eye.slash"
@@ -114,6 +119,8 @@ enum PolishTool: String, CaseIterable, Identifiable {
         case .box: "r"
         case .ellipse: "o"
         case .pen: "p"
+        case .marker: "k"
+        case .loupe: "z"
         case .text: "t"
         case .step: "n"
         case .redact: "b"
@@ -131,6 +138,8 @@ enum PolishTool: String, CaseIterable, Identifiable {
         case .box: .rect
         case .ellipse: .ellipse
         case .pen: .pen
+        case .marker: .marker
+        case .loupe: .loupe
         case .text: .text
         case .step: .step
         case .redact: .redact
@@ -168,11 +177,35 @@ struct PolishInk: Codable, Equatable {
     var fill: Mark.Fill = .stroke
     var pill = false
     var doubleHead = false
+    // Optional, so what earlier versions saved still opens.
     private var redactionMode: Mark.Redaction?
+    private var markerInk: RGBA?
+    private var glass: CGFloat?
 
     var redaction: Mark.Redaction {
         get { redactionMode ?? .solid }
         set { redactionMode = newValue }
+    }
+
+    /// A highlighter is yellow until you say otherwise, whatever color the arrows are.
+    var marker: RGBA {
+        get { markerInk ?? Mark.markerColor }
+        set { markerInk = newValue }
+    }
+
+    /// How much a magnifier enlarges.
+    var zoom: CGFloat {
+        get { glass ?? 2 }
+        set { glass = newValue }
+    }
+
+    /// The color the next mark of a kind gets.
+    func color(for kind: Mark.Kind?) -> RGBA {
+        switch kind {
+        case .marker: marker
+        case .loupe: .white
+        default: color
+        }
     }
 
     /// Finite sizes in a generous range around what the editor offers, and color channels in 0...1.
@@ -184,7 +217,10 @@ struct PolishInk: Codable, Equatable {
         var ink = self
         ink.width = clamp(width, 0.5...64, defaults.width)
         ink.size = clamp(size, 2...480, defaults.size)
-        ink.color = RGBA(clamp(color.r, 0...1, 0), clamp(color.g, 0...1, 0), clamp(color.b, 0...1, 0), clamp(color.a, 0...1, 1))
+        func clamp(_ c: RGBA) -> RGBA { RGBA(clamp(c.r, 0...1, 0), clamp(c.g, 0...1, 0), clamp(c.b, 0...1, 0), clamp(c.a, 0...1, 1)) }
+        ink.color = clamp(color)
+        ink.markerInk = markerInk.map(clamp)
+        ink.glass = glass.map { clamp($0, Mark.zoom, 2) }
         return ink
     }
 }
@@ -221,11 +257,14 @@ final class PolishSession: ObservableObject {
     var cancelInteraction: (() -> Void)?
     /// The document as it opened. Getting back to it, by undo or by hand, leaves nothing to lose.
     let baseline: PolishDoc
+    /// The screenshot's own colors, for backgrounds that match it.
+    let pictureColors: ColorSet
 
     init(input: PolishInput, preferences: PolishPreferences, memoryLimited: Bool = false, redactOnOpen: Bool = false) {
         self.input = input
         self.preferences = preferences
         vision = PolishVision(input: input, memoryLimited: memoryLimited)
+        pictureColors = ColorSet(picture: input.preview)
         sensitiveKinds = preferences.sensitiveKinds
         hideFaces = preferences.hideFaces
         let initial = PolishDoc(source: input.url, size: input.previewSize, style: redactOnOpen ? .plain : preferences.lastStyle)
@@ -255,12 +294,13 @@ final class PolishSession: ObservableObject {
         cancelInteraction?()
         self.tool = tool
         selection = nil
-        if tool == .pick { loadTapTargets() }
+        // A highlighter fits the lines of text it's dragged along.
+        if tool == .pick || tool == .marker { loadTapTargets() }
     }
 
     func mark(_ kind: Mark.Kind, at point: CGPoint) -> Mark {
         var mark = Mark(kind, [point])
-        mark.color = ink.color
+        mark.color = ink.color(for: kind)
         mark.width = ink.width * inkUnit
         mark.size = ink.size * inkUnit
         mark.fill = ink.fill
@@ -274,6 +314,7 @@ final class PolishSession: ObservableObject {
         case .measure:
             mark.width = 2 * inkUnit
             mark.size = 22 * inkUnit
+        case .loupe: mark.size = ink.zoom
         default: break
         }
         return mark
@@ -343,6 +384,29 @@ final class PolishSession: ObservableObject {
         if commitChange { commit(before) }
     }
 
+    /// A new color for the selected mark, or for what the tool draws next.
+    func setColor(_ color: RGBA, commit change: Bool = true) {
+        switch tool == .select ? selected?.kind : tool.mark {
+        case .marker: setInk(color, \.marker, on: \.color, commitChange: change)
+        case .redact, .loupe:
+            // Covers start as ink and magnifiers white, whatever the last one was changed to.
+            guard tool == .select, var mark = selected else { return }
+            let before = doc
+            mark.color = color
+            replace(mark)
+            if change { commit(before) }
+        default: setInk(color, \.color, on: \.color, commitChange: change)
+        }
+    }
+
+    /// A tap is enough for a magnifier: one lands on what was tapped, at a size that's easy to see.
+    func magnifier(_ mark: Mark, around point: CGPoint) -> Mark {
+        var glass = mark
+        let r = min(inkUnit * 110, min(doc.crop.width, doc.crop.height) * 0.3)
+        glass.points = [CGPoint(x: point.x - r, y: point.y - r), CGPoint(x: point.x + r, y: point.y + r)]
+        return glass
+    }
+
     func setSensitiveKind(_ kind: Redactor.Kind, enabled: Bool) {
         if enabled { sensitiveKinds.insert(kind) } else { sensitiveKinds.remove(kind) }
         preferences.sensitiveKinds = sensitiveKinds
@@ -352,6 +416,40 @@ final class PolishSession: ObservableObject {
         let before = doc
         doc.style[keyPath: key] = value
         if change { commit(before) }
+    }
+
+    // MARK: Background
+
+    /// The colors in use, or the ones a painted background would get.
+    var tint: Backdrop.Tint { doc.style.tint ?? lastTint }
+    private var lastTint = Backdrop.Tint.picture
+
+    private func setBackground(_ background: PolishStyle.Background, commit change: Bool = true) {
+        let before = doc
+        lastTint = tint
+        doc.style.use(background)
+        if change { commit(before) }
+    }
+
+    func choose(_ ground: PolishStyle.Ground) {
+        guard ground != doc.style.ground else { return }
+        switch ground {
+        case .none: setBackground(.none)
+        case .scene(let kind): setBackground(.scene(Backdrop(kind, tint)))
+        case .blurred: setBackground(.blurred)
+        case .photo: break
+        }
+    }
+
+    func choose(_ tint: Backdrop.Tint, commit change: Bool = true) {
+        setBackground(doc.style.tinted(tint), commit: change)
+        lastTint = tint
+    }
+
+    /// The same background, arranged differently.
+    func shuffle() {
+        guard let next = doc.style.shuffled else { return }
+        applyStyle(\.background, next)
     }
 
     func applyPreset(_ preset: PolishPreset) {

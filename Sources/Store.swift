@@ -22,7 +22,16 @@ struct Clip: Identifiable, Hashable {
 let imageExts: Set<String> = ["png", "jpg", "jpeg", "heic", "tiff", "tif", "gif", "webp", "bmp"]
 func isImagePath(_ p: String) -> Bool { imageExts.contains((p as NSString).pathExtension.lowercased()) }
 
-func sha(_ d: Data) -> String { SHA256.hash(data: d).map { String(format: "%02x", $0) }.joined() }
+private let hexDigits = Array("0123456789abcdef".utf8)
+/// Lowercase hex, written straight into the string: imports name thousands of files this way.
+func sha(_ d: Data) -> String {
+    let digest = SHA256.hash(data: d)
+    return String(unsafeUninitializedCapacity: SHA256.byteCount * 2) { out in
+        var i = 0
+        for byte in digest { out[i] = hexDigits[Int(byte >> 4)]; out[i + 1] = hexDigits[Int(byte & 15)]; i += 2 }
+        return i
+    }
+}
 func sha(_ s: String) -> String { sha(Data(s.utf8)) }
 
 enum Paths {
@@ -47,18 +56,24 @@ final class DB {
 
     deinit { sqlite3_close_v2(h) }
 
-    init() {
+    /// `timeout` is how long a statement waits for another writer before it gives up.
+    init(timeout: TimeInterval = 3) {
         // Clipboard history is private: keep the folder readable by this user only.
         try? FileManager.default.createDirectory(at: Paths.images, withIntermediateDirectories: true)
         try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: Paths.dir.path)
         guard sqlite3_open(Paths.db.path, &h) == SQLITE_OK else { return }
-        sqlite3_busy_timeout(h, 3000)
+        sqlite3_busy_timeout(h, Int32(timeout * 1000))
         sqlite3_exec(h, "PRAGMA journal_mode=WAL", nil, nil, nil)
+        // Overwrite what's deleted instead of only unlinking it: these are private copies.
+        sqlite3_exec(h, "PRAGMA secure_delete=ON", nil, nil, nil)
         // A second process may have completed the schema while this one waited for the write lock.
-        if let version = schemaVersion(), version >= 1 { return }
+        if let version = schemaVersion(), version >= 2 { return }
         _ = transaction {
             guard let version = schemaVersion() else { return false }
-            guard version < 1 else { return true }
+            guard version < 2 else { return true }
+            // The text read in pictures, so search can find them. Never synced: each computer reads its own.
+            guard run("CREATE TABLE IF NOT EXISTS words(hash TEXT PRIMARY KEY, text TEXT NOT NULL)") else { return false }
+            if version == 1 { return run("PRAGMA user_version = 2") }
             // Keep existing row IDs when upgrading. Fresh databases never recycle deleted IDs.
             return run("""
                 CREATE TABLE IF NOT EXISTS clips(
@@ -70,7 +85,35 @@ final class DB {
                 && run("CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY, name TEXT NOT NULL, os TEXT NOT NULL DEFAULT '')")
                 && run("ALTER TABLE clips ADD COLUMN origin TEXT NOT NULL DEFAULT ''")
                 && run("ALTER TABLE clips ADD COLUMN remote INTEGER NOT NULL DEFAULT 0")
-                && run("PRAGMA user_version = 1")
+                && run("PRAGMA user_version = 2")
+        }
+    }
+
+    /// Deleted text also lives on in the write-ahead log, and in pages freed before `secure_delete` was on. The first
+    /// call rewrites the file once to drop those. Every call folds the log into the database and empties it.
+    /// Slow enough to keep off the main thread. False when another connection was in the way: a later call catches up.
+    @discardableResult
+    func scrub() -> Bool {
+        if schemaVersion() == 2, run("VACUUM") { _ = run("PRAGMA user_version = 3") }
+        guard let s = prepare("PRAGMA wal_checkpoint(TRUNCATE)", []) else { return false }
+        defer { sqlite3_finalize(s) }
+        return sqlite3_step(s) == SQLITE_ROW && sqlite3_column_int(s, 0) == 0
+    }
+
+    private static let scrubQueue = DispatchQueue(label: "clipbubble.scrub", qos: .utility)
+    private static let scrubLock = NSLock()
+    private static var scrubPending = false
+
+    /// Soon after a delete, once for a run of them. On iPhone the app does it itself while it's in front: a shared
+    /// database must not be locked when the system suspends it.
+    private static func scrubSoon(after delay: TimeInterval = 1) {
+        guard Platform.os != "ios" else { return }
+        let first = scrubLock.withLock { () -> Bool in defer { scrubPending = true }; return !scrubPending }
+        guard first else { return }
+        scrubQueue.asyncAfter(deadline: .now() + delay) {
+            scrubLock.withLock { scrubPending = false }
+            // Someone was reading: try again, less and less often.
+            if !DB(timeout: 1).scrub(), delay < 600 { scrubSoon(after: delay * 4) }
         }
     }
 
@@ -162,16 +205,18 @@ final class DB {
                     partial: sqlite3_column_int(s, 9) != 0)
     }
 
-    /// Inserts a clip, or moves an identical existing one to the top.
+    /// Inserts a clip, or moves an identical existing one to the top. False when it couldn't be saved.
     @discardableResult
-    func upsert(kind: String, text: String, file: String?, source: String, hash: String) -> Bool {
+    func upsert(kind: String, text: String, file: String?, source: String, hash: String, at: Date = Date()) -> Bool {
         guard run("""
             INSERT INTO clips(kind,text,file,source,hash,created) VALUES(?,?,?,?,?,?)
-            ON CONFLICT(hash) DO UPDATE SET created=excluded.created, remote=0, origin='',
+            ON CONFLICT(hash) DO UPDATE SET created=max(clips.created, excluded.created), remote=0, origin='',
               file=COALESCE(excluded.file, clips.file),
               text=CASE WHEN clips.kind = 'file' THEN excluded.text ELSE clips.text END,
               source=CASE WHEN clips.source IN ('Screenshot', 'Downloads') THEN clips.source ELSE excluded.source END
-            """, kind, text, file, source, hash, Date().timeIntervalSince1970) else { return false }
+            """, kind, text, file, source, hash, at.timeIntervalSince1970) else { return false }
+        // A file's hash is its path, so what's in it may be new: read it again.
+        if kind == "file" { _ = run("DELETE FROM words WHERE hash = ?", hash) }
         DB.changed?([hash])
         return true
     }
@@ -184,6 +229,89 @@ final class DB {
             SELECT ?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM forgotten WHERE hash = ? AND at >= ?)
             """, kind, text, source, hash, created.timeIntervalSince1970, hash, created.timeIntervalSince1970), sqlite3_changes(h) > 0 { DB.changed?([hash]) }
     }
+
+    struct Found { let kind, text, source, hash: String; let created: Date }
+
+    /// `insertIfMissing` for a whole folder. It reads first and only writes what's new, so looking at a folder that
+    /// hasn't changed never touches the file. Returns how many were added, or nil when they couldn't be saved.
+    @discardableResult
+    func addMissing(_ found: [Found]) -> Int? {
+        var settled: Set<String> = []
+        for start in stride(from: 0, to: found.count, by: 400) {
+            let part = found[start..<min(start + 400, found.count)]
+            let marks = Array(repeating: "?", count: part.count).joined(separator: ",")
+            let hashes = part.map(\.hash)
+            guard let here = strings("SELECT hash FROM clips WHERE hash IN (\(marks))", hashes) else { return nil }
+            settled.formUnion(here)
+            let s = prepare("SELECT hash, at FROM forgotten WHERE hash IN (\(marks))", hashes)
+            defer { sqlite3_finalize(s) }
+            var deleted: [String: Double] = [:]
+            while sqlite3_step(s) == SQLITE_ROW { deleted[String(cString: sqlite3_column_text(s, 0))] = sqlite3_column_double(s, 1) }
+            for f in part { if let at = deleted[f.hash], at >= f.created.timeIntervalSince1970 { settled.insert(f.hash) } }
+        }
+        let new = found.filter { settled.insert($0.hash).inserted }
+        guard !new.isEmpty else { return 0 }
+        var added: [String] = []
+        guard transaction({
+            for f in new {
+                guard run("""
+                    INSERT OR IGNORE INTO clips(kind,text,source,hash,created)
+                    SELECT ?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM forgotten WHERE hash = ? AND at >= ?)
+                    """, f.kind, f.text, f.source, f.hash, f.created.timeIntervalSince1970, f.hash, f.created.timeIntervalSince1970) else { return false }
+                if sqlite3_changes(h) > 0 { added.append(f.hash) }
+            }
+            return true
+        }) else { return nil }
+        if !added.isEmpty { DB.changed?(added) }
+        return added.count
+    }
+
+    private func strings(_ sql: String, _ args: [Any?]) -> [String]? {
+        guard let s = prepare(sql, args) else { return nil }
+        defer { sqlite3_finalize(s) }
+        var out: [String] = []
+        while true {
+            let result = sqlite3_step(s)
+            if result == SQLITE_DONE { return out }
+            guard result == SQLITE_ROW else { return nil }
+            out.append(sqlite3_column_text(s, 0).map { String(cString: $0) } ?? "")
+        }
+    }
+
+    // MARK: Text in pictures
+
+    private static let pictures = "(kind = 'image' OR (kind = 'file' AND (" + imageExts.map { "text LIKE '%.\($0)'" }.joined(separator: " OR ") + ")))"
+
+    /// The newest picture whose text hasn't been read yet.
+    func nextUnread() -> Clip? {
+        select("WHERE created >= ? AND remote = 0 AND " + Self.pictures + " AND hash NOT IN (SELECT hash FROM words)" + Prefs.hiddenSQL
+               + " ORDER BY created DESC LIMIT 1", [Date().timeIntervalSince1970 - Self.retention]).first
+    }
+
+    /// Keeps what a picture says, empty when it says nothing, unless the picture was deleted meanwhile.
+    @discardableResult
+    func saveWords(_ text: String, hash: String) -> Bool {
+        run("INSERT OR REPLACE INTO words(hash, text) SELECT ?, ? WHERE EXISTS (SELECT 1 FROM clips WHERE hash = ?)", hash, text, hash)
+    }
+
+    /// The text read in each of these pictures. Ones without any, or not read yet, are left out.
+    func words(in hashes: [String]) -> [String: String] {
+        var out: [String: String] = [:]
+        for start in stride(from: 0, to: hashes.count, by: 400) {
+            let part = Array(hashes[start..<min(start + 400, hashes.count)])
+            let s = prepare("SELECT hash, text FROM words WHERE text <> '' AND hash IN (" + Array(repeating: "?", count: part.count).joined(separator: ",") + ")", part)
+            defer { sqlite3_finalize(s) }
+            while sqlite3_step(s) == SQLITE_ROW { out[String(cString: sqlite3_column_text(s, 0))] = String(cString: sqlite3_column_text(s, 1)) }
+        }
+        return out
+    }
+
+    /// Forgets what was read, for when reading pictures is switched off.
+    func forgetWords() {
+        if run("DELETE FROM words") { Self.scrubSoon() }
+    }
+
+    // MARK: Lists
 
     /// `preview` trims long text for lists, which on iPhone can't hold thousands of megabyte-long items in memory.
     func clips(limit: Int = 300, kind: String? = nil, source: String? = nil,
@@ -217,28 +345,67 @@ final class DB {
             // Match % and _ literally: search is plain text, not a pattern.
             let q = "%" + query.replacingOccurrences(of: "\\", with: "\\\\")
                 .replacingOccurrences(of: "%", with: "\\%").replacingOccurrences(of: "_", with: "\\_") + "%"
-            filter += " AND (text LIKE ? ESCAPE '\\' OR source LIKE ? ESCAPE '\\')"
-            args += [q, q]
+            filter += " AND (text LIKE ? ESCAPE '\\' OR source LIKE ? ESCAPE '\\'"
+                + " OR hash IN (SELECT hash FROM words WHERE text LIKE ? ESCAPE '\\'))"
+            args += [q, q, q]
         }
-        return (filter + Prefs.hiddenSQL, args)
+        return (filter + leaving.sql + Prefs.hiddenSQL, args)
+    }
+
+    /// Rows whose delete can still be undone. Lists in this process leave them out, and nothing is deleted yet.
+    /// A row that's copied again after `at` is wanted after all, so it shows.
+    static let leaving = Leaving()
+    final class Leaving {
+        private let lock = NSLock()
+        private var rows: [Int64: Double] = [:]
+        func add(_ id: Int64, at: Double) { lock.withLock { rows[id] = at } }
+        func remove(_ ids: [Int64]) { lock.withLock { for id in ids { rows[id] = nil } } }
+        var sql: String {
+            lock.withLock {
+                rows.isEmpty ? "" : " AND NOT (" + rows.map { "(id = \($0.key) AND created <= \($0.value))" }.joined(separator: " OR ") + ")"
+            }
+        }
     }
 
     /// One clip by id. Items in categories switched off in Settings stay hidden here too (agents use this).
     func clip(id: Int64) -> Clip? { select("WHERE id = ?" + Prefs.hiddenSQL, [id]).first }
 
-    func exists(hash: String) -> Bool { !select("WHERE hash = ?", [hash]).isEmpty }
+    func exists(hash: String) -> Bool {
+        let s = prepare("SELECT 1 FROM clips WHERE hash = ?", [hash])
+        defer { sqlite3_finalize(s) }
+        return sqlite3_step(s) == SQLITE_ROW
+    }
+
+    // Each delete says whether it was committed. When it wasn't, everything is still there.
 
     /// Removes a clip the app captured itself (a paste-through). Recorded as a delete so linked devices drop it too.
-    func delete(hash: String) { delete("WHERE hash = ?", [hash]) }
+    @discardableResult
+    func delete(hash: String) -> Bool { delete("WHERE hash = ?", [hash]) }
 
-    func delete(id: Int64) { delete("WHERE id = ?", [id]) }
+    @discardableResult
+    func delete(id: Int64) -> Bool { delete("WHERE id = ?", [id]) }
 
-    func deleteAll() { delete("", [], clearIncoming: true) }
+    /// Deletes these as of `time`, except any that were copied again after it.
+    @discardableResult
+    func delete(ids: [Int64], at time: Double) -> Bool {
+        delete("WHERE id IN (" + ids.map(String.init).joined(separator: ",") + ") AND created <= ?", [time], at: time)
+    }
 
-    private func delete(_ filter: String, _ args: [Any?], clearIncoming: Bool = false) {
-        guard let rows = removeRows(filter, args, at: Date().timeIntervalSince1970) else { return }
+    @discardableResult
+    func deleteAll() -> Bool {
+        guard delete("", [], clearIncoming: true) else { return false }
+        scrub()
+        return true
+    }
+
+    private func delete(_ filter: String, _ args: [Any?], at: Double = Date().timeIntervalSince1970, clearIncoming: Bool = false) -> Bool {
+        guard let rows = removeRows(filter, args, at: at) else { return false }
         cleanFiles(rows, sweepBefore: clearIncoming ? .infinity : nil)
-        if !rows.isEmpty { DB.changed?(rows.map(\.hash)) }
+        if !rows.isEmpty {
+            DB.changed?(rows.map(\.hash))
+            if !clearIncoming { Self.scrubSoon() }
+        }
+        return true
     }
 
     /// Select the rows and record the delete while holding the same write lock.
@@ -259,6 +426,7 @@ final class DB {
                               [at] + args) else { return false }
             }
             guard execute("DELETE FROM clips " + filter, args) else { return false }
+            if !rows.isEmpty, !run("DELETE FROM words WHERE hash NOT IN (SELECT hash FROM clips)") { return false }
             if let expireForgottenBefore { return run("DELETE FROM forgotten WHERE at < ?", expireForgottenBefore) }
             return true
         }) else { return nil }
@@ -384,6 +552,7 @@ final class DB {
                                     tombstone: st) else { return false }
         cleanFiles(rows)
         DB.changed?([st.hash])
+        if !rows.isEmpty { Self.scrubSoon() }
         return true
     }
 
@@ -438,6 +607,7 @@ final class DB {
                                     expireForgottenBefore: cutoff - 86400) else { return }
         cleanFiles(rows, sweepBefore: cutoff)
         if !rows.isEmpty { DB.changed?(rows.map(\.hash)) }
+        scrub()
     }
 
     /// Clean orphan images and abandoned staging files. Clear all also removes recent staging files.

@@ -14,6 +14,9 @@ extension Clip {
 /// Writes clips back to the macOS clipboard.
 enum Board {
     static let polishedType = NSPasteboard.PasteboardType("studio.krnl.clipbubble.polished")
+    /// Names the history item behind what an agent put on the clipboard, so the app moves that item up instead of
+    /// saving it again: a screenshot's pixels would otherwise become a second, unrelated image.
+    static let itemType = NSPasteboard.PasteboardType("studio.krnl.clipbubble.item")
 
     /// A file URL alongside a PNG can be promoted to text by a chat composer.
     /// Paste one image as pixels. Keep explicit file copies, Finder and groups as files.
@@ -80,7 +83,12 @@ enum Board {
     /// Synchronous for the command-line process. UI callers use Delivery below.
     @discardableResult
     static func write(_ c: Clip, to board: NSPasteboard = .general, asFile: Bool = false) -> Bool {
-        prepare(c, asFile: asFile)?.write(to: board) ?? false
+        guard prepare(c, asFile: asFile)?.write(to: board) == true else { return false }
+        if !c.hash.isEmpty {
+            board.addTypes([itemType], owner: nil)
+            board.setString(c.hash, forType: itemType)
+        }
+        return true
     }
 
     enum Receipt: Equatable { case copied(Int), failed, cancelled }

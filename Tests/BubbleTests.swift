@@ -63,7 +63,7 @@ private final class Rig {
             }
             return board.changeCount
         }
-        capture = Capture(board: board) { [weak self] copied in
+        capture = Capture(board: board, input: .atWork) { [weak self] copied in
             DispatchQueue.main.async { self?.changes += 1; self?.d.clipboardChanged(copied: copied) }
         }
     }
@@ -88,7 +88,7 @@ private final class Rig {
     func row(_ text: String) -> Clip { db.clip(hash: "t:" + sha(text))! }
     var history: [String] { db.clips(limit: 5).map(\.text) }
     /// Long enough for capture to have noticed a change it's going to act on.
-    func settle() { pump(1.6) }
+    func settle() { pump(1.1) }
     func close() { capture = nil; board.releaseGlobally(); windows.forEach { $0.orderOut(nil) } }
 }
 
@@ -127,19 +127,34 @@ func bubbleTests() {
     check(display("Screenshot notes.png") == "Screenshot notes.png", "custom filenames are intact")
     check(display("Screenshot \(day) at 6.43.19 PM.png", from: "Downloads") == "Screenshot \(day) at 6.43.19 PM.png", "downloads keep their full name")
 
+    withRig { r in
+        hoverMenuTests(r)
+        hidingTests(r)
+    }
+}
+
+// Each of these takes a while and needs nothing from the others, so they're groups of their own.
+func bubbleUseTests() { withRig(useTests) }
+func bubbleShotTests() { withRig { placementTests(); screenshotTests($0) } }
+func bubblePickTests() { withRig(pickTests) }
+
+private func withRig(_ body: (Rig) -> Void) {
     _ = NSApplication.shared
     NSApp.setActivationPolicy(.accessory)
     let keys = ["hideBubble", "bubbleHotkey", "corner", "cornerDisplay"]
     keys.forEach(UserDefaults.standard.removeObject)
     defer { keys.forEach(UserDefaults.standard.removeObject) }
     AppDelegate.hideAfter = 0.3
-
     let r = Rig()
     defer { r.close() }
-    let bubble = r.bubble
     r.db.deleteAll()
+    body(r)
+    check(!strayed, "no window reached a real display, and the app never took focus")
+}
 
-    hoverMenuTests(r)
+/// Hide tile until needed: what brings it back, and what doesn't.
+private func hidingTests(_ r: Rig) {
+    let bubble = r.bubble
 
     // Off for existing users: nothing about the bubble changes.
     check(!r.model.hideBubble, "hide is off by default")
@@ -237,7 +252,13 @@ func bubbleTests() {
     check(r.d.model.shown == shown && !r.windows.contains { $0.isVisible && $0.frame.width == PanelMetrics.peekWidth },
           "turning hover previews off cancels a pending peek")
     r.d.model.previewOnHover = show
-    // Whatever's in use keeps it.
+}
+
+/// Whatever's in use keeps the bubble, and it comes back where it's wanted.
+private func useTests(_ r: Rig) {
+    let bubble = r.bubble
+    r.model.hideBubble = true
+    check(until { !bubble.isVisible }, "hidden while nothing needs it")
     r.d.reveal()
     r.view.onHover(true)
     pump(2)
@@ -309,11 +330,6 @@ func bubbleTests() {
     check(until { bubble.isVisible && abs(bubble.alphaValue - AppDelegate.idleAlpha) < 0.05 }, "switching it off brings the bubble back, dimmed")
     r.settle()
     check(bubble.isVisible, "and it stays")
-
-    placementTests()
-    screenshotTests(r)
-    pickTests(r)
-    check(!strayed, "no window reached a real display, and the app never took focus")
 }
 
 /// Check delivery relative to the run loop rather than a wall-clock budget on a busy Mac.

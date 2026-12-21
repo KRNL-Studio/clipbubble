@@ -74,7 +74,7 @@ private func checkOneShot() throws {
     }
     app.putOnClipboard = testWriter { _ in check(false, "one-shot must not copy the original file"); return nil }
     var captures = 0
-    let capture = Capture(board: board) { [weak app] copied in
+    let capture = Capture(board: board, input: .atWork) { [weak app] copied in
         DispatchQueue.main.async {
             if copied { captures += 1 }
             app?.clipboardChanged(copied: copied)

@@ -74,6 +74,21 @@ static partial class Program
     static string Hex(byte[] b) => string.Concat(b.Select(x => x.ToString("x2")));
     static byte[] Unhex(string s) => Enumerable.Range(0, s.Length / 2).Select(i => Convert.ToByte(s.Substring(i * 2, 2), 16)).ToArray();
 
+    /// Puts the database back to how versions before sync left it, with one row. In place: a scrub from an earlier test
+    /// may still have the file open.
+    static void MakeOld()
+    {
+        using (new Db()) { }
+        using var raw = new RawDb(Paths.Db);
+        raw.Exec(@"BEGIN IMMEDIATE;
+                   DROP TABLE clips;
+                   CREATE TABLE clips(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, text TEXT NOT NULL DEFAULT '',
+                     file TEXT, source TEXT NOT NULL DEFAULT '', hash TEXT UNIQUE NOT NULL, created REAL NOT NULL);
+                   INSERT INTO clips(kind,text,source,hash,created) VALUES('text','old','Notepad','t:old'," + (Engine.Now - 60).ToString(System.Globalization.CultureInfo.InvariantCulture) + @");
+                   PRAGMA user_version = 0;
+                   COMMIT");
+    }
+
     static bool Throws(Action act)
     {
         try { act(); return false; }
@@ -191,18 +206,50 @@ static partial class Program
 
         ("an older database gains the sync columns", () =>
         {
-            var path = Paths.Db;
-            foreach (var f in new[] { path, path + "-wal", path + "-shm" }) File.Delete(f);
-            using (var raw = new RawDb(path))
-                raw.Exec(@"CREATE TABLE clips(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, text TEXT NOT NULL DEFAULT '',
-                           file TEXT, source TEXT NOT NULL DEFAULT '', hash TEXT UNIQUE NOT NULL, created REAL NOT NULL);
-                           INSERT INTO clips(kind,text,source,hash,created) VALUES('text','old','Notepad','t:old'," + (Engine.Now - 60) + ")");
+            MakeOld();
             using var db = new Db();
             var c = db.ByHash("t:old");
             Check(c != null && c.Origin == "" && !c.Remote && Math.Abs(c.Time - (Engine.Now - 60)) < 2, "old row reads with defaults");
             Check(db.Scalar("PRAGMA user_version") is 1 or 2, "user_version 1, or 2 once a scrub has rewritten the file");
             using (new Db()) { }   // opening again doesn't try to add the columns twice
             db.DeleteAll();
+        }),
+
+        ("two connections can update an older database at once", () =>
+        {
+            for (var round = 0; round < 40; round++)
+            {
+                MakeOld();
+                var errors = new List<string>();
+                using var together = new Barrier(3);
+                var threads = Enumerable.Range(0, 3).Select(_ => new Thread(() =>
+                {
+                    together.SignalAndWait();
+                    try { using var db = new Db(); }
+                    catch (Exception e) { lock (errors) errors.Add(e.Message); }
+                })).ToList();
+                threads.ForEach(t => t.Start());
+                threads.ForEach(t => t.Join());
+                Check(errors.Count == 0, $"round {round}: every one opens, not: {string.Join("; ", errors)}");
+                using var after = new Db(wait: 200);
+                after.Upsert(ClipKind.Text, "after", null, "Notepad", "t:after");
+                Check(after.ByHash("t:old") != null && after.Exists("t:after"), "the old row is there, and nothing holds the file");
+            }
+            using var last = new Db();
+            last.DeleteAll();
+        }),
+
+        ("a database that can't be updated isn't left locked", () =>
+        {
+            MakeOld();
+            // One of the two columns is there already, so adding it fails partway.
+            using (var raw = new RawDb(Paths.Db)) raw.Exec("ALTER TABLE clips ADD COLUMN remote INTEGER NOT NULL DEFAULT 0");
+            var failed = false;
+            try { using var db = new Db(); } catch (IOException) { failed = true; }
+            Check(failed, "opening it reports the problem");
+            using (var raw = new RawDb(Paths.Db)) raw.Exec("BEGIN IMMEDIATE; DROP TABLE clips; COMMIT");
+            using var again = new Db();
+            Check(again.Scalar("SELECT count(*) FROM clips") == 0, "and the next try gets the lock");
         }),
 
         ("deleted text leaves the disk", () =>
@@ -571,7 +618,7 @@ static partial class Program
 sealed class RawDb : IDisposable
 {
     readonly IntPtr h;
-    public RawDb(string path) { Directory.CreateDirectory(Path.GetDirectoryName(path)!); sqlite3_open16(path, out h); }
+    public RawDb(string path) { Directory.CreateDirectory(Path.GetDirectoryName(path)!); sqlite3_open16(path, out h); Exec("PRAGMA busy_timeout=3000"); }
     public void Exec(string sql) { if (sqlite3_exec(h, Encoding.UTF8.GetBytes(sql + "\0"), IntPtr.Zero, IntPtr.Zero, IntPtr.Zero) != 0) throw new Exception("SQL failed"); }
     public void Dispose() => sqlite3_close_v2(h);
     [System.Runtime.InteropServices.DllImport("winsqlite3.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)] static extern int sqlite3_open16(string path, out IntPtr db);

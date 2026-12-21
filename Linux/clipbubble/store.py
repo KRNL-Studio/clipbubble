@@ -162,6 +162,13 @@ class DB:
         IMAGES.mkdir(parents=True, exist_ok=True)
         os.chmod(DIR, 0o700)
         self.c = sqlite3.connect(DB_PATH, timeout=timeout, isolation_level=None, check_same_thread=False)
+        try:
+            self._set_up()
+        except BaseException:
+            self.c.close()  # One left halfway through an update keeps the file locked.
+            raise
+
+    def _set_up(self):
         self.c.executescript("""
             PRAGMA journal_mode=WAL;
             PRAGMA secure_delete=ON;
@@ -172,14 +179,15 @@ class DB:
             CREATE TABLE IF NOT EXISTS forgotten(hash TEXT PRIMARY KEY, at REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY, name TEXT NOT NULL, os TEXT NOT NULL DEFAULT '');
         """)
+        if self.c.execute("PRAGMA user_version").fetchone()[0] >= 1:
+            return
+        # Another connection may have finished the update while this one waited for the write lock, so look again.
+        self.c.execute("BEGIN IMMEDIATE")
         if self.c.execute("PRAGMA user_version").fetchone()[0] < 1:
-            self.c.executescript("""
-                BEGIN;
-                ALTER TABLE clips ADD COLUMN origin TEXT NOT NULL DEFAULT '';
-                ALTER TABLE clips ADD COLUMN remote INTEGER NOT NULL DEFAULT 0;
-                PRAGMA user_version = 1;
-                COMMIT;
-            """)
+            self.c.execute("ALTER TABLE clips ADD COLUMN origin TEXT NOT NULL DEFAULT ''")
+            self.c.execute("ALTER TABLE clips ADD COLUMN remote INTEGER NOT NULL DEFAULT 0")
+            self.c.execute("PRAGMA user_version = 1")
+        self.c.execute("COMMIT")
 
     def scrub(self):
         """Deleted text also lives on in the write-ahead log, and in pages freed before `secure_delete` was on. The first

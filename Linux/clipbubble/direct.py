@@ -23,6 +23,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
+from .filecache import Cached
+
 PORT = 47822
 OS = "linux"
 SYSTEMS = {"linux", "macos", "windows", "ios"}
@@ -67,6 +69,38 @@ def _replace(path, data, mode):
         os.replace(temp, path)
     finally:
         Path(temp).unlink(missing_ok=True)
+
+
+class Waker:
+    """Waits on a socket until it has something or `wake` is called, so a thread that has to stop one day needn't keep
+    looking whether today is the day."""
+    def __init__(self):
+        self.near, self.far = socket.socketpair()
+        self.near.setblocking(False)
+        self.far.setblocking(False)
+
+    def wait(self, sock, seconds=None):
+        """Whether `sock` is ready. False after `seconds`, or when woken."""
+        poll = select.poll()
+        poll.register(sock, select.POLLIN)
+        poll.register(self.near, select.POLLIN)
+        ready = [fd for fd, _ in poll.poll(None if seconds is None else max(0, seconds) * 1000)]
+        if self.near.fileno() in ready:
+            try:
+                self.near.recv(64)
+            except OSError:
+                pass
+        return sock.fileno() in ready
+
+    def wake(self):
+        try:
+            self.far.send(b"x")
+        except OSError:
+            pass
+
+    def close(self):
+        self.near.close()
+        self.far.close()
 
 
 def _device_id(value):
@@ -246,17 +280,21 @@ class DirectPeer:
         return "direct:" + self.id
 
 
+def _read_peers(path):
+    try:
+        entries = json.loads(Path(path).read_text())
+        return [DirectPeer(**dict(item, addresses=tuple(item.get("addresses", ())))) for item in entries]
+    except (OSError, ValueError, TypeError, AttributeError, RecursionError):
+        return []
+
+
 class DirectPeers:
     def __init__(self, directory):
         self.path = Path(directory) / "direct-peers.json"
+        self._file = Cached(_read_peers)
 
     def all(self):
-        try:
-            entries = json.loads(self.path.read_text())
-            peers = [DirectPeer(**dict(item, addresses=tuple(item.get("addresses", ())))) for item in entries]
-        except (OSError, ValueError, TypeError, AttributeError, RecursionError):
-            return []
-        return peers
+        return list(self._file.get(self.path))
 
     def by_id(self, device):
         return next((p for p in self.all() if p.id == device), None)
@@ -266,6 +304,7 @@ class DirectPeers:
 
     def _write(self, peers):
         _replace(self.path, json.dumps([asdict(p) for p in peers], indent=2).encode(), 0o600)
+        self._file.forget()
 
     def save(self, peer):
         with _locked(self.path.with_suffix(".lock")):
@@ -312,8 +351,9 @@ class DirectStream:
                     events = select.POLLOUT
                 poll = select.poll()
                 poll.register(self.sock, events)
-            # A bounded wait also handles platforms where closing a descriptor doesn't wake poll.
-            wait = 1 if deadline is None else min(1, max(0, deadline - time.monotonic()))
+            # Closing shuts the socket down first, which wakes poll. The bound is for a descriptor closed, and perhaps
+            # already someone else's, just before poll got to it.
+            wait = 30 if deadline is None else min(1, max(0, deadline - time.monotonic()))
             poll.poll(round(wait * 1000))
 
     def recv(self, count, deadline=None):
@@ -399,8 +439,9 @@ class DirectServer:
             if port != PORT:
                 raise
             self.listener = socket.create_server((host, 0))
-        self.listener.settimeout(0.25)
+        self.listener.settimeout(0.25)  # Only for a caller that hung up before it was answered.
         self.port = self.listener.getsockname()[1]
+        self.waker = Waker()
         self.thread = threading.Thread(target=self._accept, daemon=True, name="clipbubble-direct")
         self.thread.start()
 
@@ -422,6 +463,9 @@ class DirectServer:
 
     def close(self):
         self.closed.set()
+        self.waker.wake()
+        self.thread.join()
+        self.waker.close()
         self.listener.close()
         with self.lock:
             if self.invitation:
@@ -433,7 +477,6 @@ class DirectServer:
                 except OSError:
                     pass
                 conn.close()
-        self.thread.join()
 
     def __enter__(self):
         return self
@@ -443,6 +486,8 @@ class DirectServer:
 
     def _accept(self):
         while not self.closed.is_set():
+            if not self.waker.wait(self.listener):
+                continue
             try:
                 conn, addr = self.listener.accept()
             except socket.timeout:
@@ -733,6 +778,9 @@ _MDNS = ("224.0.0.251", 5353)
 _PTR, _TXT, _A, _AAAA, _SRV = 12, 16, 1, 28, 33
 _TTL = 120
 _CACHE_LIMIT = 2048
+# Seconds between questions to the network: quick at first and after `look`, then further apart (RFC 6762, 5.2). Devices
+# say so themselves when they appear, and every answer is good for at least two minutes.
+_ASK_FIRST, _ASK_LAST = 2, 45
 
 
 def _dns_name(labels):
@@ -849,6 +897,8 @@ class DirectDiscovery:
         self.closed = threading.Event()
         self.lock = threading.Lock()
         self.publisher = None
+        self.waker = Waker()
+        self.looking = threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True, name="clipbubble-mdns")
         self.thread.start()
 
@@ -860,7 +910,14 @@ class DirectDiscovery:
 
     def close(self):
         self.closed.set()
+        self.waker.wake()
         self.thread.join()
+        self.waker.close()
+
+    def look(self):
+        """Someone wants a device now: ask at once, and keep asking for a while."""
+        self.looking.set()
+        self.waker.wake()
 
     def nearby(self):
         active = self._active_records()
@@ -939,7 +996,7 @@ class DirectDiscovery:
                         continue
                     interfaces.append(addr)
                 if interfaces:
-                    sock.settimeout(0.25)
+                    sock.setblocking(False)
                     self._listen(sock, interfaces)
         except OSError:
             pass
@@ -966,21 +1023,28 @@ class DirectDiscovery:
                     pass
 
         next_query = next_ad = 0
+        apart = _ASK_FIRST
         advertise = False
         try:
             while not self.closed.is_set():
                 now = time.monotonic()
                 advertise = self.identity and self.port and (not self.publisher or self.publisher.poll() is not None)
+                if self.looking.is_set():
+                    self.looking.clear()
+                    next_query, apart = min(next_query, now), _ASK_FIRST
                 if now >= next_query:
                     multicast(self._query())
-                    next_query = now + 2
+                    next_query = now + apart
+                    apart = min(apart * 2, _ASK_LAST)
                 if advertise and now >= next_ad:
                     multicast(self._announce(_TTL))
                     next_ad = now + _TTL / 2
+                if not self.waker.wait(sock, (min(next_query, next_ad) if advertise else next_query) - time.monotonic()):
+                    continue
                 try:
                     packet, _ = sock.recvfrom(9000)
                     questions, records = _read_dns(packet)
-                except (socket.timeout, ValueError, IndexError, struct.error):
+                except (BlockingIOError, ValueError, IndexError, struct.error):
                     continue
                 instance = _dns_key(self.instance)
                 if advertise and any(_dns_key(name) in (_SERVICE, instance, self.hostname) for name, _ in questions):
@@ -1005,6 +1069,9 @@ class DirectDiscovery:
                                 self.instance = (f"{self.name} ({self.identity.device[:8]})",) + _SERVICE
                                 next_ad = 0
                             key = (name, kind, value)
+                            if ttl and kind == _PTR and key not in self.records:
+                                # Someone new, whose address may still have to be asked for.
+                                next_query, apart = min(next_query, now + _ASK_FIRST), _ASK_FIRST
                             if ttl:
                                 if key not in self.records and len(self.records) >= _CACHE_LIMIT:
                                     self.records.pop(next(iter(self.records)))

@@ -50,6 +50,20 @@ class DirectIdentityTests(unittest.TestCase):
         self.assertEqual(direct.display_code("027982"), "027 982")
 
 
+class WakerTests(unittest.TestCase):
+    def test_a_wake_ends_the_wait_for_a_socket(self):
+        waker = direct.Waker()
+        a, b = socket.socketpair()
+        for s in (a, b, waker):
+            self.addCleanup(s.close)
+        self.assertFalse(waker.wait(a, 0.01))
+        waker.wake()
+        self.assertFalse(waker.wait(a))
+        b.send(b"x")
+        self.assertTrue(waker.wait(a))
+        self.assertFalse(waker.wait(b, 0.01), "a wake counts once")
+
+
 class DirectTransportTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -205,12 +219,20 @@ assert done.wait(5)
 
 
 class DirectEngineTests(unittest.TestCase):
+    def setUp(self):
+        self.running = {}
+
+    def stop_engine(self, home):
+        self.running[home]()
+
     def start_engine(self, home, name):
         proc = subprocess.Popen([sys.executable, "-W", "error::ResourceWarning", "-c", ENGINE_SCRIPT],
                                 env=dict(os.environ, CLIPBUBBLE_HOME=str(home), CLIPBUBBLE_DEVICE_NAME=name),
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
         def stop():
+            if self.running.pop(home, None) is None:
+                return
             try:
                 _, errors = proc.communicate("\n", timeout=6)
             except subprocess.TimeoutExpired:
@@ -219,6 +241,7 @@ class DirectEngineTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, errors)
             self.assertNotIn("ResourceWarning", errors)
 
+        self.running[home] = stop
         self.addCleanup(stop)
         self.assertTrue(select.select([proc.stdout], [], [], 5)[0], "engine startup timed out")
         return int(proc.stdout.readline())
@@ -261,10 +284,10 @@ class DirectEngineTests(unittest.TestCase):
                 time.sleep(0.05)
             self.fail(f"Expected {expected!r} in {report}")
 
-        def wait_for_text(home, text):
+        def wait_for_text(home, text, seconds=5):
             import sqlite3
             hash_ = "t:" + store.sha(text)
-            deadline = time.monotonic() + 5
+            deadline = time.monotonic() + seconds
             while time.monotonic() < deadline:
                 with closing(sqlite3.connect(home / "clips.sqlite")) as db:
                     row = db.execute("SELECT text FROM clips WHERE hash = ?", (hash_,)).fetchone()
@@ -275,10 +298,22 @@ class DirectEngineTests(unittest.TestCase):
             self.fail(f"Timed out waiting for {text!r} in {home}")
 
         wait_for_status(second, "Linked with First")
+        wait_for_status(first, "Linked with Second")
+        # Whichever was called used to look again every second, and write that down each time.
+        time.sleep(1)
+        before = [(home / "status.json").stat().st_mtime_ns for home in (first, second)]
+        time.sleep(2.5)
+        self.assertEqual([(home / "status.json").stat().st_mtime_ns for home in (first, second)], before)
         seed(first, "from First over Direct")
         seed(second, "from Second over Direct")
         wait_for_text(first, "from Second over Direct")
         wait_for_text(second, "from First over Direct")
+        self.stop_engine(first)
+        seed(first, "copied while First was off")
+        self.start_engine(first, "First")
+        wait_for_text(second, "copied while First was off", 15)
+        wait_for_status(first, "Linked with Second")
+        wait_for_status(second, "Linked with First")
         cli(first, "--unlink-direct", direct.device_id(second))
         wait_for_status(second, "revoked this device")
         self.assertIsNone(direct.DirectPeers(first).by_id(direct.device_id(second)))

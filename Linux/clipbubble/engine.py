@@ -192,14 +192,14 @@ class Engine:
 
     def _watch_other_writers(self):
         """Agents (clipbubble --mcp) write history from their own process. SQLite's data_version moves when another
-        connection commits, so a once-a-second check costs nothing while nothing changes. The same check notices
-        hosts added from a terminal."""
-        version, known = None, {}
-        hosts = None
+        connection commits, so looking costs next to nothing. The same look notices hosts added from a terminal and a
+        license entered there. It happens when a file changes, so an idle app isn't woken for it."""
+        from . import pro
+        version = hosts = None
+        looked = checked_all = time.time()
 
         def check():
-            nonlocal version, known, hosts
-            from . import pro
+            nonlocal version, hosts, looked, checked_all
             pro.shared().reload()
             # clipbubble --link (another process) adds a host: start linking without a restart.
             now_hosts = (store.Prefs.get("sync.paused", False), store.Prefs.get("sync.hosts", []),
@@ -208,18 +208,44 @@ class Engine:
                 hosts = now_hosts
                 self.reconcile_links()
             v = self.db.c.execute("PRAGMA data_version").fetchone()[0]
-            if v != version:
-                now = {st.hash: st for st in self.db.stamps()}
-                if version is not None and self.sessions:
-                    self.broadcast([h for h, st in now.items() if known.get(h) != st])
-                version, known = v, now
+            if v == version:
+                return
+            first, version = version is None, v
+            # What another process copies or deletes carries the time it did, so only the last moments need a look.
+            # The whole history gets one too, at most every ten minutes, for anything written with an older time.
+            now = time.time()
+            since, looked = min(looked, now) - 60, now
+            if not 0 <= now - checked_all < 600:
+                since, checked_all = 0, now
+            if not first and any(s.summarized for s in self.sessions):
+                self.catch_up(self.db.stamps(since=since))
+
+        try:
+            pro.shared().path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        except OSError:
+            pass
+        changes = filecache.Changes([DIR, pro.shared().path.parent])
 
         def tick():
+            busy = 5
             while True:
                 self.post(check)
-                time.sleep(1)
+                if busy:
+                    # A commit shows a moment after the file changes, so keep looking for a few seconds.
+                    time.sleep(1)
+                    busy = 5 if changes.seen() else busy - 1
+                else:
+                    busy = 5 if changes.wait(60) else 0
 
         threading.Thread(target=tick, daemon=True, name="clipbubble-watch").start()
+
+    def catch_up(self, stamps):
+        """Sends every linked device what it doesn't have yet out of these."""
+        for s in self.sessions:
+            if s.summarized:
+                for st in stamps:
+                    if st.beats(s.known.get(st.hash)):
+                        self.send(st, s)
 
     def reconcile_links(self):
         paused = store.Prefs.get("sync.paused", False)
@@ -371,6 +397,10 @@ class Engine:
             self.sessions.remove(s)
         if s.link:
             s.link.session_ended(s)
+        elif s.direct_peer:
+            link = self.links.get(s.direct_peer.alias)
+            if link:
+                link.caller_left()
         self.publish_status()
 
     def _hook(self):
@@ -524,6 +554,8 @@ class Engine:
                         s.send((sync.DEVICE, tuple(d)))
             if s.link:
                 s.link.hello_received(p)
+            elif s.direct_peer and s.direct_peer.alias in self.links:
+                self.links[s.direct_peer.alias].redial()  # It called first. The link shows that and stops dialling.
             log(f"linked with {p.name} ({p.os} {p.version})")
             self.publish_status()
         elif code == sync.SUMMARY:
@@ -809,9 +841,9 @@ class DirectLink(HostLink):
         incoming = next((s for s in self.engine.sessions if s.direct_peer and s.peer
                          and s.direct_peer.id == peer.id), None)
         if incoming:
-            self._set(("live", incoming.peer.name))
+            # It called first, so there's nothing to do until it leaves (`caller_left`).
             self.backoff = 1.0
-            self._retry()
+            self._set(("live", incoming.peer.name))
             return
         self.dialing = True
         self._set(("connecting", ""))
@@ -819,7 +851,13 @@ class DirectLink(HostLink):
         def dial():
             stream, state = None, None
             try:
-                nearby = self.engine.discovery.find(peer.id) if self.engine.discovery else None
+                nearby = None
+                if self.engine.discovery:
+                    self.engine.discovery.look()
+                    nearby = self.engine.discovery.find(peer.id)
+                    if not nearby and self.backoff > 1:
+                        time.sleep(1)  # Its known addresses didn't work, so give it a moment to answer with new ones.
+                        nearby = self.engine.discovery.find(peer.id)
                 stream = direct.DirectTunnel.connect(self.engine.direct_server.identity, peer, nearby)
             except direct.HostKeyChanged:
                 state = ("host-key-changed", "")
@@ -843,6 +881,13 @@ class DirectLink(HostLink):
             self.engine.begin(self.session)
         else:
             self._set(state)
+            self._retry()
+
+    def caller_left(self):
+        if not self.stopped and not self.dialing and not self.session:
+            if self.timer:
+                self.timer.cancel()
+            self.backoff = 1.0
             self._retry()
 
     def session_ended(self, s):

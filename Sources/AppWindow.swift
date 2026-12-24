@@ -1,7 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
 import Combine
-import SQLite3
 import SwiftUI
 
 // MARK: - Pages
@@ -444,7 +443,7 @@ enum MainMenu {
 // MARK: - Layout
 
 struct AppRootView: View {
-    @ObservedObject var model: Model
+    let model: Model
     @ObservedObject var nav: AppNav
     let history: HistoryBrowser
 
@@ -486,7 +485,7 @@ struct AppRootView: View {
 }
 
 struct Sidebar: View {
-    @ObservedObject var model: Model
+    let model: Model
     @ObservedObject private var health = LinkHealth.shared
     @ObservedObject var nav: AppNav
     @ObservedObject private var updater = Updater.shared
@@ -576,22 +575,23 @@ struct Sidebar: View {
 // MARK: - History
 
 /// The History page's own search, filter and selection, so it never fights the panel over them.
-final class HistoryBrowser: ObservableObject {
+@Observable
+final class HistoryBrowser {
     private static let pageSize = 100
     let focusSearch = PassthroughSubject<Void, Never>()
     let model: Model
-    @Published private(set) var clips: [Clip] = []
-    @Published private(set) var count = 0
-    @Published private(set) var matches = PictureMatches()
+    private(set) var clips: [Clip] = []
+    private(set) var count = 0
+    private(set) var matches = PictureMatches()
     /// Kept items older than the free tier shows, for the row that offers Pro.
-    @Published private(set) var locked = 0
-    @Published var query = "" { didSet { if query != oldValue { reload(resetPages: true) } } }
-    @Published var filter = "all" { didSet { if filter != oldValue { reload(resetPages: true) } } }
-    @Published var selection: Int64? { didSet { if selection != oldValue { clearCopyFeedback() } } }
-    @Published private(set) var copyFeedback: Bool?
-    private var copyFeedbackReset: DispatchWorkItem?
+    private(set) var locked = 0
+    var query = "" { didSet { if query != oldValue { reload(resetPages: true) } } }
+    var filter = "all" { didSet { if filter != oldValue { reload(resetPages: true) } } }
+    var selection: Int64? { didSet { if selection != oldValue { clearCopyFeedback() } } }
+    private(set) var copyFeedback: Bool?
+    @ObservationIgnored private var copyFeedbackReset: DispatchWorkItem?
     /// How many cards fit across the grid right now, so ↑ and ↓ move by a whole row. Set by the page as it lays out.
-    var columns = 1
+    @ObservationIgnored var columns = 1
 
     init(model: Model) { self.model = model }
 
@@ -685,8 +685,8 @@ final class HistoryBrowser: ObservableObject {
 }
 
 struct HistoryPage: View {
-    @ObservedObject var model: Model
-    @ObservedObject var browser: HistoryBrowser
+    let model: Model
+    @Bindable var browser: HistoryBrowser
     @FocusState private var searching: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage(ClipAppearance.key) private var look = ClipAppearance.mixed
@@ -928,9 +928,8 @@ private struct HistoryLine: View {
 extension PictureMatch {
     /// The words around a match, with the match itself standing out.
     func label(look secondary: Color, size: CGFloat = 13.5) -> some View {
-        let found = Text(verbatim: hit).font(.label(size)).foregroundColor(.primary)
-        return Text("\(Text(verbatim: before))\(found)\(Text(verbatim: after))")
-            .font(.read(size)).foregroundColor(secondary).lineLimit(1).truncationMode(.tail)
+        Text(styled(before, .read(size), secondary) + styled(hit, .label(size), .primary) + styled(after, .read(size), secondary))
+            .lineLimit(1).truncationMode(.tail)
     }
 }
 

@@ -405,7 +405,7 @@ private struct AccessibilityDragCard: View {
 }
 
 struct OnboardingView: View {
-    @ObservedObject var model: Model
+    let model: Model
     @ObservedObject var state: OnboardingState
     let openAccessibilitySettings: () -> Void
     let finish: (AppPage) -> Void

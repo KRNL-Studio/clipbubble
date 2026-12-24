@@ -213,6 +213,10 @@ Try asking your agent *“What was the error I copied an hour ago?”*
 - `Sources/ClipMark.swift` draws the Press paperclip, with a solid cut for small icons and halftone dots for larger sizes. Run the command in `Tools/Icons.swift` to regenerate the platform artwork. `Sources/Mascot.swift` loads custom designs.
 - `./Tools/review.sh` renders the Mac screens with sample data in an isolated directory. The PNGs land in `.build/review/`. Use `./Tools/review.sh panel redact` for the two views or `./Tools/review.sh exports` to compare the original pass with four flattened PNGs.
 
+## Engineering specs
+
+- [New-Mac SSH sync onboarding and diagnostics](docs/specs/MIGRATION-RELIABILITY-2026-11-12.md)
+
 ## License
 
 [MIT](LICENSE). Made by [KRNL](https://krnl.studio).

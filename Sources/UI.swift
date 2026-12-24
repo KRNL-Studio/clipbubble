@@ -1957,8 +1957,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // A picture that lands on the Desktop isn't a screenshot. Only macOS marks its own, so a folder picked in Settings isn't held to that.
         let markedOnly = folder == FolderWatcher.macOSScreenshotFolder
         screenshots = FolderWatcher(folder: folder, maxAge: 30, include: {
-            isImagePath($0.path) ? !markedOnly || FolderWatcher.isScreenCapture($0) : ["mov", "mp4"].contains($0.pathExtension.lowercased())
-        }, onAccessChanged: { [weak model] allowed in
+            isImagePath($0.path) ? !markedOnly || FolderWatcher.isScreenCapture($0) : FolderWatcher.recordingExts.contains($0.pathExtension.lowercased())
+        }, takesRenamed: true, onAccessChanged: { [weak model] allowed in
             model?.folderAccess[.screenshots] = allowed
         }) { [weak self] url, date in
             self?.screenshotAdded(url, at: date)
@@ -1970,6 +1970,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let watcher = screenshots
         let baseline = clipboardBaseline()
         let read = fileIdentity
+        // Decode while the history is being written, so the card comes out with its picture.
+        if UserDefaults.standard.bool(forKey: "polishCard"), isImagePath(url.path) { Thumbs.load(url.path, ShotCard.pixels) { _ in } }
         Self.shotQueue.async { [weak self] in
             let file = read(url)
             DispatchQueue.main.async {

@@ -86,6 +86,7 @@ private final class PolishedDragFile {
 
 final class ShotCard {
     static let size = NSSize(width: 312, height: 236)
+    static let pixels = 640
     private let panel = FloatingPanel(size: ShotCard.size, keyable: false)
     let state = ShotCardState()
     private var hideWork: DispatchWorkItem?
@@ -273,7 +274,7 @@ struct ShotCardView: View {
                 if let thumbnail = state.polishedThumbnail {
                     Image(nsImage: thumbnail).resizable().scaledToFit()
                 } else if let url = state.url {
-                    Thumb(path: url.path, px: 640, fit: true, corner: 5).id(url)
+                    Thumb(path: url.path, px: ShotCard.pixels, fit: true, corner: 5).id(url)
                 }
             }
             .padding(6)

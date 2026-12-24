@@ -7,6 +7,7 @@ except ImportError:
     GLib = None
 
 from clipbubble import board
+from clipbubble.shell import Shell
 from clipbubble.store import DB, IMAGES, Prefs, sha
 
 
@@ -114,3 +115,21 @@ class Writes(unittest.TestCase):
         self.assertTrue(board.write(s, Clip(0, "text", "hi", None, "", 0, "t:x", "", False)))
         self.assertEqual(s.board, {"text/plain;charset=utf-8": b"hi"})
         self.assertFalse(board.write(s, Clip(0, "file", "/nope/missing", None, "", 0, "f:x", "", False)))
+
+    @unittest.skipIf(GLib is None, "needs PyGObject (runs on Linux)")
+    def test_what_the_extension_gets(self):
+        sent = []
+
+        class Bus:
+            def call_sync(self, *args):
+                sent.append((args[3], args[4]))
+                return True
+        shell = Shell()
+        shell.bus = Bus()
+        for data in (b"", b"a", bytes(range(256)) * 9):
+            self.assertTrue(shell.set("image/png", data))
+            self.assertEqual(sent[-1][0], "SetClipboard")
+            self.assertTrue(sent[-1][1].equal(GLib.Variant("(say)", ("image/png", data))))
+        started = time.perf_counter()
+        shell.set("image/png", bytes(8 << 20))
+        self.assertLess(time.perf_counter() - started, 2, "a screenshot doesn't freeze the app")

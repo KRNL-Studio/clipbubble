@@ -1,6 +1,8 @@
 """The Linux app: the bubble and peek (drawn by the shell extension), and the panel and settings (GTK 4)."""
 import os
+import queue
 import subprocess
+import threading
 import time
 from pathlib import Path
 from urllib.parse import quote
@@ -24,6 +26,8 @@ TERMINALS = ("terminal", "ptyxis", "kitty", "alacritty", "foot", "wezterm", "kon
              "ghostty", "console", "rio", "warp")
 TEMP_EXTS = {"crdownload", "download", "part", "partial", "tmp", "opdownload"}
 HOTKEY = "<Control><Alt>v"
+PAGE = 30  # rows made at a time: the panel shows nine, and making all 300 is what used to hold up every letter typed
+REFRESH_EVERY = 0.2  # seconds between refreshes while items pour in from another machine
 
 CSS = """
 window.cb { background: transparent; }
@@ -120,17 +124,43 @@ def qr_texture(text, px=4):
     return Gdk.Texture.new_for_pixbuf(pixbuf)
 
 
-def thumb(path, px):
+_loads = queue.SimpleQueue()
+_loading = {}
+
+
+def thumb(path, px, ready):
+    """A small copy of a picture, or None when there isn't one yet. Then `ready(texture)` gets it on the main thread:
+    opening a screenshot takes a tenth of a second, and a list can hold dozens."""
     key = (path, px)
-    if key not in _thumbs:
+    if key in _thumbs:
+        return _thumbs[key]
+    if key in _loading:
+        _loading[key].append(ready)
+        return None
+    if not _loading and not any(t.name == "clipbubble-thumbs" for t in threading.enumerate()):
+        threading.Thread(target=_load_thumbs, daemon=True, name="clipbubble-thumbs").start()
+    _loading[key] = [ready]
+    _loads.put(key)
+    return None
+
+
+def _load_thumbs():
+    while True:
+        key = _loads.get()
         try:
-            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, px, px, True)
-            _thumbs[key] = Gdk.Texture.new_for_pixbuf(pb)
+            pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(key[0], key[1], key[1], True)
         except GLib.Error:
-            _thumbs[key] = None
-        if len(_thumbs) > 300:
-            _thumbs.pop(next(iter(_thumbs)))
-    return _thumbs[key]
+            pixbuf = None
+        GLib.idle_add(_thumb_loaded, key, pixbuf)
+
+
+def _thumb_loaded(key, pixbuf):
+    texture = _thumbs[key] = Gdk.Texture.new_for_pixbuf(pixbuf) if pixbuf else None
+    if len(_thumbs) > 300:
+        _thumbs.pop(next(iter(_thumbs)))
+    for ready in _loading.pop(key, ()):
+        ready(texture)
+    return False
 
 
 class Watcher:
@@ -205,6 +235,7 @@ class App(Gtk.Application):
         self.engine = Engine()
         self.clips, self.selection, self.query, self.filter = [], None, "", "all"
         self.unseen = 0
+        self.refresh_due, self.refreshed_at, self.news = 0, 0, False
         self.transfers = {}
         self.previewing = False
         self.shown_at = 0
@@ -227,7 +258,7 @@ class App(Gtk.Application):
 
         self.capture = Capture(self.shell, on_change=self.captured_from_board)
         self.engine.apply = self.apply_synced
-        self.engine.on_received = lambda: GLib.idle_add(self.refresh_lists)
+        self.engine.on_received = lambda: GLib.idle_add(self.refresh_soon)
         self.engine.on_new = lambda: GLib.idle_add(self.captured)
         self.engine.on_status = lambda: GLib.idle_add(self.statuses_changed)
         self.engine.on_transfers = lambda t: GLib.idle_add(self.transfers_changed, t)
@@ -311,7 +342,7 @@ class App(Gtk.Application):
         return {"title": self.title_of(c), "subtitle": ago(c.created), "icon": icon, "symbol": symbol}
 
     def push_peek(self):
-        self.recent = self.db.clips(limit=3, since_hours=pro.since_hours())
+        self.recent = self.db.listed(limit=3, since_hours=pro.since_hours())
         self.shell.set_peek([self.peek_row(c) for c in self.recent], "Ctrl+Alt+V for all")
 
     def peek_picked(self, i, copy_only):
@@ -320,27 +351,41 @@ class App(Gtk.Application):
 
     def captured_from_board(self):
         """A copy made on this machine. A screenshot's own clipboard copy is already in history as its file."""
-        newest = self.db.clips(limit=1)
-        if newest and newest[0].kind == "image":
+        newest = self.db.newest()
+        if newest and newest[1] == "image":
             self.last_image_capture = time.time()
             if time.time() - self.last_screenshot < 5:
-                self.db.delete(hash=newest[0].hash)
+                self.db.delete(hash=newest[0])
         self.captured()
 
+    def refresh_soon(self):
+        """History changed. Right away for one change; a run of them, as when a machine links, shares a few refreshes."""
+        if not self.refresh_due:
+            wait = self.refreshed_at + REFRESH_EVERY - time.monotonic()
+            if wait <= 0:
+                self.refresh_lists()
+            else:
+                self.refresh_due = GLib.timeout_add(int(wait * 1000) + 1, self.refresh_lists)
+        return False
+
     def refresh_lists(self):
-        """History changed, but there's nothing new to announce."""
+        self.refresh_due = 0
         self.push_peek()
         if self.win.get_visible():
             self.reload()
+        if self.news:
+            self.news = False
+            self.push_bubble()
+            self.shell.pulse()
+        self.refreshed_at = time.monotonic()
         return False
 
     def captured(self):
-        self.refresh_lists()
+        """Something new to announce, besides the lists."""
         if not self.win.get_visible():
             self.unseen += 1
-        self.push_bubble()
-        self.shell.pulse()
-        return False
+        self.news = True
+        return self.refresh_soon()
 
     # Synced items
 
@@ -355,14 +400,14 @@ class App(Gtk.Application):
         return False
 
     def transfers_changed(self, t):
-        finished = any(h not in t for h in self.transfers)
-        self.transfers = t
+        before, self.transfers = self.transfers, t
         if self.win.get_visible():
-            if finished:
+            if any(h not in t for h in before):
                 self.reload()
             else:
                 for row in self.rows:
-                    row.update_transfer(t.get(row.clip.hash))
+                    if row.clip.hash in t:
+                        row.update_transfer(t[row.clip.hash])
         return False
 
     # Folders
@@ -384,7 +429,7 @@ class App(Gtk.Application):
             self.last_screenshot = time.time()
             self.db.insert_if_missing("file", p, "Screenshot", "f:" + sha(p), t)
             # GNOME already put the screenshot on the clipboard; keep only the file in history.
-            newest = self.db.clips(limit=2)
+            newest = self.db.listed(limit=2)
             for c in newest:
                 if c.kind == "image" and time.time() - self.last_image_capture < 5 and board.same_picture(c.file, p):
                     self.db.delete(hash=c.hash)
@@ -402,9 +447,10 @@ class App(Gtk.Application):
         want("downloads", lambda: Watcher(downloads_folder(), download, on_download))
 
     def import_folders(self):
-        for source, key in (("Screenshot", "screenshots"), ("Downloads", "downloads")):
-            w = self.watchers.get(key)
-            for p, t in (w.existing() if w else []):
+        found = [(source, p, t) for source, key in (("Screenshot", "screenshots"), ("Downloads", "downloads"))
+                 if key in self.watchers for p, t in self.watchers[key].existing()]
+        with self.db.together():
+            for source, p, t in found:
                 self.db.insert_if_missing("file", p, source, "f:" + sha(p), t)
         self.push_peek()
 
@@ -414,7 +460,8 @@ class App(Gtk.Application):
         if c.remote:
             self.engine.get(c.hash)
             return
-        ok = board.write(self.shell, c)
+        c = self.db.whole(c)
+        ok = c and board.write(self.shell, c)
         self.hide_panel()
         if not ok:
             Gdk.Display.get_default().beep()
@@ -486,13 +533,15 @@ class App(Gtk.Application):
         self.listbox.add_css_class("clips")
         self.listbox.connect("row-activated", lambda _l, row: self.pick(row.clip, True))
         self.listbox.connect("row-selected", lambda _l, row: setattr(self, "selection", row.clip.id if row else None))
-        self.rows = []
+        self.rows, self.spare = [], []
+        self.hidden_count = 0
         column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         column.append(self.listbox)
         self.locked = self.locked_row()
         column.append(self.locked)
         scroll = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER, child=column)
         self.scroll = scroll
+        scroll.get_vadjustment().connect("value-changed", lambda _a: self.scrolled())
         self.empty = Gtk.Label(label="Copy anything — it lands here", vexpand=True)
         self.empty.add_css_class("sub")
         self.preview = Gtk.ScrolledWindow(visible=False)
@@ -529,35 +578,61 @@ class App(Gtk.Application):
     def set_query(self, q):
         if q != self.query:
             self.query = q
-            self.reload()
+            self.reload(fresh=True)
 
     def set_filter(self, tag):
         if tag != self.filter:
             self.filter = tag
-            self.reload()
+            self.reload(fresh=True)
 
-    def reload(self):
+    def reload(self, fresh=False):
+        """Fills the list again. `fresh` is for another search or filter, which starts from the top."""
         kind = self.filter if self.filter in ("text", "image", "file") else None
         source = {"shots": "Screenshot", "downloads": "Downloads"}.get(self.filter)
         since = pro.since_hours()
-        self.clips = self.db.clips(kind=kind, source=source, query=self.query or None, since_hours=since)
-        hidden = self.db.count_older(since, kind=kind, source=source, query=self.query or None) if since else 0
-        self.locked_label.set_label(("1 older item" if hidden == 1 else f"{hidden} older items") + " — Pro shows your whole week")
-        self.locked.set_visible(hidden > 0)
+        self.clips = self.db.listed(kind=kind, source=source, query=self.query or None, since_hours=since)
+        self.hidden_count = self.db.count_older(since, kind=kind, source=source, query=self.query or None) if since else 0
+        self.locked_label.set_label(("1 older item" if self.hidden_count == 1 else f"{self.hidden_count} older items")
+                                    + " — Pro shows your whole week")
         self.devices = self.db.device_names() if any(c.origin for c in self.clips) else {}
-        self.listbox.remove_all()
+        keep = next((i for i, c in enumerate(self.clips) if c.id == self.selection), 0)
+        count = max(PAGE, keep + 1, 0 if fresh else len(self.rows))
+        self.spare = self.rows + self.spare
         self.rows = []
-        for i, c in enumerate(self.clips[:300]):
-            row = ClipRow(self, c, i)
-            self.rows.append(row)
-            self.listbox.append(row)
+        self.show_rows(count)
+        for row in self.spare:
+            row.set_visible(False)
+        if fresh:
+            self.scroll.get_vadjustment().set_value(0)
         self.empty.set_visible(not self.clips)
         self.empty.set_label("Copy anything — it lands here" if not self.query else "No matches")
-        keep = next((r for r in self.rows if r.clip.id == self.selection), self.rows[0] if self.rows else None)
-        if keep:
-            self.listbox.select_row(keep)
+        kept = self.selection
+        if self.rows:
+            self.listbox.select_row(self.rows[keep])
+            kept = self.clips[keep].id  # That row may have been selected already, for the clip it showed before.
+        else:
+            self.listbox.unselect_all()
+        self.selection = kept
         if self.previewing:
             self.show_preview()
+
+    def show_rows(self, count):
+        """Makes rows up to `count`, using ones made before: GTK never frees a row that has a menu or can be dragged."""
+        for i in range(len(self.rows), min(count, len(self.clips))):
+            if self.spare:
+                row = self.spare.pop(0)
+            else:
+                row = ClipRow(self)
+                self.listbox.append(row)
+            row.show_clip(self.clips[i], i)
+            row.set_visible(True)
+            self.rows.append(row)
+        self.locked.set_visible(self.hidden_count > 0 and len(self.rows) == len(self.clips))
+
+    def scrolled(self):
+        a = self.scroll.get_vadjustment()
+        if len(self.rows) < len(self.clips) and a.get_value() + 3 * a.get_page_size() > a.get_upper():
+            self.show_rows(len(self.rows) + PAGE)
 
     def selected(self):
         row = self.listbox.get_selected_row()
@@ -568,6 +643,7 @@ class App(Gtk.Application):
             return
         row = self.listbox.get_selected_row()
         i = self.rows.index(row) if row in self.rows else 0
+        self.show_rows(i + d + 10)
         target = self.rows[min(max(i + d, 0), len(self.rows) - 1)]
         self.listbox.select_row(target)
         target.grab_focus()
@@ -581,7 +657,7 @@ class App(Gtk.Application):
 
     def delete(self, c):
         i = next((n for n, r in enumerate(self.rows) if r.clip.id == c.id), 0)
-        self.db.delete(id=c.id)
+        self.db.delete(hash=c.hash)
         self.selection = self.clips[i + 1].id if i + 1 < len(self.clips) else (self.clips[i - 1].id if i > 0 else None)
         self.reload()
         self.push_peek()
@@ -597,6 +673,7 @@ class App(Gtk.Application):
             pic.set_margin_bottom(12)
             child = pic
         else:
+            c = self.db.whole(c) or c
             shown = c.text[:100_000] if c.kind == "text" else "\n".join(c.paths) or c.text
             if c.kind == "text" and len(shown) < len(c.text):
                 shown += "\n\n… the rest is too long to preview, but it pastes in full"
@@ -1300,27 +1377,35 @@ class App(Gtk.Application):
 
 
 class ClipRow(Gtk.ListBoxRow):
-    def __init__(self, app, clip, index):
+    """A row of the list, for one clip after another."""
+    SIZE = 22
+
+    def __init__(self, app):
         super().__init__()
-        self.app, self.clip = app, clip
+        self.app, self.clip = app, None
         box = Gtk.Box(spacing=10)
-        box.append(self.tile())
-        title = Gtk.Label(label=app.title_of(clip) or " ", xalign=0, hexpand=True,
-                          ellipsize=Pango.EllipsizeMode.END, max_width_chars=40)
-        title.add_css_class("title")
-        box.append(title)
+        self.picture = Gtk.Picture(content_fit=Gtk.ContentFit.COVER, overflow=Gtk.Overflow.HIDDEN)
+        self.picture.set_size_request(self.SIZE, self.SIZE)
+        self.picture.add_css_class("tile")
+        box.append(self.picture)
+        self.icon = Gtk.Image(pixel_size=15, hexpand=True)
+        self.frame = Gtk.Box(hexpand=False, valign=Gtk.Align.CENTER, width_request=self.SIZE, height_request=self.SIZE)
+        self.frame.append(self.icon)
+        self.frame.add_css_class("tile")
+        box.append(self.frame)
+        self.title = Gtk.Label(xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END, max_width_chars=40)
+        self.title.add_css_class("title")
+        box.append(self.title)
         self.sub = Gtk.Label(xalign=1, ellipsize=Pango.EllipsizeMode.END, max_width_chars=12)
         self.sub.add_css_class("sub")
         box.append(self.sub)
-        box.append(Gtk.Label(label=ago(clip.created), css_classes=["dim"]))
+        self.when = Gtk.Label(css_classes=["dim"])
+        box.append(self.when)
         self.side = Gtk.Box(spacing=6, valign=Gtk.Align.CENTER)
         box.append(self.side)
-        if index < 9:
-            hint = Gtk.Label(label=f"Ctrl {index + 1}")
-            hint.add_css_class("dim")
-            box.append(hint)
+        self.hint = Gtk.Label(css_classes=["dim"])
+        box.append(self.hint)
         self.set_child(box)
-        self.update_transfer(app.transfers.get(clip.hash))
 
         menu = Gtk.GestureClick(button=Gdk.BUTTON_SECONDARY)
         menu.connect("pressed", lambda *_: self.open_menu())
@@ -1329,31 +1414,37 @@ class ClipRow(Gtk.ListBoxRow):
         drag.connect("prepare", self.drag_content)
         self.add_controller(drag)
 
-    def tile(self):
-        c = self.clip
-        size = 22
-        if c.image_path and not c.remote and os.path.exists(c.image_path):
-            tex = thumb(c.image_path, 72)
-            if tex:
-                pic = Gtk.Picture.new_for_paintable(tex)
-                pic.set_content_fit(Gtk.ContentFit.COVER)
-                pic.set_size_request(size, size)
-                pic.add_css_class("tile")
-                pic.set_overflow(Gtk.Overflow.HIDDEN)
-                return pic
+    def show_clip(self, clip, index):
+        self.clip = clip
+        self.title.set_label(self.app.title_of(clip) or " ")
+        self.when.set_label(ago(clip.created))
+        self.hint.set_label(f"Ctrl {index + 1}")
+        self.hint.set_visible(index < 9)
+        self.show_tile()
+        self.update_transfer(self.app.transfers.get(clip.hash))
+
+    def show_tile(self):
+        c, path = self.clip, self.clip.image_path
+        if path and not c.remote and os.path.exists(path):
+            def ready(texture):
+                if texture and self.clip.hash == c.hash:
+                    self.show_picture(texture)
+            texture = thumb(path, 72, ready)
+            if texture:
+                self.show_picture(texture)
+                return
         if c.kind == "file":
             ctype, _ = Gio.content_type_guess(c.paths[0] if c.paths else c.text, None)
-            img = Gtk.Image.new_from_gicon(Gio.content_type_get_icon(ctype))
-        elif is_url(c.text):
-            img = Gtk.Image.new_from_icon_name("web-browser-symbolic")
+            self.icon.set_from_gicon(Gio.content_type_get_icon(ctype))
         else:
-            img = Gtk.Image.new_from_icon_name("text-x-generic-symbolic")
-        img.set_pixel_size(15)
-        frame = Gtk.Box(hexpand=False, valign=Gtk.Align.CENTER, width_request=size, height_request=size)
-        img.set_hexpand(True)
-        frame.append(img)
-        frame.add_css_class("tile")
-        return frame
+            self.icon.set_from_icon_name("web-browser-symbolic" if is_url(c.text) else "text-x-generic-symbolic")
+        self.picture.set_visible(False)
+        self.frame.set_visible(True)
+
+    def show_picture(self, texture):
+        self.picture.set_paintable(texture)
+        self.picture.set_visible(True)
+        self.frame.set_visible(False)
 
     def update_transfer(self, t):
         while self.side.get_first_child():
@@ -1380,7 +1471,7 @@ class ClipRow(Gtk.ListBoxRow):
         if paths and not c.remote:
             files = [Gio.File.new_for_path(p) for p in paths if os.path.exists(p)]
             return Gdk.ContentProvider.new_for_value(Gdk.FileList.new_from_list(files)) if files else None
-        return Gdk.ContentProvider.new_for_value(c.text)
+        return Gdk.ContentProvider.new_for_value((self.app.db.whole(c) or c).text)
 
     def open_menu(self):
         c, app = self.clip, self.app

@@ -324,18 +324,23 @@ class DirectControl:
         except BaseException:
             self.listener.close()
             raise
+        self.waker = direct.Waker()
         self.closed = threading.Event()
         self.thread = threading.Thread(target=self._accept, daemon=True, name="clipbubble-direct-control")
         self.thread.start()
 
     def close(self):
         self.closed.set()
-        self.listener.close()
+        self.waker.wake()
         self.thread.join()
+        self.waker.close()
+        self.listener.close()
         Path(self.path).unlink(missing_ok=True)
 
     def _accept(self):
         while not self.closed.is_set():
+            if not self.waker.wait(self.listener):
+                continue
             try:
                 conn, _ = self.listener.accept()
             except socket.timeout:

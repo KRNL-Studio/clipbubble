@@ -3,8 +3,8 @@
 Engine state is touched only on the engine thread, which runs posted callables in order, like the Mac's serial
 queue. Each session has a reader thread and a writer thread; writes put control frames ahead of file chunks."""
 import collections
-import dataclasses
 import filecmp
+import itertools
 import os
 import queue
 import re
@@ -15,11 +15,12 @@ import threading
 import time
 from pathlib import Path
 
-from . import direct, peers, store, sync
+from . import direct, filecache, peers, store, sync
 from .store import DB, DIR, IMAGES, sha
 from .sync import CHUNK, Entry, Hello, Stamp, Blob
 
 VERSION = "2.3.0"
+OWED_AHEAD = 4 << 20  # bytes of a first sync kept ready for the link
 
 
 def log(line):
@@ -33,9 +34,7 @@ def log(line):
         pass
 
 
-def downloads_dir():
-    if os.environ.get("CLIPBUBBLE_DOWNLOADS"):
-        return Path(os.environ["CLIPBUBBLE_DOWNLOADS"])
+def _ask_downloads_dir(_path=None):
     try:
         out = subprocess.run(["xdg-user-dir", "DOWNLOAD"], capture_output=True, text=True, timeout=2).stdout.strip()
         if out and out != str(Path.home()):
@@ -43,6 +42,16 @@ def downloads_dir():
     except (OSError, subprocess.SubprocessError):
         pass
     return Path.home() / "Downloads"
+
+
+# Every received file asks, so xdg-user-dir runs again only once the settings it reads have changed.
+_downloads = filecache.Cached(_ask_downloads_dir)
+
+
+def downloads_dir():
+    if os.environ.get("CLIPBUBBLE_DOWNLOADS"):
+        return Path(os.environ["CLIPBUBBLE_DOWNLOADS"])
+    return _downloads.get(Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "user-dirs.dirs")
 
 
 def received_folder(device):
@@ -136,17 +145,14 @@ class Engine:
         self.wanted = set()
         self.ticking = False
         self.last_transfers = {}
+        self.held = None
         self.thread = threading.Thread(target=self._run, name="clipbubble-sync", daemon=True)
         self.thread.start()
 
     def _run(self):
-        self.db = DB()
+        self.db = DB(timeout=30)  # Nobody watches this thread, and an item it can't write is lost until the next link.
         while True:
-            fn = self.q.get()
-            try:
-                fn()
-            except Exception as e:  # one bad frame or file must not stop sync
-                log(f"error: {e!r}")
+            self._safely(self.q.get())
 
     def post(self, fn):
         self.q.put(fn)
@@ -174,6 +180,7 @@ class Engine:
 
     def start(self):
         from . import pro
+        store.trace_soon(10)
         def update_links():
             self.post(lambda: self.set_single_peer(not pro.is_pro()))
         pro.shared().on_change.append(update_links)
@@ -185,14 +192,14 @@ class Engine:
 
     def _watch_other_writers(self):
         """Agents (clipbubble --mcp) write history from their own process. SQLite's data_version moves when another
-        connection commits, so a once-a-second check costs nothing while nothing changes. The same check notices
-        hosts added from a terminal."""
-        version, known = None, {}
-        hosts = None
+        connection commits, so looking costs next to nothing. The same look notices hosts added from a terminal and a
+        license entered there. It happens when a file changes, so an idle app isn't woken for it."""
+        from . import pro
+        version = hosts = None
+        looked = checked_all = time.time()
 
         def check():
-            nonlocal version, known, hosts
-            from . import pro
+            nonlocal version, hosts, looked, checked_all
             pro.shared().reload()
             # clipbubble --link (another process) adds a host: start linking without a restart.
             now_hosts = (store.Prefs.get("sync.paused", False), store.Prefs.get("sync.hosts", []),
@@ -201,18 +208,44 @@ class Engine:
                 hosts = now_hosts
                 self.reconcile_links()
             v = self.db.c.execute("PRAGMA data_version").fetchone()[0]
-            if v != version:
-                now = {st.hash: st for st in self.db.stamps()}
-                if version is not None and self.sessions:
-                    self.broadcast([h for h, st in now.items() if known.get(h) != st])
-                version, known = v, now
+            if v == version:
+                return
+            first, version = version is None, v
+            # What another process copies or deletes carries the time it did, so only the last moments need a look.
+            # The whole history gets one too, at most every ten minutes, for anything written with an older time.
+            now = time.time()
+            since, looked = min(looked, now) - 60, now
+            if not 0 <= now - checked_all < 600:
+                since, checked_all = 0, now
+            if not first and any(s.summarized for s in self.sessions):
+                self.catch_up(self.db.stamps(since=since))
+
+        try:
+            pro.shared().path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        except OSError:
+            pass
+        changes = filecache.Changes([DIR, pro.shared().path.parent])
 
         def tick():
+            busy = 5
             while True:
                 self.post(check)
-                time.sleep(1)
+                if busy:
+                    # A commit shows a moment after the file changes, so keep looking for a few seconds.
+                    time.sleep(1)
+                    busy = 5 if changes.seen() else busy - 1
+                else:
+                    busy = 5 if changes.wait(60) else 0
 
         threading.Thread(target=tick, daemon=True, name="clipbubble-watch").start()
+
+    def catch_up(self, stamps):
+        """Sends every linked device what it doesn't have yet out of these."""
+        for s in self.sessions:
+            if s.summarized:
+                for st in stamps:
+                    if st.beats(s.known.get(st.hash)):
+                        self.send(st, s)
 
     def reconcile_links(self):
         paused = store.Prefs.get("sync.paused", False)
@@ -364,6 +397,10 @@ class Engine:
             self.sessions.remove(s)
         if s.link:
             s.link.session_ended(s)
+        elif s.direct_peer:
+            link = self.links.get(s.direct_peer.alias)
+            if link:
+                link.caller_left()
         self.publish_status()
 
     def _hook(self):
@@ -373,7 +410,7 @@ class Engine:
 
     def broadcast(self, hashes):
         ready = [s for s in self.sessions if s.summarized]
-        for h in set(hashes):
+        for h in set(hashes) if ready else ():
             st = self.db.stamp(h)
             if st is None:
                 continue
@@ -381,10 +418,20 @@ class Engine:
                 if st.beats(s.known.get(h)):
                     self.send(st, s)
 
-    def send(self, st, s):
+    def send_owed(self, s):
+        """What a device is missing when it links can be the whole week, so it goes a few MB at a time as the link
+        takes it, not all into memory at once. A copy made meanwhile doesn't wait behind it."""
+        while s.owed and not s.closed and s.waiting < OWED_AHEAD:
+            st = s.owed.popleft()
+            if st.beats(s.known.get(st.hash)):
+                self.send(st, s, more=True)
+        s.flush()
+
+    def send(self, st, s, more=False):
+        """`more` is for one of many: the link may wait for others to go out with it, until `flush`."""
         if st.deleted:
             s.known[st.hash] = st
-            s.send((sync.TOMBSTONE, st))
+            s.send((sync.TOMBSTONE, st), more)
             return
         c = self.db.clip(hash=st.hash)
         if c is None or not self.db.allowed(c.kind, c.source):
@@ -397,7 +444,7 @@ class Engine:
             s.fetchable.add(st.hash)
         if not c.origin and time.time() - c.created < 10:
             self.sent_at[st.hash] = time.time()
-        s.send((sync.PUT, e))
+        s.send((sync.PUT, e), more)
 
     def entry(self, c):
         origin = c.origin or self.device
@@ -424,6 +471,48 @@ class Engine:
         return [p for p in c.paths if os.path.isabs(p) and os.path.isfile(p)]
 
     # Frames
+
+    def handle_all(self, frames, s):
+        """Frames that came in together. A run of items goes into history as one write, and is news once."""
+        for items, run in itertools.groupby(frames, lambda f: f[0] in (sync.PUT, sync.TOMBSTONE)):
+            run = list(run)
+            if not items or len(run) == 1:
+                self._handle_each(run, s)
+                continue
+            self.held = held = []
+
+            def write():
+                with self.db.together():
+                    self._handle_each(run, s)
+            self._safely(write)
+            self.held = None
+            if self.on_received in held:
+                self._safely(self.on_received)
+            for fn in held:
+                if fn is not self.on_received:
+                    self._safely(fn)
+
+    def _handle_each(self, frames, s):
+        for f in frames:
+            if s.closed:
+                return
+            self._safely(lambda: self.handle(f, s))
+
+    @staticmethod
+    def _safely(fn):
+        """One bad frame or file must not stop sync, nor the frames that came in with it: the peer won't send them again."""
+        try:
+            fn()
+        except Exception as e:
+            log(f"error: {e!r}")
+
+    def _tell(self, fn):
+        """Calls it now, or once the run of items being written is in: the panel and the clipboard are slow, and read
+        history through connections of their own."""
+        if self.held is None:
+            fn()
+        else:
+            self.held.append(fn)
 
     def handle(self, frame, s):
         code, p = frame
@@ -465,6 +554,8 @@ class Engine:
                         s.send((sync.DEVICE, tuple(d)))
             if s.link:
                 s.link.hello_received(p)
+            elif s.direct_peer and s.direct_peer.alias in self.links:
+                self.links[s.direct_peer.alias].redial()  # It called first. The link shows that and stops dialling.
             log(f"linked with {p.name} ({p.os} {p.version})")
             self.publish_status()
         elif code == sync.SUMMARY:
@@ -476,9 +567,9 @@ class Engine:
                     s.known[st.hash] = st
             s.summarized = True
             mine = sync.reconcile(self.db.stamps(), p)
-            for st in sorted(mine, key=lambda x: x.time):
-                self.send(st, s)
-            log(f"reconciled with {s.peer.name}: sent {len(mine)} of {len(p)} known there")
+            s.owed.extend(sorted(mine, key=lambda x: x.time))
+            self.send_owed(s)
+            log(f"reconciled with {s.peer.name}: sending {len(mine)}, {len(p)} known there")
         elif code == sync.PUT:
             self.received(p, s)
         elif code == sync.TOMBSTONE:
@@ -487,10 +578,11 @@ class Engine:
                 return
             if p.beats(s.known.get(p.hash)):
                 s.known[p.hash] = p
-            if sync.merge(self.db.stamp(p.hash), self.db.exists(p.hash), p) == "delete":
+            stamp, has_row, _ = self.db.look_up(p.hash)
+            if sync.merge(stamp, has_row, p) == "delete":
                 s.cancel_download(p.hash)
                 self.db.tombstone(p)
-                self.on_received()
+                self._tell(self.on_received)
         elif code == sync.FETCH:
             h, index, offset = p
             c = self.db.clip(hash=h)
@@ -541,46 +633,46 @@ class Engine:
         now = time.time()
         if e.time < now - store.RETENTION:
             return
-        has_row = self.db.exists(e.hash)
-        newest = self.db.clips(limit=1)
-        fresh = now - (e.time - s.offset) < 10 and e.time > (newest[0].created if newest else 0)
-        action = sync.merge(self.db.stamp(e.hash), has_row, st)
+        stamp, has_row, waiting = self.db.look_up(e.hash)
+        newest = self.db.newest()
+        fresh = now - (e.time - s.offset) < 10 and e.time > (newest[2] if newest else 0)
+        action = sync.merge(stamp, has_row, st)
         new = False
         if action == "delete":
             return
         if action == "ignore":
-            row = self.db.clip(hash=e.hash)
-            if not (row and row.remote):
+            if not waiting:
                 return
         elif action == "bump":
             self.db.bump(e.hash, e.time)
             new = True
-            c = self.db.clip(hash=e.hash)
-            if fresh and c and not c.remote:
-                self.apply_now(c, s)
+            if fresh and not waiting:
+                self._tell(lambda: self.apply_now(e.hash, s))
         else:
             if not self.db.allowed(e.kind, e.source):
                 return
             if e.kind == "file":
-                e = dataclasses.replace(e, text="\n".join(safe_file_name(n) for n in e.text.split("\n") if n))
+                e = e._replace(text="\n".join(safe_file_name(n) for n in e.text.split("\n") if n))
             self.db.insert(e, "" if e.origin == self.device else e.origin)
+            waiting = bool(e.blobs)
             new = True
             if e.kind == "text" and fresh:
-                self.apply_now(self.db.clip(hash=e.hash), s)
+                self._tell(lambda: self.apply_now(e.hash, s))
         # Still missing its bytes, whether new here or left over from a link that dropped mid-download.
-        c = self.db.clip(hash=e.hash)
-        if e.blobs and c and c.remote:
+        if e.blobs and waiting:
             s.offered[e.hash] = e
             if e.size <= sync.AUTO_FETCH_LIMIT or e.hash in self.wanted:
                 s.download(self.make_download(e, s, fresh))
                 self.watch_transfers()
-        self.on_received()
+        self._tell(self.on_received)
         if new:
-            self.on_new()
+            self._tell(self.on_new)
 
-    def apply_now(self, c, s):
-        self.apply(c)
-        s.send((sync.APPLIED, c.hash))
+    def apply_now(self, h, s):
+        c = self.db.clip(hash=h)
+        if c:
+            self.apply(c)
+            s.send((sync.APPLIED, h))
 
     def finished(self, d, s):
         self.wanted.discard(d.hash)
@@ -589,9 +681,9 @@ class Engine:
             self.db.received(d.hash, file=d.paths[0])
         else:
             self.db.received(d.hash, text="\n".join(d.paths))
-        newest = self.db.clips(limit=1)
-        if d.apply and not d.bounced and newest and newest[0].hash == d.hash:
-            self.apply_now(newest[0], s)
+        newest = self.db.newest()
+        if d.apply and not d.bounced and newest and newest[0] == d.hash:
+            self.apply_now(d.hash, s)
         self.on_received()
 
     def serve_stdio(self):
@@ -749,9 +841,9 @@ class DirectLink(HostLink):
         incoming = next((s for s in self.engine.sessions if s.direct_peer and s.peer
                          and s.direct_peer.id == peer.id), None)
         if incoming:
-            self._set(("live", incoming.peer.name))
+            # It called first, so there's nothing to do until it leaves (`caller_left`).
             self.backoff = 1.0
-            self._retry()
+            self._set(("live", incoming.peer.name))
             return
         self.dialing = True
         self._set(("connecting", ""))
@@ -759,7 +851,13 @@ class DirectLink(HostLink):
         def dial():
             stream, state = None, None
             try:
-                nearby = self.engine.discovery.find(peer.id) if self.engine.discovery else None
+                nearby = None
+                if self.engine.discovery:
+                    self.engine.discovery.look()
+                    nearby = self.engine.discovery.find(peer.id)
+                    if not nearby and self.backoff > 1:
+                        time.sleep(1)  # Its known addresses didn't work, so give it a moment to answer with new ones.
+                        nearby = self.engine.discovery.find(peer.id)
                 stream = direct.DirectTunnel.connect(self.engine.direct_server.identity, peer, nearby)
             except direct.HostKeyChanged:
                 state = ("host-key-changed", "")
@@ -783,6 +881,13 @@ class DirectLink(HostLink):
             self.engine.begin(self.session)
         else:
             self._set(state)
+            self._retry()
+
+    def caller_left(self):
+        if not self.stopped and not self.dialing and not self.session:
+            if self.timer:
+                self.timer.cancel()
+            self.backoff = 1.0
             self._retry()
 
     def session_ended(self, s):
@@ -811,6 +916,9 @@ class Session:
         # Items sent to the peer with bytes on this link: the only ones it may fetch. `known` won't do, since the
         # peer's summary fills it.
         self.fetchable = set()
+        # Stamps from the first reconcile still to be sent, and how many bytes of frames wait for the writer.
+        self.owed = collections.deque()
+        self.waiting = 0
         self.reader = sync.FrameReader()
         self.downloads = {}
         self.pending = collections.deque()
@@ -847,15 +955,18 @@ class Session:
             log(f"dropped {self.peer.name if self.peer else 'peer'}: malformed frame")
             self.close()
             return
-        for f in frames:
-            if self.closed:
-                return
-            self.engine.handle(f, self)
+        self.engine.handle_all(frames, self)
 
-    def send(self, frame):
+    def send(self, frame, more=False):
         data = sync.encode(frame)
         with self.cv:
             self.control.append(data)
+            self.waiting += len(data)
+            if not more or self.waiting >= sync.CHUNK_SIZE:
+                self.cv.notify()
+
+    def flush(self):
+        with self.cv:
             self.cv.notify()
 
     def _next(self):
@@ -864,7 +975,15 @@ class Session:
                 if self.closed:
                     return None
                 if self.control:
-                    return self.control.popleft()
+                    # Small frames go out together: waking up and writing for each is most of the work in a long history.
+                    out, size = [], 0
+                    while self.control and size < sync.CHUNK_SIZE:
+                        out.append(self.control.popleft())
+                        size += len(out[-1])
+                    before, self.waiting = self.waiting, self.waiting - size
+                    if self.owed and before >= OWED_AHEAD // 2 > self.waiting:
+                        self.engine.post(lambda: self.engine.send_owed(self))
+                    return b"".join(out)
                 if self.uploads:
                     u = self.uploads[0]
                     frame = u.next_chunk()
@@ -985,6 +1104,7 @@ class Session:
             for u in self.uploads:
                 u.f.close()
             self.uploads.clear()
+            self.owed.clear()
             self.cv.notify_all()
         # Partial files stay, so the next link resumes them from where this one stopped.
         for d in self.downloads.values():
@@ -1086,12 +1206,12 @@ class Download:
 
     def _place(self):
         if self.kind == "image":
-            data = self.temp.read_bytes()
+            got = sha(self.temp.read_bytes())
             want = self.shas[self.index] if self.index < len(self.shas) else ""
-            if want and sha(data) != want:
+            if want and got != want:
                 self.temp.unlink(missing_ok=True)
                 return None
-            dest = IMAGES / (sha(data) + ".png")
+            dest = IMAGES / (got + ".png")
             os.replace(self.temp, dest)
             return str(dest)
         folder = received_folder(self.source)

@@ -40,13 +40,34 @@ struct Ink: Codable, Equatable {
     }
 }
 
+/// What the editor needs from a screenshot, worked out off the main thread while its window opens. Decoding a big one
+/// takes a while. Asking for it early waits.
+final class PolishPicture {
+    private let queue = DispatchQueue(label: "polish.picture", qos: .userInteractive)
+    private var made: (preview: CGImage, colors: ColorSet)?
+
+    init(_ image: CGImage, ready: @escaping () -> Void) {
+        queue.async { [self] in
+            let preview = PolishRenderer.thumbnail(image, maxSide: 2400)
+            made = (preview, ColorSet(picture: preview))
+            DispatchQueue.main.async(execute: ready)
+        }
+    }
+
+    /// A smaller copy for crop mode and quick thumbnails.
+    var preview: CGImage { queue.sync { made!.preview } }
+    /// The screenshot's own colors, for backgrounds that match it.
+    var colors: ColorSet { queue.sync { made!.colors } }
+}
+
 @Observable
 final class PolishModel {
     let source: CGImage
-    /// A smaller copy for crop mode and quick thumbnails.
-    let preview: CGImage
-    /// The screenshot's own colors, for backgrounds that match it.
-    let pictureColors: ColorSet
+    @ObservationIgnored private(set) var picture: PolishPicture!
+    /// Until then, nothing that needs the picture is drawn.
+    private(set) var pictureReady = false { didSet { changedOnCanvas() } }
+    var preview: CGImage { picture.preview }
+    var pictureColors: ColorSet { picture.colors }
     let name: String
 
     /// The draft. Dragging a mark around tells the canvas and nothing else: no control shows where a mark is.
@@ -157,11 +178,10 @@ final class PolishModel {
     init(url: URL, image: CGImage) {
         source = image
         name = url.deletingPathExtension().lastPathComponent
-        preview = PolishRenderer.thumbnail(image, maxSide: 2400)
-        pictureColors = ColorSet(picture: preview)
         let d = PolishDoc(source: url, size: CGSize(width: image.width, height: image.height))
         draft = d
         cropDraft = d.crop
+        picture = PolishPicture(image) { [weak self] in self?.pictureReady = true }
         makeThumbs()
     }
 
@@ -444,9 +464,9 @@ final class PolishModel {
         thumbnailWork?.cancel()
         let request = UUID()
         thumbnailRequest = request
-        let doc = self.doc, src = preview, list = presets, colors = pictureColors
-        let kx = CGFloat(src.width) / CGFloat(source.width), ky = CGFloat(src.height) / CGFloat(source.height)
-        let work = DispatchWorkItem { [weak self] in
+        let work = DispatchWorkItem { [weak self, doc, source, picture = picture!, list = presets] in
+            let src = picture.preview, colors = picture.colors
+            let kx = CGFloat(src.width) / CGFloat(source.width), ky = CGFloat(src.height) / CGFloat(source.height)
             var d = doc
             let transform = CGAffineTransform(scaleX: kx, y: ky)
             d.crop = doc.crop.applying(transform).integral
@@ -1542,7 +1562,7 @@ private struct BackgroundPicker: View {
         switch ground {
         case .scene:
             LazyVGrid(columns: Array(repeating: GridItem(.fixed(34), spacing: 6.4), count: 6), spacing: 6) {
-                tint(.picture, "Colors from this screenshot", model.pictureColors.colors)
+                tint(.picture, "Colors from this screenshot", model.pictureReady ? model.pictureColors.colors : [.white, .white])
                     .overlay(Image(systemName: "photo").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(.white)
                         .shadow(color: .black.opacity(0.5), radius: 1.5).allowsHitTesting(false))
                 ForEach(ColorSet.all, id: \.name) { set in tint(.set(set.name), set.name, set.colors) }
@@ -1594,7 +1614,7 @@ private struct BackgroundPicker: View {
 
     @ViewBuilder private func painting(_ kind: Backdrop.Kind, _ tint: Backdrop.Tint) -> some View {
         let seed = if case .scene(let scene) = background, scene.kind == kind { scene.seed } else { 0 }
-        if let image = Backdrop(kind, tint, seed: seed).tile(picture: model.pictureColors, size: CGSize(width: 106, height: 76)) {
+        if model.pictureReady, let image = Backdrop(kind, tint, seed: seed).tile(picture: model.pictureColors, size: CGSize(width: 106, height: 76)) {
             Image(decorative: image, scale: 2)
         } else { Color.clear }
     }

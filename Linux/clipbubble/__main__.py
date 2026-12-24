@@ -272,10 +272,10 @@ def main():
         run_nearby(rest[0] if rest else None)
     elif "--unlink-direct" in args:
         from . import direct, peers
-        rest = args[args.index("--unlink-direct") + 1:]
-        if len(rest) != 1 or not direct._device_id(rest[0].removeprefix("direct:")):
+        rest = [r.replace("direct:", "", 1) for r in args[args.index("--unlink-direct") + 1:]]
+        if len(rest) != 1 or not direct._device_id(rest[0]):
             raise ValueError("Usage: clipbubble --unlink-direct DEVICE_ID")
-        peers.remove("direct:" + rest[0].removeprefix("direct:"))
+        peers.remove("direct:" + rest[0])
     elif "--link" in args:
         run_link(args)
     elif "--status" in args:

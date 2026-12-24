@@ -2,7 +2,7 @@ import SwiftUI
 
 /// Manual tools are always at the top. Optional automatic scanning never runs on entry.
 struct RedactionPane: View {
-    @ObservedObject var model: PolishModel
+    @Bindable var model: PolishModel
     @AppStorage(ClipAppearance.key) private var look = ClipAppearance.mixed
     @State private var expanded = false
 

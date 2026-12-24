@@ -304,6 +304,12 @@ struct PolishDoc: Codable, Equatable {
         self.style = style
     }
 
+    /// The same but for where the marks are and what they say.
+    func looks(like other: PolishDoc) -> Bool {
+        source == other.source && crop == other.crop && style == other.style
+            && marks.elementsEqual(other.marks) { $0.looks(like: $1) }
+    }
+
     /// The next number for a step marker.
     var nextStep: Int { (marks.filter { $0.kind == .step }.map(\.number).max() ?? 0) + 1 }
 }
@@ -480,10 +486,12 @@ enum PolishRenderer {
             ? MarkPainter.redactions(doc.marks, in: doc.crop, source: source, originalUnits: originalUnits) : []
         guard let redacted = MarkPainter.redactedCrop(cropped, source: source, bounds: bounds, redactions: masks,
                                                        reuse: reuseRedactions) else { return nil }
-        drawBackground(doc.style, cropped: redacted, picture: picture ?? ColorSet(picture: source, for: doc.style), in: ctx, L: L)
+        let cardPath = L.outline(), casts = doc.style.shadow > 0 && !doc.style.isPlain && doc.style.background != .none
+        // What casts the shadow is solid, so the background behind it is never seen. Glass lets it through.
+        let hidden = casts && L.rim == 0 ? L.card.insetBy(dx: L.radius, dy: L.radius) : .null
+        drawBackground(doc.style, cropped: redacted, picture: picture ?? ColorSet(picture: source, for: doc.style), in: ctx, L: L, hidden: hidden)
 
-        let cardPath = L.outline()
-        if doc.style.shadow > 0 && !doc.style.isPlain && doc.style.background != .none {
+        if casts {
             let s = doc.style.shadow, d = max(L.card.width, L.card.height)
             ctx.saveGState()
             if L.rim > 0 {
@@ -492,9 +500,9 @@ enum PolishRenderer {
                 ctx.addPath(L.outline(L.rim))
                 ctx.clip(using: .evenOdd)
             }
-            ctx.setShadow(offset: CGSize(width: 0, height: -d * 0.012 * s), blur: d * 0.05 * s,
-                          color: CGColor(gray: 0, alpha: 0.25 + 0.3 * s))
-            ctx.addPath(L.rim > 0 ? L.outline(L.rim) : cardPath)
+            let caster = L.rim > 0 ? L.outline(L.rim) : cardPath
+            drawShadow(of: caster, drop: d * 0.012 * s, blur: d * 0.05 * s, alpha: 0.25 + 0.3 * s, canvas: L.canvas, hidden: hidden, in: ctx)
+            ctx.addPath(caster)
             ctx.setFillColor(gray: 0, alpha: 1)
             ctx.fillPath()
             ctx.restoreGState()
@@ -599,7 +607,7 @@ enum PolishRenderer {
     /// The backgrounds that don't come from the screenshot's pixels, filling `all`. False for one that does.
     /// `quick` is for the editor while something moves: a small painting, stretched.
     @discardableResult
-    static func paintBackground(_ style: PolishStyle, picture: ColorSet?, in all: CGRect, ctx: CGContext, quick: Bool = false) -> Bool {
+    static func paintBackground(_ style: PolishStyle, picture: ColorSet?, in all: CGRect, ctx: CGContext, quick: Bool = false, hidden: CGRect = .null) -> Bool {
         switch style.background {
         case .none: break
         case .solid(let c):
@@ -613,7 +621,8 @@ enum PolishRenderer {
         case .scene(let scene):
             let k = quick ? min(1, 560 / max(all.width, all.height)) : 1
             let set = scene.colors(picture: picture ?? ColorSet.all[5])
-            if let image = scene.image(set, size: CGSize(width: all.width * k, height: all.height * k), grain: style.grain) {
+            if let image = scene.image(set, size: CGSize(width: all.width * k, height: all.height * k), grain: style.grain,
+                                       hidden: hidden.applying(CGAffineTransform(scaleX: 1 / all.width, y: 1 / all.height))) {
                 ctx.saveGState()
                 ctx.interpolationQuality = quick ? .medium : .high
                 drawImage(image, in: all, ctx: ctx)
@@ -638,9 +647,42 @@ enum PolishRenderer {
         return true
     }
 
-    private static func drawBackground(_ style: PolishStyle, cropped: CGImage, picture: ColorSet?, in ctx: CGContext, L: PolishLayout) {
+    /// Just the shadow, without the shape that casts it. It's too soft to have any detail, so a big one is blurred small
+    /// and stretched: at full size that was the slowest part of an export.
+    private static func drawShadow(of path: CGPath, drop: CGFloat, blur: CGFloat, alpha: CGFloat, canvas: CGSize, hidden: CGRect, in ctx: CGContext) {
+        let k = min(1, 12 / blur), size = CGSize(width: (canvas.width * k).rounded(.up), height: (canvas.height * k).rounded(.up))
+        guard let small = CGContext(data: nil, width: Int(size.width), height: Int(size.height), bitsPerComponent: 8, bytesPerRow: 0,
+                                    space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return }
+        // The shape itself is drawn past the edge, and its shadow is thrown back.
+        let away = size.width * 2
+        small.setShadow(offset: CGSize(width: away, height: -drop * k), blur: blur * k, color: CGColor(gray: 0, alpha: alpha))
+        small.translateBy(x: -away, y: size.height)
+        small.scaleBy(x: k, y: -k)
+        small.addPath(path)
+        small.setFillColor(gray: 0, alpha: 1)
+        small.fillPath()
+        guard let shadow = small.makeImage() else { return }
+        ctx.saveGState()
+        exclude(hidden, from: canvas, in: ctx)
+        ctx.interpolationQuality = .low
+        drawImage(shadow, in: CGRect(x: 0, y: 0, width: size.width / k, height: size.height / k), ctx: ctx)
+        ctx.restoreGState()
+    }
+
+    /// Leaves out a part that gets covered up anyway.
+    private static func exclude(_ hidden: CGRect, from canvas: CGSize, in ctx: CGContext) {
+        guard !hidden.isEmpty else { return }
+        ctx.addRect(CGRect(origin: .zero, size: canvas))
+        ctx.addRect(hidden.insetBy(dx: 1, dy: 1).integral)
+        ctx.clip(using: .evenOdd)
+    }
+
+    private static func drawBackground(_ style: PolishStyle, cropped: CGImage, picture: ColorSet?, in ctx: CGContext, L: PolishLayout, hidden: CGRect) {
         let all = CGRect(origin: .zero, size: L.canvas)
-        if !paintBackground(style, picture: picture, in: all, ctx: ctx) {
+        ctx.saveGState()
+        defer { ctx.restoreGState() }
+        exclude(hidden, from: L.canvas, in: ctx)
+        if !paintBackground(style, picture: picture, in: all, ctx: ctx, hidden: hidden) {
             let blur = max(L.canvas.width, L.canvas.height) * 0.08 * max(0.02, style.soft)
             let img = CIImage(cgImage: cropped)
             // Fill the canvas, then blur: clamped first so the edges don't fade to clear.

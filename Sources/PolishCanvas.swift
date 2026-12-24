@@ -122,7 +122,9 @@ struct Geometry: Equatable {
 }
 
 final class PolishCanvas: NSView, NSTextViewDelegate {
-    weak var model: PolishModel?
+    weak var model: PolishModel? {
+        didSet { model?.changedOnCanvas = { [weak self] in self?.needsLayout = true } }
+    }
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
@@ -225,7 +227,13 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
 
     // MARK: Sync
 
-    /// Called whenever the model changes.
+    /// Once a frame, however many times the model changed.
+    override func layout() {
+        super.layout()
+        sync()
+    }
+
+    /// Catches up with the model.
     func sync() {
         guard let m = model else { return }
         let now = (m.doc.style, m.doc.crop, m.tool, m.zoom, m.pan)
@@ -259,6 +267,14 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
     override func viewDidEndLiveResize() {
         super.viewDidEndLiveResize()
         flushDeferredBase()
+    }
+
+    /// Everything here is 8 bits a color. Left alone, macOS would draw it all in 16 on a wide-color display.
+    override func makeBackingLayer() -> CALayer {
+        let layer = super.makeBackingLayer()
+        layer.contentsFormat = .RGBA8Uint
+        layer.drawsAsynchronously = true
+        return layer
     }
 
     override func viewDidChangeBackingProperties() {
@@ -412,9 +428,9 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
             return
         }
         wantedKey = key
-        let gen = generation, doc = m.doc, src = m.source, colors = m.pictureColors
+        let gen = generation, doc = m.doc, src = m.source, picture = m.picture!
         let work = DispatchWorkItem { [weak self] in
-            let img = PolishRenderer.render(doc, source: src, scale: key.scale, marks: false, picture: colors)
+            let img = PolishRenderer.render(doc, source: src, scale: key.scale, marks: false, picture: picture.colors)
             DispatchQueue.main.async {
                 guard let self, gen == self.generation else { return }
                 self.baseWork = nil
@@ -501,7 +517,7 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
     // MARK: Drawing
 
     override func draw(_ dirty: NSRect) {
-        guard let m = model, let g = shown, let ctx = NSGraphicsContext.current?.cgContext else { return }
+        guard let m = model, m.pictureReady, let g = shown, let ctx = NSGraphicsContext.current?.cgContext else { return }
         if m.tool == .crop { drawCrop(m, g, ctx); drawLoupe(m, g, ctx); return }
         let canvas = g.canvasRect
         if m.doc.style.background == .none { drawChecker(in: g.view(g.crop).intersection(canvas), ctx) }

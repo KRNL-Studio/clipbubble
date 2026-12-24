@@ -1020,7 +1020,7 @@ static partial class Program
             File.WriteAllText(old, "x");
             File.SetCreationTime(old, DateTime.Now.AddDays(-2));
             File.WriteAllText(Path.Combine(folder, "new.pdf"), "x");
-            Snapshots.Pump(6);   // the watcher re-checks for a missing folder every 5 s
+            Snapshots.Pump(3);   // the folder around it says so, and it's looked at a second later
             Check(seen.SequenceEqual(new[] { "new.pdf" }), "reported: " + string.Join(",", seen));
         }),
 
@@ -1166,7 +1166,7 @@ static partial class Program
             File.WriteAllText(restored, "x");
             File.SetCreationTime(restored, DateTime.Now.AddDays(-2));
             Thread.Sleep(50);
-            Snapshots.Pump(6);   // checked every 5 s
+            Snapshots.Pump(3);   // noticed at once, and looked at a second later
             File.WriteAllText(Path.Combine(folder, "new.png"), "x");
             for (var i = 0; i < 20 && seen.Count == 0; i++) Snapshots.Pump(0.5);   // the check runs off the UI thread: give a busy runner time
             Check(seen.SequenceEqual(new[] { "new.png" }), "reported: " + string.Join(",", seen)

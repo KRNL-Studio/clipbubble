@@ -74,7 +74,7 @@ final class Model: ObservableObject {
     var bubbleModeChanged: () -> Void = {}
     var openApp: (AppPage) -> Void = { _ in }
     var historyChanged: () -> Void = {}
-    @Published private(set) var matches: [String: PictureMatch] = [:]
+    @Published private(set) var matches = PictureMatches()
     var polish: (Clip) -> Void = { _ in }
     var openPolishEditor: (URL) -> Void = { _ in }
     var openRedactionEditor: (URL) -> Void = { _ in }
@@ -137,26 +137,21 @@ final class Model: ObservableObject {
         reload()
     }
 
+    /// What a filter's button looks for.
+    static func scope(_ filter: String) -> (kind: String?, source: String?) {
+        (["text", "image", "file"].contains(filter) ? filter : nil,
+         ["iphone": "iPhone", "shots": "Screenshot", "downloads": "Downloads"][filter])
+    }
+
     func reload() {
-        let kind = ["text", "image", "file"].contains(filter) ? filter : nil
-        let source = ["iphone": "iPhone", "shots": "Screenshot", "downloads": "Downloads"][filter]
+        let (kind, source) = Self.scope(filter)
         clips = db.clips(kind: kind, source: source, query: query, sinceHours: Tier.sinceHours)
-        locked = Tier.sinceHours.map { db.count(kind: kind, source: source, query: query, olderThanHours: $0) } ?? 0
-        let found = Self.matches(query, in: clips, db: db)
+        locked = Tier.sinceHours.flatMap { db.count(kind: kind, source: source, query: query, olderThanHours: $0) } ?? 0
+        let found = PictureMatches(query, in: clips, db: db)
         if matches != found { matches = found }
         if clips.contains(where: { !$0.origin.isEmpty }) { refreshDeviceNames() }
         if !clips.contains(where: { $0.id == selection }) { selection = clips.first?.id }
         Thumbs.prewarm(clips.prefix(40))
-    }
-
-    /// What a search found in pictures, by hash. One that matches by name or app needs no explaining.
-    static func matches(_ query: String, in clips: [Clip], db: DB) -> [String: PictureMatch] {
-        guard !query.isEmpty else { return [:] }
-        let pictures = clips.filter {
-            $0.imagePath != nil && !$0.text.localizedCaseInsensitiveContains(query) && !$0.source.localizedCaseInsensitiveContains(query)
-        }
-        guard !pictures.isEmpty else { return [:] }
-        return db.words(in: pictures.map(\.hash)).compactMapValues { PictureMatch($0, query: query) }
     }
 
     /// Puts the text in a picture on the clipboard, as a copy of its own.

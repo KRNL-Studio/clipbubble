@@ -149,6 +149,26 @@ enum PictureText {
     }
 }
 
+/// What a search found in pictures, by hash. Each row works out its own match, and only when it's shown.
+struct PictureMatches: Equatable {
+    private var query = ""
+    private var words: [String: String] = [:]
+    var isEmpty: Bool { words.isEmpty }
+    subscript(hash: String) -> PictureMatch? { words[hash].flatMap { PictureMatch($0, query: query) } }
+
+    init() {}
+    /// A picture that matches by name or app needs no explaining.
+    init(_ query: String, in clips: [Clip], db: DB) {
+        guard !query.isEmpty else { return }
+        self.query = query
+        words = db.words(in: clips.filter {
+            $0.imagePath != nil && !$0.text.localizedCaseInsensitiveContains(query) && !$0.source.localizedCaseInsensitiveContains(query)
+        }.map(\.hash))
+    }
+
+    mutating func add(_ more: PictureMatches) { words.merge(more.words) { $1 } }
+}
+
 /// The part of a picture's text that a search matched, for its row in the results.
 struct PictureMatch: Equatable {
     let before, hit, after: String

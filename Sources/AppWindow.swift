@@ -582,8 +582,7 @@ final class HistoryBrowser: ObservableObject {
     let model: Model
     @Published private(set) var clips: [Clip] = []
     @Published private(set) var count = 0
-    /// What the search found in pictures, by hash.
-    @Published private(set) var matches: [String: PictureMatch] = [:]
+    @Published private(set) var matches = PictureMatches()
     /// Kept items older than the free tier shows, for the row that offers Pro.
     @Published private(set) var locked = 0
     @Published var query = "" { didSet { if query != oldValue { reload(resetPages: true) } } }
@@ -609,83 +608,40 @@ final class HistoryBrowser: ObservableObject {
 
     var selected: Clip? {
         guard let selection else { return nil }
-        return clips.first { $0.id == selection } ?? matchingClips(limit: 1, id: selection)?.first
+        return clips.first { $0.id == selection } ?? page(limit: 1, id: selection)?.first
     }
 
     func reload(resetPages: Bool = false) {
         model.refreshDeviceNames()
         let limit = resetPages ? Self.pageSize : max(Self.pageSize, clips.count)
-        guard let total = matchingCount(), let rows = matchingClips(limit: limit) else { return }
+        guard let rows = page(limit: limit), let total = total(with: rows, limit: limit) else { return }
         count = total
         clips = rows
-        matches = Model.matches(query, in: rows, db: model.db)
-        locked = lockedCount() ?? 0
+        matches = PictureMatches(query, in: rows, db: model.db)
+        let (kind, source) = Model.scope(filter)
+        locked = Tier.sinceHours.flatMap { model.db.count(kind: kind, source: source, query: query, olderThanHours: $0) } ?? 0
         if selection != nil, selected == nil { selection = nil }
         Thumbs.prewarm(clips.prefix(60))
     }
 
     func loadMore(after id: Int64) {
         guard let last = clips.last, id == last.id, clips.count < count,
-              let rows = matchingClips(limit: Self.pageSize, after: last), let total = matchingCount() else { return }
+              let rows = page(limit: Self.pageSize, after: last), let total = total(with: clips + rows, limit: clips.count + Self.pageSize) else { return }
         count = total
         clips += rows
-        if !query.isEmpty { matches.merge(Model.matches(query, in: rows, db: model.db)) { $1 } }
+        matches.add(PictureMatches(query, in: rows, db: model.db))
     }
 
-    private func matchingCount() -> Int? {
-        readMatches("count(*)") { s in
-            sqlite3_step(s) == SQLITE_ROW ? Int(sqlite3_column_int64(s, 0)) : nil
-        }
+    private func page(limit: Int, after cursor: Clip? = nil, id: Int64? = nil) -> [Clip]? {
+        let (kind, source) = Model.scope(filter)
+        return model.db.page(kind: kind, source: source, query: query, sinceHours: Tier.sinceHours, after: cursor, id: id, limit: limit)
     }
 
-    private func lockedCount() -> Int? {
-        guard let hours = Tier.sinceHours else { return 0 }
-        return readMatches("count(*)", tail: " AND created < ?", bindings: [Date().timeIntervalSince1970 - hours * 3600],
-                           sinceHours: nil) { s in
-            sqlite3_step(s) == SQLITE_ROW ? Int(sqlite3_column_int64(s, 0)) : nil
-        }
-    }
-
-    private func matchingClips(limit: Int, after cursor: Clip? = nil, id: Int64? = nil) -> [Clip]? {
-        var tail = ""
-        var bindings: [Any?] = []
-        if let cursor {
-            // The ID breaks ties when several clips share a timestamp.
-            tail += " AND (created, id) < (?, ?)"
-            bindings += [cursor.created.timeIntervalSince1970, cursor.id]
-        }
-        if let id {
-            tail += " AND id = ?"
-            bindings.append(id)
-        }
-        tail += " ORDER BY created DESC, id DESC LIMIT ?"
-        bindings.append(limit)
-        return readMatches("id, kind, text, file, source, created, hash, origin, remote, 0", tail: tail, bindings: bindings) { s in
-            var clips: [Clip] = []
-            var result = sqlite3_step(s)
-            while result == SQLITE_ROW {
-                clips.append(DB.readClip(s))
-                result = sqlite3_step(s)
-            }
-            return result == SQLITE_DONE ? clips : nil
-        }
-    }
-
-    /// Apply the same filters to the count, every page and a selection outside the loaded pages.
-    private func readMatches<T>(_ columns: String, tail: String = "", bindings: [Any?] = [],
-                                sinceHours: Double? = Tier.sinceHours, read: (OpaquePointer?) -> T?) -> T? {
-        var db: OpaquePointer?
-        defer { sqlite3_close(db) }
-        guard sqlite3_open_v2(Paths.db.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else { return nil }
-        sqlite3_busy_timeout(db, 3000)
-
-        let kind = ["text", "image", "file"].contains(filter) ? filter : nil
-        let source = ["iphone": "iPhone", "shots": "Screenshot", "downloads": "Downloads"][filter]
-        let (whereClause, args) = DB.clipFilter(kind: kind, source: source, query: query, sinceHours: sinceHours)
-        let sql = "SELECT \(columns) FROM clips " + whereClause + tail
-        guard let statement = DB.prepare(db, sql, args + bindings) else { return nil }
-        defer { sqlite3_finalize(statement) }
-        return read(statement)
+    /// How many there are in all. Only worth counting when they didn't all fit.
+    private func total(with rows: [Clip], limit: Int) -> Int? {
+        guard rows.count >= limit else { return rows.count }
+        let (kind, source) = Model.scope(filter)
+        return model.db.count(kind: kind, source: source, query: query, sinceHours: Tier.sinceHours)
     }
 
     /// Returns whether the keyboard shortcut had a selected item to copy.

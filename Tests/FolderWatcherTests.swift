@@ -55,6 +55,83 @@ func folderWatcherTests() {
     folderWatcherPermissionTests()
     folderWatcherRevokedPermissionTest()
     folderWatcherDedupAndRecencyTest()
+    folderWatcherRecordingTest()
+    folderWatcherRenamedTest()
+}
+
+/// macOS writes a screenshot under a hidden name and renames it, so it can be shown without waiting.
+private func folderWatcherRenamedTest() {
+    let folder = testHome.appendingPathComponent("folder-watch-renamed", isDirectory: true)
+    try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    var delivered: [String: TimeInterval] = [:], count = 0
+    var ready = false
+    let watcher = FolderWatcher(folder: folder, maxAge: 30, include: { $0.pathExtension == "png" }, takesRenamed: true,
+                                onAccessChanged: { ready = $0 }) { url, _ in
+        delivered[url.lastPathComponent] = ProcessInfo.processInfo.systemUptime
+        count += 1
+    }
+    defer { watcher.stop() }
+    func wait(_ limit: TimeInterval, until done: () -> Bool) {
+        let deadline = Date().addingTimeInterval(limit)
+        while !done(), Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+    }
+    /// Seconds from the name appearing to the file being handed over.
+    func save(_ name: String, draft: String, born: Date? = nil) -> TimeInterval? {
+        let hidden = folder.appendingPathComponent(draft), shown = folder.appendingPathComponent(name)
+        try? Data([1]).write(to: hidden)
+        if let born { try? FileManager.default.setAttributes([.creationDate: born], ofItemAtPath: hidden.path) }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        let at = ProcessInfo.processInfo.systemUptime
+        try? FileManager.default.moveItem(at: hidden, to: shown)
+        wait(1) { delivered[name] != nil }
+        return delivered[name].map { $0 - at }
+    }
+
+    wait(3) { ready }
+    RunLoop.main.run(until: Date().addingTimeInterval(0.6))   // past the startup scans
+    let waited = save("shot.png", draft: ".shot.png")
+    check(waited.map { $0 < 0.3 } ?? false, "a finished screenshot is handed over without the settling wait")
+    // Written in place, so it may still be growing.
+    let at = ProcessInfo.processInfo.systemUptime
+    try? Data([1]).write(to: folder.appendingPathComponent("in-place.png"))
+    wait(2) { delivered["in-place.png"] != nil }
+    check(delivered["in-place.png"].map { $0 - at >= 0.38 } ?? false, "a file written under its own name waits for the folder to settle")
+    check(save("old.png", draft: ".old.png", born: Date().addingTimeInterval(-3600)) == nil, "an old screenshot renamed into view isn't new")
+    check(save("notes.txt", draft: ".notes.txt") == nil, "a renamed file still has to pass the filter")
+    check(count == 2, "the scan that follows doesn't hand a screenshot over again")
+}
+
+/// A recording is created when it starts but saved when it ends.
+private func folderWatcherRecordingTest() {
+    let folder = testHome.appendingPathComponent("folder-watch-recording", isDirectory: true)
+    let staging = testHome.appendingPathComponent("folder-watch-recording-staging", isDirectory: true)
+    for dir in [folder, staging] { try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
+    var delivered: [String] = []
+    var ready = false
+    let watcher = FolderWatcher(folder: folder, maxAge: 30, include: { FolderWatcher.recordingExts.contains($0.pathExtension) },
+                                takesRenamed: true, onAccessChanged: { ready = $0 }) { url, _ in delivered.append(url.lastPathComponent) }
+    defer { watcher.stop() }
+    let deadline = Date().addingTimeInterval(3)
+    while !ready, Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+    RunLoop.main.run(until: Date().addingTimeInterval(0.6))
+
+    /// Moves in a video that was started and last written this many seconds ago.
+    func arrive(_ name: String, started: TimeInterval, written: TimeInterval) -> Bool {
+        let file = staging.appendingPathComponent(name)
+        try? Data([1]).write(to: file)
+        try? FileManager.default.setAttributes([.creationDate: Date(timeIntervalSinceNow: -started),
+                                                .modificationDate: Date(timeIntervalSinceNow: -written)], ofItemAtPath: file.path)
+        try? FileManager.default.moveItem(at: file, to: folder.appendingPathComponent(name))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.8))
+        return delivered.contains(name)
+    }
+    check(arrive("short.mov", started: 17, written: 0), "a short recording is announced")
+    check(arrive("long.mov", started: 100, written: 0), "a recording longer than the age limit is announced")
+    check(arrive("hours.mp4", started: 3 * 3600, written: 1), "a recording that ran for hours is announced")
+    check(arrive("held.mov", started: 480, written: 173), "a recording macOS held back while its preview was open is announced")
+    check(!arrive("old.mov", started: 86400, written: 86000), "an old recording moved into the folder is not announced")
+    check(!arrive("synced.mov", started: 0, written: 86400), "an old recording downloaded again is not announced")
+    check(delivered.count == 4, "each recording is announced once")
 }
 
 private func folderWatcherRetryTest() {

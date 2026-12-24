@@ -326,6 +326,9 @@ final class Capture {
 /// Watches a folder (screenshots, Downloads) and hands each new item that passes `include` to `onNew`.
 final class FolderWatcher {
     static let tempExts: Set<String> = ["crdownload", "download", "part", "partial", "tmp", "opdownload", "icloud"]
+    static let recordingExts: Set<String> = ["mov", "mp4"]
+    /// How long after its last frame a recording can still arrive: macOS holds it back while its own preview is open.
+    static let recordingHold: TimeInterval = 600
     /// Where macOS saves screenshots (⌘⇧5 → Options → Save to), or the Desktop if that's never been set.
     static var macOSScreenshotFolder: URL {
         let raw = UserDefaults(suiteName: "com.apple.screencapture")?.string(forKey: "location") ?? "~/Desktop"
@@ -358,7 +361,9 @@ final class FolderWatcher {
     private let list: (URL) throws -> [URL]
     private let onAccessChanged: (Bool) -> Void
     private let retryDelay: TimeInterval
-    private let queue = DispatchQueue(label: "clipbubble.folder", qos: .utility)
+    private let takesRenamed: Bool
+    private var drafts: Set<UInt64> = []
+    private let queue: DispatchQueue
     private let lifecycle = NSLock()
     private var cancelled = false
     private var stopped: Bool { lifecycle.withLock { cancelled } }
@@ -372,13 +377,18 @@ final class FolderWatcher {
     private var nextRetryDelay: TimeInterval
 
     /// `maxAge` ignores files older than that (so moving old screenshots in doesn't count); nil takes everything new.
-    init(folder: URL, maxAge: TimeInterval?, include: @escaping (URL) -> Bool,
+    /// `takesRenamed` hands over a file that was written under a hidden name and then renamed, as macOS does with a
+    /// screenshot, the moment it appears: it's already whole. Anything else waits for the folder to settle.
+    init(folder: URL, maxAge: TimeInterval?, include: @escaping (URL) -> Bool, takesRenamed: Bool = false,
          retryDelay: TimeInterval = 5, openFolder: @escaping (URL) throws -> Int32 = FolderWatcher.openFolder,
          list: @escaping (URL) throws -> [URL] = FolderWatcher.listFiles,
          onAccessChanged: @escaping (Bool) -> Void = { _ in }, onNew: @escaping (URL, Date) -> Void) {
         self.folder = folder
         self.maxAge = maxAge
         self.include = include
+        self.takesRenamed = takesRenamed
+        // Someone is waiting to see their screenshot, even while the Mac is busy.
+        self.queue = DispatchQueue(label: "clipbubble.folder", qos: takesRenamed ? .userInitiated : .utility)
         self.retryDelay = retryDelay
         self.nextRetryDelay = retryDelay
         self.openFolder = openFolder
@@ -427,6 +437,7 @@ final class FolderWatcher {
                 self.schedule(after: 1) { $0.start() }
                 return
             }
+            self.takeRenamed()
             self.scheduleScan()
         }
         src.setCancelHandler { close(fd) }
@@ -439,6 +450,26 @@ final class FolderWatcher {
         } catch {
             handleFailure(error)
         }
+    }
+
+    /// Runs on every change to the folder, between a draft's last two renames, so it reads only names until there's one
+    /// to hand over. A copy still being made has the screenshot mark but not its real dates, so the mark isn't enough.
+    private func takeRenamed() {
+        guard takesRenamed, since == nil, let dir = opendir(folder.path) else { return }
+        var hidden: Set<UInt64> = [], arrived: Set<String> = []
+        while let entry = readdir(dir) {
+            let inode = UInt64(entry.pointee.d_ino)
+            if entry.pointee.d_name.0 == 46 { hidden.insert(inode); continue }  // "."
+            guard drafts.contains(inode) else { continue }
+            arrived.insert(withUnsafeBytes(of: &entry.pointee.d_name) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) })
+        }
+        closedir(dir)
+        drafts = hidden
+        guard !arrived.isEmpty, let urls = try? list(folder), !stopped else { return }
+        let fresh = urls.filter { arrived.contains($0.lastPathComponent) && include($0) }
+        known.formUnion(fresh)
+        seenFiles.formUnion(fresh.compactMap(PolishedFile.read))
+        handOver(fresh, after: .distantPast)
     }
 
     private func scheduleScan() {
@@ -487,12 +518,16 @@ final class FolderWatcher {
 
     /// For recency-gated folders (screenshots), require both directory-addition and file creation to be recent,
     /// so old screenshots moved or re-synced onto Desktop (e.g. by iCloud) never appear as newly captured.
+    /// A recording is created when it starts and saved when it ends, so it goes by its last write instead.
     static func recencyDate(_ u: URL) -> Date {
-        let v = try? u.resourceValues(forKeys: [.addedToDirectoryDateKey, .creationDateKey])
-        switch (v?.addedToDirectoryDate, v?.creationDate) {
-        case let (a?, c?): return min(a, c)
+        let v = try? u.resourceValues(forKeys: [.addedToDirectoryDateKey, .creationDateKey, .contentModificationDateKey])
+        let made = recordingExts.contains(u.pathExtension.lowercased())
+            ? (v?.contentModificationDate ?? v?.creationDate)?.addingTimeInterval(recordingHold)
+            : v?.creationDate
+        switch (v?.addedToDirectoryDate, made) {
+        case let (a?, m?): return min(a, m)
         case let (a?, nil): return a
-        case let (nil, c?): return c
+        case let (nil, m?): return m
         case (nil, nil): return .distantPast
         }
     }
@@ -538,10 +573,15 @@ final class FolderWatcher {
         }
         known = Set(now)
         seenFiles.formUnion(identities.values)
-        let cutoff = max(since ?? .distantPast, maxAge.map { Date().addingTimeInterval(-$0) } ?? .distantPast)
+        let start = since ?? .distantPast
         since = nil
         nextRetryDelay = retryDelay
         reportAccess(true)
+        handOver(fresh, after: start)
+    }
+
+    private func handOver(_ fresh: [URL], after start: Date) {
+        let cutoff = max(start, maxAge.map { Date().addingTimeInterval(-$0) } ?? .distantPast)
         let added = fresh.compactMap { url -> (URL, Date)? in
             let date = Self.added(url)
             let checkDate = maxAge == nil ? date : Self.recencyDate(url)

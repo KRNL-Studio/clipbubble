@@ -22,6 +22,8 @@ sealed record Clip(long Id, ClipKind Kind, string Text, string? File, string Sou
     public string Origin { get; init; } = "";
     /// Synced, but its image or files haven't come over yet.
     public bool Remote { get; init; }
+    /// `Text` is only the start of a long text, as lists have it. `Db.Whole` gets the rest.
+    public bool Cut { get; init; }
     public string[] Paths => Kind == ClipKind.File ? Text.Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries) : Array.Empty<string>();
     /// Null for a synced item whose bytes haven't arrived: its `Text` then holds file names, not paths.
     public string? ImagePath => Remote ? null : Kind == ClipKind.Image ? File : Paths.FirstOrDefault(Store.IsImagePath);
@@ -141,7 +143,7 @@ sealed partial class Db : IDisposable
         catch
         {
             // Nobody gets to dispose a Db that never opened, and one left halfway through an update keeps the file locked.
-            sqlite3_close_v2(h);
+            Dispose();
             throw;
         }
     }
@@ -150,6 +152,7 @@ sealed partial class Db : IDisposable
     {
         Script("set up", @"
             PRAGMA journal_mode=WAL;
+            PRAGMA synchronous=NORMAL;
             PRAGMA secure_delete=ON;
             CREATE TABLE IF NOT EXISTS clips(
               id INTEGER PRIMARY KEY, kind TEXT NOT NULL, text TEXT NOT NULL DEFAULT '',
@@ -179,7 +182,11 @@ sealed partial class Db : IDisposable
     public static Action<IReadOnlyList<string>>? Changed;
     static void Notify(IReadOnlyList<string> hashes) { if (hashes.Count > 0) Changed?.Invoke(hashes); }
 
-    public void Dispose() => sqlite3_close_v2(h);
+    public void Dispose()
+    {
+        lock (ready) { foreach (var s in ready.Values) sqlite3_finalize(s); ready.Clear(); }
+        sqlite3_close_v2(h);
+    }
 
     /// Deleted text also lives on in the write-ahead log, and in pages freed before `secure_delete` was on. The first
     /// call rewrites the file once to drop those. Every call folds the log into the database and empties it.
@@ -187,11 +194,17 @@ sealed partial class Db : IDisposable
     public bool Scrub()
     {
         if (Scalar("PRAGMA user_version") == 1)
-            try { Run("VACUUM"); Run("PRAGMA user_version = 2"); }
+            try
+            {
+                Run("VACUUM");
+                // Only if it's still that version: another process may have been changing the file meanwhile.
+                Together(() => { if (Scalar("PRAGMA user_version") == 1) Run("PRAGMA user_version = 2"); });
+            }
             catch (InvalidOperationException) { }
-        var s = Prepare("PRAGMA wal_checkpoint(TRUNCATE)", new object?[0]);
+        const string sql = "PRAGMA wal_checkpoint(TRUNCATE)";
+        var s = Prepare(sql);
         try { return sqlite3_step(s) == SQLITE_ROW && sqlite3_column_int64(s, 0) == 0; }
-        finally { sqlite3_finalize(s); }
+        finally { Done(sql, s); }
     }
 
     static int scrubPending;
@@ -212,11 +225,17 @@ sealed partial class Db : IDisposable
         });
     }
 
-    static double Now => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0;
+    public static double Now => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0;
 
-    IntPtr Prepare(string sql, object?[] args)
+    /// Statements to use again: reading the SQL takes longer than most of them run for.
+    readonly Dictionary<string, IntPtr> ready = new();
+
+    IntPtr Prepare(string sql, params object?[] args)
     {
-        if (sqlite3_prepare16_v2(h, sql, -1, out var s, IntPtr.Zero) != 0) throw new InvalidOperationException(Marshal.PtrToStringUni(sqlite3_errmsg16(h)) + "\n" + sql);
+        IntPtr s;
+        lock (ready)
+            if (ready.TryGetValue(sql, out s)) ready.Remove(sql);   // out while it's used, so the same SQL inside its own loop gets another
+        if (s == IntPtr.Zero && sqlite3_prepare16_v2(h, sql, -1, out s, IntPtr.Zero) != 0) throw new InvalidOperationException(Marshal.PtrToStringUni(sqlite3_errmsg16(h)) + "\n" + sql);
         for (var i = 0; i < args.Length; i++)
         {
             var idx = i + 1;
@@ -232,13 +251,22 @@ sealed partial class Db : IDisposable
         return s;
     }
 
+    void Done(string sql, IntPtr s)
+    {
+        sqlite3_reset(s);
+        sqlite3_clear_bindings(s);   // a text to save is copied in there
+        lock (ready)
+            if (ready.Count < 40 && !ready.ContainsKey(sql)) { ready[sql] = s; return; }
+        sqlite3_finalize(s);
+    }
+
     /// Throws when SQLite reports an error (a database still locked after the 3 s busy timeout, a full disk),
     /// so a failed write is never mistaken for a saved clip.
     void Run(string sql, params object?[] args)
     {
         var s = Prepare(sql, args);
         try { Check(sqlite3_step(s)); }
-        finally { sqlite3_finalize(s); }
+        finally { Done(sql, s); }
     }
 
     void Check(int rc)
@@ -246,28 +274,37 @@ sealed partial class Db : IDisposable
         if (rc != SQLITE_ROW && rc != SQLITE_DONE) throw new InvalidOperationException("SQLite: " + Marshal.PtrToStringUni(sqlite3_errmsg16(h)));
     }
 
-    List<Clip> Select(string tail, params object?[] args)
+    static string Column(IntPtr s, int i) => sqlite3_column_text16(s, i) is var p && p != IntPtr.Zero ? Marshal.PtrToStringUni(p, sqlite3_column_bytes16(s, i) / 2) : "";
+    static DateTime Local(double time) => DateTimeOffset.FromUnixTimeMilliseconds((long)(time * 1000)).LocalDateTime;
+
+    List<T> Read<T>(string sql, Func<IntPtr, T> row, params object?[] args)
     {
-        var s = Prepare("SELECT id,kind,text,file,source,created,hash,origin,remote FROM clips " + tail, args);
+        var s = Prepare(sql, args);
         try
         {
-            string Col(int i) => sqlite3_column_text16(s, i) is var p && p != IntPtr.Zero ? Marshal.PtrToStringUni(p, sqlite3_column_bytes16(s, i) / 2) : "";
-            var output = new List<Clip>();
+            var output = new List<T>();
             int rc;
-            while ((rc = sqlite3_step(s)) == SQLITE_ROW)
-            {
-                if (Store.ParseKind(Col(1)) is not { } kind) continue;
-                var time = sqlite3_column_double(s, 5);
-                output.Add(new Clip(sqlite3_column_int64(s, 0), kind, Col(2),
-                    sqlite3_column_type(s, 3) == SQLITE_NULL ? null : Col(3), Col(4),
-                    DateTimeOffset.FromUnixTimeMilliseconds((long)(time * 1000)).LocalDateTime)
-                    { Time = time, Hash = Col(6), Origin = Col(7), Remote = sqlite3_column_int64(s, 8) != 0 });
-            }
+            while ((rc = sqlite3_step(s)) == SQLITE_ROW) output.Add(row(s));
             Check(rc);
             return output;
         }
-        finally { sqlite3_finalize(s); }
+        finally { Done(sql, s); }
     }
+
+    /// One column of every row that has something in it.
+    List<string> Strings(string sql, params object?[] args) =>
+        Read(sql, s => sqlite3_column_type(s, 0) == SQLITE_NULL ? null : Column(s, 0), args).OfType<string>().ToList();
+
+    /// Whole items. The columns after `text` are stored after it, so each of these reads through all of a long one:
+    /// lists and checks that don't need the text have their own queries.
+    List<Clip> Select(string tail, params object?[] args) =>
+        Read("SELECT id,kind,text,file,source,created,hash,origin,remote FROM clips " + tail, s =>
+        {
+            if (Store.ParseKind(Column(s, 1)) is not { } kind) return null;
+            var time = sqlite3_column_double(s, 5);
+            return new Clip(sqlite3_column_int64(s, 0), kind, Column(s, 2), sqlite3_column_type(s, 3) == SQLITE_NULL ? null : Column(s, 3), Column(s, 4), Local(time))
+                { Time = time, Hash = Column(s, 6), Origin = Column(s, 7), Remote = sqlite3_column_int64(s, 8) != 0 };
+        }, args).OfType<Clip>().ToList();
 
     /// Inserts a clip, or moves an identical existing one to the top. `keepSource` is for ClipBubble's own writes
     /// (a picked clip, an agent's clipboard_set): a known clip keeps its source, a new one gets `source`.
@@ -277,7 +314,7 @@ sealed partial class Db : IDisposable
               ON CONFLICT(hash) DO UPDATE SET created=excluded.created,
                 source=CASE WHEN clips.source IN ('Screenshot', 'Downloads') OR ?7 THEN clips.source ELSE excluded.source END",
             kind.Name(), text, file, source, hash, Now, keepSource ? 1 : 0);
-        Notify(new[] { hash });
+        Follow(new[] { hash });
     }
 
     /// Adds a clip with its own timestamp, leaving any existing identical clip untouched, unless it was deleted
@@ -288,57 +325,19 @@ sealed partial class Db : IDisposable
         Run(@"INSERT OR IGNORE INTO clips(kind,text,source,hash,created)
               SELECT ?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM forgotten WHERE hash = ?4 AND at >= ?5)",
             kind.Name(), text, source, hash, at);
-        if (sqlite3_changes(h) > 0) Notify(new[] { hash });
-    }
-
-    public List<Clip> Clips(int limit = 300, ClipKind? kind = null, string? source = null, string? query = null, double? sinceHours = null)
-    {
-        var (tail, args) = Filter(kind, source, query, sinceHours);
-        tail += " ORDER BY created DESC LIMIT ?";
-        args.Add(limit);
-        return Select(tail, args.ToArray());
-    }
-
-    /// How many items matching these filters are kept from before the last `hours`: what free ClipBubble hides.
-    public long CountOlder(double hours, ClipKind? kind = null, string? source = null, string? query = null)
-    {
-        var (tail, args) = Filter(kind, source, query, null);
-        args.Add(Now - hours * 3600);
-        return Scalar("SELECT count(*) FROM clips " + tail + " AND created < ?", args.ToArray());
-    }
-
-    (string Tail, List<object?> Args) Filter(ClipKind? kind, string? source, string? query, double? sinceHours)
-    {
-        var tail = "WHERE created >= ?";
-        var args = new List<object?> { Now - (sinceHours.HasValue ? sinceHours.Value * 3600 : Retention) };
-        if (kind == ClipKind.Image)
-        {
-            // Image files (like screenshots) count as images too.
-            tail += " AND (kind = 'image' OR (kind = 'file' AND (" + string.Join(" OR ", Store.ImageExts.Select(e => $"text LIKE '%.{e}'")) + ")))";
-        }
-        else if (kind is { } k)
-        {
-            tail += " AND kind = ?";
-            args.Add(k.Name());
-        }
-        // A linked device's name finds everything synced from it.
-        if (source != null) { tail += " AND (source = ? COLLATE NOCASE OR origin IN (SELECT id FROM devices WHERE name = ? COLLATE NOCASE))"; args.Add(source); args.Add(source); }
-        if (query is { Length: > 0 })
-        {
-            // Match % and _ literally: search is plain text, not a pattern.
-            var q = "%" + query.Replace(@"\", @"\\").Replace("%", @"\%").Replace("_", @"\_") + "%";
-            tail += @" AND (text LIKE ? ESCAPE '\' OR source LIKE ? ESCAPE '\')";
-            args.Add(q);
-            args.Add(q);
-        }
-        tail += Prefs.HiddenSql;
-        return (tail, args);
+        if (sqlite3_changes(h) > 0) Follow(new[] { hash });
     }
 
     /// Switched-off categories stay hidden here too, so an agent can't fetch them by id.
     public Clip? Clip(long id) => Select("WHERE id = ?" + Prefs.HiddenSql, id).FirstOrDefault();
 
-    public bool Exists(string hash) => Select("WHERE hash = ?", hash).Count > 0;
+    public bool Exists(string hash) => Scalar("SELECT 1 FROM clips WHERE hash = ?", hash) == 1;
+
+    /// Whether it's synced but its bytes haven't come over yet.
+    public bool Waiting(string hash) => Scalar("SELECT remote FROM clips WHERE hash = ?", hash) == 1;
+
+    /// When the newest item was copied; 0 for an empty history.
+    public double Newest() => Read("SELECT created FROM clips WHERE created >= ?" + Prefs.HiddenSql + " ORDER BY created DESC LIMIT 1", s => sqlite3_column_double(s, 0), Now - Retention).FirstOrDefault();
 
     /// Any clip by hash, switched-off categories included: sync needs to know what's stored.
     public Clip? ByHash(string hash) => Select("WHERE hash = ?", hash).FirstOrDefault();
@@ -355,17 +354,27 @@ sealed partial class Db : IDisposable
     /// Drops everything older than the 7-day retention window, and deletes no device needs to hear about any more.
     public void Prune()
     {
+        Index();
         DeleteWhere("WHERE created < ?", forget: false, Now - Retention);
         Run("DELETE FROM forgotten WHERE at < ?", Now - Retention - 86400);
         Sweep(DateTime.UtcNow.AddSeconds(-Retention));
         ScrubSoon();
     }
 
+    /// Everything a list, a count or sync asks about an item except its text, so those don't read through the long ones.
+    /// Made here, away from the UI thread: an existing history is read once to build it. ClipBubble works the same without
+    /// it, only slower, so when it can't be made (a full disk, or another process busy writing) the next start tries again.
+    void Index()
+    {
+        try { Run("CREATE INDEX IF NOT EXISTS clips_list ON clips(created, id, kind, source, hash, origin, remote)"); }
+        catch (InvalidOperationException) { }
+    }
+
     /// Downloads cut off and never resumed, and images with no row. Only ones older than the window, so a capture or a
     /// transfer in progress is safe.
     void Sweep(DateTime cutoff)
     {
-        var kept = new HashSet<string>(Select("").Select(c => Path.GetFileName(c.File ?? "")));
+        var kept = new HashSet<string>(Strings("SELECT file FROM clips WHERE file IS NOT NULL").Select(f => Path.GetFileName(f)));
         foreach (var dir in new[] { Paths.Images, Path.Combine(Paths.Dir, "incoming") })
         {
             if (!Directory.Exists(dir)) continue;
@@ -385,23 +394,60 @@ sealed partial class Db : IDisposable
     /// and deleting happen together or not at all.
     void DeleteWhere(string where, bool forget, params object?[] args)
     {
-        var gone = Select(where, args);
-        Run("BEGIN IMMEDIATE");
+        var gone = Gone(where, args);
+        if (gone.Count == 0) return;
+        Together(() =>
+        {
+            if (forget) Run("INSERT OR REPLACE INTO forgotten(hash, at) SELECT hash, ? FROM clips " + where, new object?[] { Now }.Concat(args).ToArray());
+            Run("DELETE FROM clips " + where, args);
+        }, deletes: true);
+        Follow(forget ? gone.Select(c => c.Hash).ToList() : new(), gone);
+    }
+
+    /// What a delete is about to remove. Only pictures have a file.
+    List<(string Hash, string? File)> Gone(string where, params object?[] args) =>
+        Read("SELECT hash, CASE kind WHEN 'image' THEN file END FROM clips " + where, s => (Column(s, 0), sqlite3_column_type(s, 1) == SQLITE_NULL ? null : (string?)Column(s, 1)), args);
+
+    /// Saves what `act` writes all together, or none of it. A copy is safe from a crash as soon as it's saved, and from a
+    /// power cut a moment later; a delete waits for the disk, so nothing deleted comes back.
+    public void Together(Action act, bool deletes = false)
+    {
+        if (saving != null) { act(); return; }   // part of a bigger one already
+        var done = saving = new();
         try
         {
-            if (forget && gone.Count > 0)
-                Run("INSERT OR REPLACE INTO forgotten(hash, at) SELECT hash, ? FROM clips " + where, new object?[] { Now }.Concat(args).ToArray());
-            Run("DELETE FROM clips " + where, args);
-            Run("COMMIT");
+            if (deletes) Script("update", "PRAGMA synchronous=FULL;");
+            Run("BEGIN IMMEDIATE");
+            try { act(); Run("COMMIT"); }
+            catch
+            {
+                try { Run("ROLLBACK"); } catch (InvalidOperationException) { }   // the original error is the one to report
+                throw;
+            }
         }
-        catch
+        finally
         {
-            try { Run("ROLLBACK"); } catch (InvalidOperationException) { }   // the original error is the one to report
-            throw;
+            saving = null;
+            if (deletes) Script("update", "PRAGMA synchronous=NORMAL;");
         }
-        RemoveFiles(gone);
-        if (gone.Count > 0) ScrubSoon();
-        if (forget) Notify(gone.Select(c => c.Hash).ToList());
+        Follow(done.Changed, done.Gone);
+    }
+
+    /// What has changed while several changes are being saved together.
+    sealed class Changes { public readonly List<string> Changed = new(); public readonly List<(string Hash, string? File)> Gone = new(); }
+    Changes? saving;
+
+    /// What comes after a change, once it's saved: deleted pictures and the log are cleared, and sync hears of it.
+    void Follow(IReadOnlyList<string> changed, List<(string Hash, string? File)>? gone = null)
+    {
+        if (saving != null)
+        {
+            saving.Changed.AddRange(changed);
+            if (gone != null) saving.Gone.AddRange(gone);
+            return;
+        }
+        if (gone?.Count > 0) { RemoveFiles(gone); ScrubSoon(); }
+        Notify(changed);
     }
 
     // MARK: Sync
@@ -410,24 +456,14 @@ sealed partial class Db : IDisposable
     {
         var s = Prepare(sql, args);
         try { return sqlite3_step(s) == SQLITE_ROW ? sqlite3_column_int64(s, 0) : 0; }
-        finally { sqlite3_finalize(s); }
+        finally { Done(sql, s); }
     }
 
-    /// Moves whenever another connection commits, so the engine notices agents' writes from the MCP process.
+    /// Moves whenever another connection commits.
     public long DataVersion() => Scalar("PRAGMA data_version");
 
-    List<Stamp> StampRows(string sql, params object?[] args)
-    {
-        var s = Prepare(sql, args);
-        try
-        {
-            var output = new List<Stamp>();
-            while (sqlite3_step(s) == SQLITE_ROW)
-                output.Add(new Stamp(Marshal.PtrToStringUni(sqlite3_column_text16(s, 0), sqlite3_column_bytes16(s, 0) / 2), sqlite3_column_double(s, 1), sqlite3_column_int64(s, 2) == 1));
-            return output;
-        }
-        finally { sqlite3_finalize(s); }
-    }
+    List<Stamp> StampRows(string sql, params object?[] args) =>
+        Read(sql, s => new Stamp(Column(s, 0), sqlite3_column_double(s, 1), sqlite3_column_int64(s, 2) == 1), args);
 
     /// Every item and delete of the last 7 days, the newest of each. `includingWaiting: false` leaves out synced
     /// items whose bytes haven't arrived, so peers offer them again.
@@ -459,24 +495,25 @@ sealed partial class Db : IDisposable
         Run(@"INSERT INTO clips(kind,text,source,hash,created,origin,remote) VALUES(?,?,?,?,?,?,?)
               ON CONFLICT(hash) DO UPDATE SET created = max(created, excluded.created)",
             e.Kind, e.Kind == "image" ? "" : e.Text, e.Source, e.Hash, e.Time, origin, e.Blobs.Count > 0 ? 1 : 0);
-        Notify(new[] { e.Hash });
+        Follow(new[] { e.Hash });
     }
 
     public void Bump(string hash, double to)
     {
         Run("UPDATE clips SET created = ? WHERE hash = ? AND created < ?", to, hash, to);
-        Notify(new[] { hash });
+        Follow(new[] { hash });
     }
 
     /// A delete from another device. Only removes what was copied before it.
     public void Tombstone(Stamp st)
     {
-        var gone = Select("WHERE hash = ? AND created <= ?", st.Hash, st.Time);
-        Run("DELETE FROM clips WHERE hash = ? AND created <= ?", st.Hash, st.Time);
-        Run("INSERT INTO forgotten(hash, at) VALUES(?, ?) ON CONFLICT(hash) DO UPDATE SET at = max(at, excluded.at)", st.Hash, st.Time);
-        RemoveFiles(gone);
-        if (gone.Count > 0) ScrubSoon();
-        Notify(new[] { st.Hash });
+        var gone = Gone("WHERE hash = ? AND created <= ?", st.Hash, st.Time);
+        Together(() =>
+        {
+            Run("DELETE FROM clips WHERE hash = ? AND created <= ?", st.Hash, st.Time);
+            Run("INSERT INTO forgotten(hash, at) VALUES(?, ?) ON CONFLICT(hash) DO UPDATE SET at = max(at, excluded.at)", st.Hash, st.Time);
+        }, deletes: true);
+        Follow(new[] { st.Hash }, gone);
     }
 
     /// A synced item's bytes arrived: an image's file, or the files' new paths.
@@ -484,7 +521,7 @@ sealed partial class Db : IDisposable
     {
         if (text != null) Run("UPDATE clips SET remote = 0, text = ? WHERE hash = ?", text, hash);
         else Run("UPDATE clips SET remote = 0, file = ? WHERE hash = ?", file, hash);
-        Notify(new[] { hash });
+        Follow(new[] { hash });
     }
 
     /// Whether this was news: a device not seen before, or one with a new name.
@@ -495,32 +532,9 @@ sealed partial class Db : IDisposable
         return sqlite3_changes(h) > 0;
     }
 
-    public List<DeviceInfo> Devices()
-    {
-        var s = Prepare("SELECT id, name, os FROM devices", Array.Empty<object?>());
-        try
-        {
-            var output = new List<DeviceInfo>();
-            while (sqlite3_step(s) == SQLITE_ROW)
-                output.Add(new DeviceInfo(Marshal.PtrToStringUni(sqlite3_column_text16(s, 0)) ?? "", Marshal.PtrToStringUni(sqlite3_column_text16(s, 1)) ?? "",
-                                          Marshal.PtrToStringUni(sqlite3_column_text16(s, 2)) ?? ""));
-            return output;
-        }
-        finally { sqlite3_finalize(s); }
-    }
+    public List<DeviceInfo> Devices() => Read("SELECT id, name, os FROM devices", s => new DeviceInfo(Column(s, 0), Column(s, 1), Column(s, 2)));
 
-    public Dictionary<string, string> DeviceNames()
-    {
-        var s = Prepare("SELECT id, name FROM devices", Array.Empty<object?>());
-        try
-        {
-            var output = new Dictionary<string, string>();
-            while (sqlite3_step(s) == SQLITE_ROW)
-                output[Marshal.PtrToStringUni(sqlite3_column_text16(s, 0)) ?? ""] = Marshal.PtrToStringUni(sqlite3_column_text16(s, 1)) ?? "";
-            return output;
-        }
-        finally { sqlite3_finalize(s); }
-    }
+    public Dictionary<string, string> DeviceNames() => Devices().ToDictionary(d => d.Id, d => d.Name);
 
     /// ClipBubble 1.3.0 for Windows kept removed screenshots and downloads in forgotten.json. They move into
     /// `forgotten` once, with when they were removed: each path it listed, and everything in `folders` (the screenshot
@@ -562,7 +576,11 @@ sealed partial class Db : IDisposable
                     if (new DateTimeOffset(entry.CreationTime).ToUnixTimeMilliseconds() / 1000.0 <= clearedAt && !removed.ContainsKey(entry.FullName))
                         removed[entry.FullName] = clearedAt;
             }
-        foreach (var r in removed) Run("INSERT OR REPLACE INTO forgotten(hash, at) VALUES(?, ?)", "f:" + Store.Sha(r.Key), r.Value);
+        Together(() =>
+        {
+            foreach (var r in removed) Run("INSERT OR REPLACE INTO forgotten(hash, at) VALUES(?, ?)", "f:" + Store.Sha(r.Key), r.Value);
+            Follow(removed.Keys.Select(path => "f:" + Store.Sha(path)).ToList());
+        });
         if (!missing || clearedAt < Now - Retention)
             try { System.IO.File.Delete(json); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }   // its rows are in; deleting is tried again next time
@@ -570,7 +588,7 @@ sealed partial class Db : IDisposable
     }
 
     /// Only our own copies of images are deleted, never a screenshot or download the clip points at.
-    static void RemoveFiles(IEnumerable<Clip> clips)
+    static void RemoveFiles(IEnumerable<(string Hash, string? File)> clips)
     {
         foreach (var c in clips)
             if (c.File is { } f && Path.GetDirectoryName(f) == Paths.Images) try { System.IO.File.Delete(f); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
@@ -588,6 +606,8 @@ sealed partial class Db : IDisposable
     [DllImport("winsqlite3.dll")] static extern int sqlite3_bind_int64(IntPtr s, int i, long v);
     [DllImport("winsqlite3.dll")] static extern int sqlite3_bind_null(IntPtr s, int i);
     [DllImport("winsqlite3.dll")] static extern int sqlite3_step(IntPtr s);
+    [DllImport("winsqlite3.dll")] static extern int sqlite3_reset(IntPtr s);
+    [DllImport("winsqlite3.dll")] static extern int sqlite3_clear_bindings(IntPtr s);
     [DllImport("winsqlite3.dll")] static extern int sqlite3_finalize(IntPtr s);
     [DllImport("winsqlite3.dll")] static extern long sqlite3_column_int64(IntPtr s, int i);
     [DllImport("winsqlite3.dll")] static extern double sqlite3_column_double(IntPtr s, int i);

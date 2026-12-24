@@ -1,10 +1,11 @@
 """Stdio MCP server (clipbubble --mcp) so agents on this machine can read and set the clipboard history."""
 import base64
 import json
+import struct
 import sys
 import time
+from pathlib import Path
 
-from .engine import VERSION
 from . import pro
 from .store import DB, RETENTION
 
@@ -59,6 +60,12 @@ TOOLS = [
 ]
 
 
+def version():
+    """The one written in engine.py. Importing that would load all of sync, which an agent waits for and never uses."""
+    with open(Path(__file__).with_name("engine.py"), encoding="utf-8") as f:
+        return next((line.split('"')[1] for line in f if line.startswith('VERSION = "')), "")
+
+
 def text(s, error=False):
     return {"content": [{"type": "text", "text": s}], "isError": error}
 
@@ -66,6 +73,10 @@ def text(s, error=False):
 def image_base64(path):
     """Downscales to 1568px max so large screenshots fit in a model's context."""
     try:
+        with open(path, "rb") as f:
+            start = f.read(24)
+            if start[:8] == b"\x89PNG\r\n\x1a\n" and max(struct.unpack(">II", start[16:])) <= 1568:
+                return base64.b64encode(start + f.read()).decode()  # Small enough as it is.
         from gi.repository import GdkPixbuf
         pb = GdkPixbuf.Pixbuf.new_from_file(path)
         w, h = pb.get_width(), pb.get_height()
@@ -115,7 +126,7 @@ class Server:
             hours = a.get("since_hours")
             if isinstance(hours, (int, float)) and 0 < hours < window:
                 window = hours
-            clips = self.db.clips(limit=limit, kind=a.get("kind"), source=a.get("source"), query=a.get("query"),
+            clips = self.db.listed(limit=limit, kind=a.get("kind"), source=a.get("source"), query=a.get("query"),
                                   since_hours=window)
             if not clips:
                 return text("No clipboard items match.")
@@ -209,7 +220,7 @@ class Server:
             if method == "initialize":
                 self.reply(mid, {"protocolVersion": params.get("protocolVersion", "2025-06-18"),
                                  "capabilities": {"tools": {}},
-                                 "serverInfo": {"name": "clipbubble", "version": VERSION},
+                                 "serverInfo": {"name": "clipbubble", "version": version()},
                                  "instructions": INSTRUCTIONS})
             elif method == "tools/list":
                 self.reply(mid, {"tools": TOOLS})

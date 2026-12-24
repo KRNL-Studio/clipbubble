@@ -248,7 +248,8 @@ def main():
     args = sys.argv[1:]
     if not any(a in args for a in ("--version", "--peer", "--peer-stdio", "--status")):
         from . import pro
-        pro.install()
+        # An agent's server links nothing, so it skips what checks the limit on that, which takes a while to load.
+        pro.shared().bootstrap() if "--mcp" in args else pro.install()
     if "--license" in args:
         from . import pro
         if args[0] != "--license":

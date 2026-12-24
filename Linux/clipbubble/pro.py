@@ -1,17 +1,14 @@
 """ClipBubble Pro for desktop, as on the Mac (Sources/Pro.swift): one purchase through Dodo Payments, unlocked here
 with its license key. Free shows the last 24 hours and links one other device; Pro shows everything kept and links any
 number."""
-import getpass
 import json
 import os
-import tempfile
 import threading
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 from . import store
+from .filecache import Cached
 
 # Store settings, all in one place.
 PRICE = "$5"
@@ -71,6 +68,8 @@ def may_link_another():
 
 def http_post(url, body, timeout=TIMEOUT):
     """(status, bytes). Raises OSError when there's no answer at all."""
+    import urllib.error  # Here because they take longer to load than an agent's whole first question.
+    import urllib.request
     req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
                                  headers={"Content-Type": "application/json", "Accept": "application/json"})
     try:
@@ -192,6 +191,7 @@ def _read(path):
 
 
 def _write(path, record):
+    import tempfile
     path = Path(path)
     tmp = None
     try:
@@ -222,7 +222,8 @@ class Pro:
         self.name = name or (lambda: os.environ.get("CLIPBUBBLE_DEVICE_NAME") or os.uname().nodename)
         self.forced = forced
         self.lock = threading.RLock()
-        self.record = _read(self.path)
+        self._file = Cached(_read)
+        self.record = self._file.get(self.path)
         self.is_pro = False
         self.on_change = []
         self._thread = None
@@ -238,7 +239,7 @@ class Pro:
     def reload(self):
         """Notice a key changed by another process, such as --license on a headless host."""
         with self.lock:
-            latest = _read(self.path)
+            latest = self._file.get(self.path)
             if latest != self.record:
                 self.record = latest
                 self._publish()
@@ -257,6 +258,7 @@ class Pro:
             if nxt == self.record:
                 return True
             saved = _write(self.path, nxt)
+            self._file.forget()
             if not saved and answer == ACTIVATED:
                 return False
             self.record = nxt
@@ -360,6 +362,7 @@ def command(args):
         if p.is_pro:
             print("ClipBubble Pro is already active on this computer.")
             return 0
+        import getpass
         try:
             key = getpass.getpass("ClipBubble Pro license key: ")
         except EOFError:

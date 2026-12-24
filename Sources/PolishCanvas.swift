@@ -122,7 +122,9 @@ struct Geometry: Equatable {
 }
 
 final class PolishCanvas: NSView, NSTextViewDelegate {
-    weak var model: PolishModel?
+    weak var model: PolishModel? {
+        didSet { model?.changedOnCanvas = { [weak self] in self?.needsLayout = true } }
+    }
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
@@ -225,7 +227,13 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
 
     // MARK: Sync
 
-    /// Called whenever the model changes.
+    /// Once a frame, however many times the model changed.
+    override func layout() {
+        super.layout()
+        sync()
+    }
+
+    /// Catches up with the model.
     func sync() {
         guard let m = model else { return }
         let now = (m.doc.style, m.doc.crop, m.tool, m.zoom, m.pan)

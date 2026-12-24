@@ -104,6 +104,15 @@ struct Mark: Codable, Equatable, Identifiable {
         if kind == .redact { color = Self.inkColor }
     }
 
+    /// The same but for where it is and what it says, which only the canvas shows.
+    func looks(like other: Mark) -> Bool {
+        var moved = self
+        moved.points = other.points
+        moved.storedRotation = other.storedRotation
+        moved.text = other.text
+        return moved == other
+    }
+
     var a: CGPoint { points.first ?? .zero }
     var b: CGPoint { points.count > 1 ? points[1] : a }
     /// An arrow's bend point, if it's been bent.

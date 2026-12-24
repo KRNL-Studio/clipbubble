@@ -304,6 +304,12 @@ struct PolishDoc: Codable, Equatable {
         self.style = style
     }
 
+    /// The same but for where the marks are and what they say.
+    func looks(like other: PolishDoc) -> Bool {
+        source == other.source && crop == other.crop && style == other.style
+            && marks.elementsEqual(other.marks) { $0.looks(like: $1) }
+    }
+
     /// The next number for a step marker.
     var nextStep: Int { (marks.filter { $0.kind == .step }.map(\.number).max() ?? 0) + 1 }
 }

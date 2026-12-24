@@ -901,6 +901,108 @@ static partial class Program
             finally { host.Close(); }
         }),
 
+        ("only the last search counts, and a key like Enter waits for it", () =>
+        {
+            using var db = new Db();
+            foreach (var text in new[] { "beta", "alpine", "alpha" }) db.Upsert(ClipKind.Text, text, null, "Notepad", "t:" + text);
+            var model = new Model();
+            model.Refresh();
+            string Shown() => string.Join(",", model.Clips.Select(c => c.Text).OrderBy(x => x));
+            model.Query = "alp";
+            model.Query = "alph";
+            model.Settle();   // what Enter does first
+            Check(Shown() == "alpha", Shown());
+            model.Query = "al";
+            model.Query = "be";
+            Snapshots.Pump(0.5);
+            Check(Shown() == "beta", Shown());
+            model.Query = "a";
+            model.Query = "";
+            Check(Shown() == "alpha,alpine,beta", "an empty box shows everything at once: " + Shown());
+            Snapshots.Pump(0.3);
+            Check(Shown() == "alpha,alpine,beta", "and the search given up doesn't come back: " + Shown());
+            db.InsertIfMissing(ClipKind.Text, "alpaca", "Notepad", "t:alpaca", DateTime.Now.AddHours(-30));
+            Tier.Set(false);
+            try
+            {
+                model.Query = "alp";
+                Snapshots.Pump(0.5);
+                Check(Shown() == "alpha,alpine" && model.Locked == 1, $"free counts the older match: {Shown()}, {model.Locked}");
+            }
+            finally { Tier.Set(true); }
+        }),
+
+        ("rows that stay the same are kept when the list reloads", () =>
+        {
+            using var db = new Db();
+            for (var i = 0; i < 20; i++) db.InsertIfMissing(ClipKind.Text, "item " + i, "Notepad", "t:item" + i, DateTime.Now.AddMinutes(-1 - i));
+            var model = new Model();
+            model.Refresh();
+            var panel = new PanelView(model, () => new SettingsView(model, TestApp.Value));
+            var host = new Window { Content = panel, Width = panel.Width, Height = panel.Height, Left = -20000, Top = -20000, ShowActivated = false, ShowInTaskbar = false, WindowStyle = WindowStyle.None };
+            host.Show();
+            try
+            {
+                List<Row> Rows() { Snapshots.Pump(0.2); return Visuals(panel).OfType<Row>().ToList(); }
+                List<string> Words(Row r) => Visuals(r).OfType<System.Windows.Controls.TextBlock>().Where(b => b.IsVisible).Select(b => b.Text).ToList();
+                Row Named(string name) => Rows().Single(r => Words(r).Contains(name));
+                var first = Rows();
+                Check(first.Count is > 5 and < 20, $"only the ones on screen: {first.Count}");
+                model.Reload();
+                Check(Rows().All(first.Contains), "nothing new: the same rows");
+                db.Upsert(ClipKind.Text, "just copied", null, "Notepad", "t:just");
+                model.Reload();
+                Check(Rows().Count(r => !first.Contains(r)) == 1, "a copy makes one row");
+                Check(Words(Named("just copied")).Contains("Ctrl+1") && Words(Named("item 0")).Contains("Ctrl+2") && !Words(Named("item 8")).Any(w => w.StartsWith("Ctrl")), "and the others move down one: " + string.Join("|", Words(Named("item 8"))));
+                Check(first.Contains(Named("item 0")) && Rows().Where(r => r.Background == UI.Ink).SequenceEqual(new[] { Named("item 0") }), "the selection stays with its item");
+
+                void Moving(params Transfer[] t) => model.SetTransfers(t.ToDictionary(_ => "t:item2"));
+                System.Windows.Controls.ProgressBar? Bar() => Rows().SelectMany(Visuals).OfType<System.Windows.Controls.ProgressBar>().SingleOrDefault();
+                Moving(new Transfer(10, 100, "Mac", true));
+                var bar = Bar();
+                Check(bar?.Value == 0.1, "a transfer shows how far it is");
+                Moving(new Transfer(50, 100, "Mac", true));
+                Check(Bar() == bar && bar!.Value == 0.5, "and moves on");
+                Moving();
+                Check(Bar() == null, "until it's done");
+
+                model.Delete(model.Clips[1]);
+                Check(Rows().All(r => !Words(r).Contains("item 0")) && Words(Named("item 1")).Contains("Ctrl+2"), "a delete closes the gap");
+                model.Query = "item 1";
+                Check(Words(Named("item 1")).Contains("Ctrl+1") && model.Clips.Count == 11, $"a search numbers its own from the top ({model.Clips.Count})");
+            }
+            finally { host.Close(); }
+        }),
+
+        ("nothing loads for a panel or a peek that's closed", () =>
+        {
+            using var db = new Db();
+            db.Upsert(ClipKind.Text, "one", null, "Notepad", "t:one");
+            var model = new Model { PanelOpen = () => false, PeekOpen = () => false };
+            model.Refresh();
+            Check(model.Clips.Count == 0 && model.Recent.Count == 0, "both closed");
+            model.Reset();
+            Check(model.Clips.Count == 1 && model.Recent.Count == 0, "the panel loads as it opens");
+        }),
+
+        ("a text the list has only the start of is previewed whole", () =>
+        {
+            using var db = new Db();
+            var text = string.Concat(Enumerable.Range(0, 6000).Select(i => "line " + i + "\n"));
+            db.Upsert(ClipKind.Text, text, null, "Notepad", "t:lines");
+            var model = new Model();
+            model.Refresh();
+            var clip = model.Clips.Single();
+            Check(clip.Cut && new Row(clip, 0, isSelected: false, model).ToolTip is string tip && tip.EndsWith("+ lines"), "the row knows there's more");
+            var panel = new PanelView(model, () => new SettingsView(model, TestApp.Value));
+            model.Previewing = true;
+            System.Windows.Controls.TextBox Preview() => Descendants(panel).OfType<PreviewPane>().SelectMany(Descendants).OfType<System.Windows.Controls.TextBox>().Single();
+            var box = Preview();
+            Check(box.Text == text, $"{box.Text.Length} of {text.Length} characters");
+            model.Reload();
+            Check(Preview() == box, "and stays as it is when the list reloads");
+        }),
+
         ("32-bit clipboard bitmaps from .NET apps become PNGs", () =>
         {
             foreach (var masks in new[] { false, true })
@@ -923,6 +1025,7 @@ static partial class Program
             {
                 model.Delete(model.Clips.Single(c => c.Text == "going"));
                 model.Query = "o";
+                model.Settle();
                 Check(model.Clips.All(c => c.Text != "going") && model.Recent.All(c => c.Text != "going"), "not shown again while the database is busy, so it can't be deleted twice");
                 Check(model.DeletesWaiting, "quitting now would wait for it");
             }

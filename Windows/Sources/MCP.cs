@@ -167,8 +167,8 @@ Verify the registration by listing the available tool names. Reload MCP servers 
         {
             case "clipboard_history":
                 Prefs.Reload();
-                var clips = db.Clips(limit: (int)Math.Max(1, Math.Min(Int(a.GetValueOrDefault("limit")) ?? 20, 100)), kind: Store.ParseKind(S("kind")),
-                                     source: S("source"), query: S("query"), sinceHours: Tier.HistoryHours(Number(a.GetValueOrDefault("since_hours"))));
+                var clips = db.List(limit: (int)Math.Max(1, Math.Min(Int(a.GetValueOrDefault("limit")) ?? 20, 100)), kind: Store.ParseKind(S("kind")),
+                                    source: S("source"), query: S("query"), sinceHours: Tier.HistoryHours(Number(a.GetValueOrDefault("since_hours"))));
                 if (clips.Count == 0) return Text("No clipboard items match.");
                 return Text(string.Join("\n\n", clips.Select(c => Header(c) + "\n" + (c.Kind == ClipKind.Image ? c.File ?? "" : Prefix(c.Text, 300)))));
             case "clipboard_get":

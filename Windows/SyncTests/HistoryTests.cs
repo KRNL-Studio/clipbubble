@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace ClipBubble.SyncTests;
 
@@ -222,6 +223,22 @@ static partial class Program
                 threads.ForEach(t => t.Join());
                 Check(errors.Count == 0, $"round {round}: {string.Join("; ", errors)}");
                 Check(reader.Scalar("SELECT count(*) FROM clips") == count && Indexes(reader) == "clips_list", $"round {round}: one index, every item");
+            }
+        }),
+
+        ("two scrubs at once both finish", () =>
+        {
+            using var one = new Db();
+            using var two = new Db();
+            for (var i = 0; i < 50; i++)
+            {
+                one.Upsert(ClipKind.Text, "scrubbed " + i, null, "Notepad", "t:scrub" + i);
+                one.Delete("t:scrub" + i);
+                using var start = new Barrier(2);
+                var other = Task.Run(() => { start.SignalAndWait(); return two.Scrub(); });
+                start.SignalAndWait();
+                var mine = one.Scrub();
+                Check(other.Result && mine, "neither gives up because of the other");
             }
         }),
 

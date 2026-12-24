@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
@@ -208,9 +209,14 @@ sealed partial class Db : IDisposable
             }
             catch (InvalidOperationException) { }
         const string sql = "PRAGMA wal_checkpoint(TRUNCATE)";
-        var s = Prepare(sql);
-        try { return sqlite3_step(s) == SQLITE_ROW && sqlite3_column_int64(s, 0) == 0; }
-        finally { Done(sql, s); }
+        for (var clock = Stopwatch.StartNew(); ; Thread.Sleep(20))
+        {
+            var s = Prepare(sql);
+            try { if (sqlite3_step(s) == SQLITE_ROW && sqlite3_column_int64(s, 0) == 0) return true; }
+            finally { Done(sql, s); }
+            // SQLite waits for a reader or a writer, but gives up at once when another connection is doing this too.
+            if (clock.ElapsedMilliseconds >= 1000) return false;
+        }
     }
 
     static int scrubPending;

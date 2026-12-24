@@ -192,7 +192,7 @@ private func checkOneShot() throws {
     defer { free(path) }
     let resolvedFolder = URL(fileURLWithPath: String(cString: path), isDirectory: true)
     let saved = resolvedFolder.appendingPathComponent(destination.lastPathComponent)
-    handoffEditor.model.save()
+    saveAndWait(handoffEditor.model)
     check(PolishRenderer.load(saved) != nil && app.model.db.clip(hash: "f:" + sha(saved.path))?.source == "Polished",
           "Save writes the handoff original's edited copy and records it in history as Polished")
     check(destination.deletingLastPathComponent().path == FolderWatcher.screenshotFolder.path,
@@ -201,7 +201,7 @@ private func checkOneShot() throws {
     let saveAlias = folder.appendingPathComponent("save alias")
     try fm.createSymbolicLink(at: saveAlias, withDestinationURL: folder)
     defaults.set(saveAlias.path, forKey: "polish.folder")
-    handoffEditor.model.save()
+    saveAndWait(handoffEditor.model)
     defaults.removeObject(forKey: "polish.folder")
     let linkedSave = resolvedFolder.appendingPathComponent(PolishRenderer.polishedFilename(base: handoffEditor.model.name, copy: 2))
     check(PolishRenderer.load(linkedSave) != nil
@@ -316,7 +316,7 @@ private func checkLongPolishedNames(source: URL, image: CGImage, output: OneShot
         var saves: [URL] = []
         model.onSaved = { saves.append($0) }
         model.save()
-        model.save()
+        saveAndWait(model)
         check(saves.map(\.lastPathComponent) == [name, numbered + " polished 2.png"]
               && saves.allSatisfy { fm.fileExists(atPath: $0.path) },
               "Save fits both copy names for a \(base.utf8.count)-byte base")
@@ -336,7 +336,7 @@ private func checkSaveThroughSymlinks(source: URL, image: CGImage, handoffRoot: 
     try fm.copyItem(at: source, to: seed)
     let model = PolishModel(url: seed, image: image)
     try fm.removeItem(at: marker)
-    model.save()
+    saveAndWait(model)
     check(fm.fileExists(atPath: folder.appendingPathComponent("seed polished.png").path)
           && !fm.fileExists(atPath: handoffRoot.appendingPathComponent("seed polished.png").path)
           && !fm.fileExists(atPath: marker.path),
@@ -350,7 +350,7 @@ private func checkSaveThroughSymlinks(source: URL, image: CGImage, handoffRoot: 
     defer { defaults.removeObject(forKey: "polish.folder") }
     var saved = false
     model.onSaved = { _ in saved = true }
-    model.save()
+    saveAndWait(model)
     let exports = handoffRoot.appendingPathComponent("exports", isDirectory: true)
     check(model.toast?.text == "Couldn't find a folder for the saved copy" && !saved
           && (try? fm.contentsOfDirectory(atPath: exports.path)) == [],
@@ -440,6 +440,14 @@ private func matchesStartingStyle(_ actual: Data?, _ expected: Data?) -> Bool {
     return [(0, 0), (width - 1, height - 1), (width / 2, height / 2)].allSatisfy { x, y in
         result.colorAt(x: x, y: y) == reference.colorAt(x: x, y: y)
     }
+}
+
+/// Save works in the background and says how it went when it's done.
+private func saveAndWait(_ model: PolishModel) {
+    model.toast = nil
+    model.save()
+    PolishModel.finishSaving()
+    _ = waitForOneShot { model.toast != nil }
 }
 
 private func waitForOneShot(_ condition: () -> Bool) -> Bool {

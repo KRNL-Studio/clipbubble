@@ -504,21 +504,33 @@ final class PolishModel {
         if !startedForRedaction || !doc.style.isPlain { PolishPreset.last = doc.style }
     }
 
-    var exportScale: CGFloat { PolishRenderer.exportScale(for: doc.style) }
-
     /// The last finished PNG, so Copy then Save (or Drag) of the same picture encodes it once.
-    @ObservationIgnored private var lastExport: (doc: PolishDoc, scale: CGFloat, data: Data)?
+    private final class LastExport {
+        private let lock = NSLock()
+        private var kept: (doc: PolishDoc, scale: CGFloat, data: Data)?
 
+        func data(_ doc: PolishDoc, _ scale: CGFloat) -> Data? { lock.withLock { kept.flatMap { $0.doc == doc && $0.scale == scale ? $0.data : nil } } }
+        func keep(_ doc: PolishDoc, _ scale: CGFloat, _ data: Data) { lock.withLock { kept = (doc, scale, data) } }
+        func clear() { lock.withLock { kept = nil } }
+    }
+    @ObservationIgnored private let lastExport = LastExport()
+
+    /// The draft as it was when it was asked for. Rendering and encoding a big one takes most of a second, so never on
+    /// the main thread.
     private struct Export {
         let doc: PolishDoc
         let source: CGImage
         let scale: CGFloat
-        let cached: Data?
-        let picture: ColorSet
+        let picture: PolishPicture
+        let last: LastExport
 
         func png() -> Data? {
-            cached ?? PolishRenderer.render(doc, source: source, scale: scale, reuseRedactions: false, picture: picture)
-                .flatMap(PolishRenderer.png)
+            if let data = last.data(doc, scale) { return data }
+            let data = autoreleasepool {
+                PolishRenderer.render(doc, source: source, scale: scale, reuseRedactions: false, picture: picture.colors).flatMap(PolishRenderer.png)
+            }
+            if let data { last.keep(doc, scale, data) }
+            return data
         }
     }
 
@@ -526,12 +538,13 @@ final class PolishModel {
         guard !findingRedactions, canUseCropDraft() else { return nil }
         if tool == .crop { tool = .select }
         rememberStyle()
-        let scale = exportScale
-        let cached = lastExport.flatMap { $0.doc == doc && $0.scale == scale ? $0.data : nil }
-        return Export(doc: doc, source: source, scale: scale, cached: cached, picture: pictureColors)
+        return Export(doc: doc, source: source, scale: PolishRenderer.exportScale(for: doc.style), picture: picture, last: lastExport)
     }
 
-    private static let copyQueue = DispatchQueue(label: "clipbubble.editor-copy", qos: .userInitiated)
+    private static let exportQueue = DispatchQueue(label: "clipbubble.editor-export", qos: .userInitiated)
+    /// Quitting right after Save still leaves the file.
+    static func finishSaving() { exportQueue.sync {} }
+
     @ObservationIgnored private var copyTicket = 0
     @ObservationIgnored private var copyWork: DispatchWorkItem?
 
@@ -539,7 +552,7 @@ final class PolishModel {
     func releaseCaches() {
         thumbnailWork?.cancel()
         thumbnailWork = nil
-        lastExport = nil
+        lastExport.clear()
         cancelExports()
     }
 
@@ -553,14 +566,24 @@ final class PolishModel {
         } else { run(self) }
     }
 
-    private func exportWhenReady(_ action: @escaping (PolishModel, Data) -> Void) {
+    private struct Failure: Error { let text: String }
+
+    /// Makes the PNG and does something with it off the main thread, then says how it went. Closing the window doesn't stop it.
+    private func export(_ use: @escaping (Data, PolishDoc) throws -> URL, then: @escaping (PolishModel, URL) -> Void) {
         whenReady { model, export in
-            guard let data = export.png() else {
-                model.say("Couldn't make the image", "exclamationmark.triangle")
-                return
+            Self.exportQueue.async {
+                let result = Result {
+                    guard let data = export.png() else { throw Failure(text: "Couldn't make the image") }
+                    return try use(data, export.doc)
+                }
+                DispatchQueue.main.async {
+                    switch result {
+                    case .success(let url): then(model, url)
+                    case .failure(let error):
+                        model.say((error as? Failure)?.text ?? "Couldn't save: \(error.localizedDescription)", "exclamationmark.triangle")
+                    }
+                }
             }
-            model.lastExport = (export.doc, export.scale, data)
-            action(model, data)
         }
     }
 
@@ -572,7 +595,7 @@ final class PolishModel {
         whenReady { model, export in
             guard ticket == model.copyTicket else { return }
             let work = DispatchWorkItem { [weak model] in
-                let data = autoreleasepool { export.png() }
+                let data = export.png()
                 DispatchQueue.main.async {
                     guard let model, model.copyTicket == ticket else { return }
                     model.copyWork = nil
@@ -587,7 +610,6 @@ final class PolishModel {
                         model.say("Couldn't copy the image", "exclamationmark.triangle")
                         return
                     }
-                    model.lastExport = (export.doc, export.scale, data)
                     model.copied = true
                     model.say("Copied", "checkmark")
                     if closeAfter {
@@ -603,7 +625,7 @@ final class PolishModel {
                 }
             }
             model.copyWork = work
-            Self.copyQueue.async(execute: work)
+            Self.exportQueue.async(execute: work)
         }
     }
 
@@ -611,32 +633,22 @@ final class PolishModel {
     func copyAndClose() { copy(closeAfter: true) }
 
     func save() {
-        exportWhenReady { model, data in
-            guard let url = PolishRenderer.saveURL(for: model.doc.source) else {
-                model.say("Couldn't find a folder for the saved copy", "exclamationmark.triangle")
-                return
-            }
-            do {
-                let parent = url.deletingLastPathComponent()
-                try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
-                guard let path = realpath(parent.path, nil) else {
-                    model.say("Couldn't find a folder for the saved copy", "exclamationmark.triangle")
-                    return
-                }
-                defer { free(path) }
-                let resolvedParent = URL(fileURLWithPath: String(cString: path), isDirectory: true)
-                guard !PolishHandoffs.contains(resolvedParent) else {
-                    model.say("Couldn't find a folder for the saved copy", "exclamationmark.triangle")
-                    return
-                }
-                let resolvedURL = resolvedParent.appendingPathComponent(url.lastPathComponent)
-                try data.write(to: resolvedURL, options: .withoutOverwriting)
-                model.onSaved(resolvedURL)
-                model.say("Saved as “\(resolvedURL.lastPathComponent)”", "square.and.arrow.down")
-            } catch {
-                model.say("Couldn't save: \(error.localizedDescription)", "exclamationmark.triangle")
-            }
-        }
+        export({ data, doc in
+            let noFolder = Failure(text: "Couldn't find a folder for the saved copy")
+            guard let url = PolishRenderer.saveURL(for: doc.source) else { throw noFolder }
+            let parent = url.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+            guard let path = realpath(parent.path, nil) else { throw noFolder }
+            defer { free(path) }
+            let folder = URL(fileURLWithPath: String(cString: path), isDirectory: true)
+            guard !PolishHandoffs.contains(folder) else { throw noFolder }
+            let saved = folder.appendingPathComponent(url.lastPathComponent)
+            try data.write(to: saved, options: .withoutOverwriting)
+            return saved
+        }, then: { model, url in
+            model.onSaved(url)
+            model.say("Saved as “\(url.lastPathComponent)”", "square.and.arrow.down")
+        })
     }
 
     /// Snapshot the current edits once. Rendering, PNG encoding and the temporary
@@ -652,18 +664,10 @@ final class PolishModel {
     }
 
     func share(_ show: @escaping (URL) -> Void) {
-        exportWhenReady { model, data in
-            if let url = model.handoff(data) { show(url) }
-        }
-    }
-
-    private func handoff(_ data: Data) -> URL? {
-        do {
-            return try PolishHandoffs.write(data, name: PolishRenderer.polishedFilename(base: name))
-        } catch {
-            say("Couldn't prepare the image", "exclamationmark.triangle")
-            return nil
-        }
+        let name = PolishRenderer.polishedFilename(base: self.name)
+        export({ data, _ in
+            do { return try PolishHandoffs.write(data, name: name) } catch { throw Failure(text: "Couldn't prepare the image") }
+        }, then: { _, url in show(url) })
     }
 
     func cancelExports() {

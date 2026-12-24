@@ -1651,6 +1651,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         capture?.finish()
         DB.scrubNow()
         screencapture?.restore()
+        PolishModel.finishSaving()
         PolishHandoffs.clear()
     }
 

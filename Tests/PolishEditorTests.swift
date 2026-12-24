@@ -270,6 +270,7 @@ func editorHandoffQuit() throws {
     defer { try? fm.removeItem(at: otherLaunch) }
     let model = PolishModel(url: handoff, image: image)
     model.save()
+    PolishModel.finishSaving()
 
     let app = AppDelegate()
     let quit = Notification(name: NSApplication.willTerminateNotification)
@@ -277,9 +278,11 @@ func editorHandoffQuit() throws {
     app.applicationWillTerminate(quit)
     check(fm.fileExists(atPath: handoff.path), "handoff quit preserves the current save location")
     defaults.set(folder.path, forKey: "polish.folder")
+    model.save()
     app.applicationWillTerminate(quit)
     check(PolishRenderer.load(folder.appendingPathComponent("quit polished.png")) != nil,
           "the editor's saved copy of a handoff original survives app quit")
+    check(PolishRenderer.load(folder.appendingPathComponent("quit polished 2.png")) != nil, "quitting right after Save still leaves the file")
     check(!fm.fileExists(atPath: launch.path) && fm.fileExists(atPath: otherLaunch.path),
           "app quit removes this launch folder and keeps other launches")
     check((try? PolishHandoffs.write(png, name: "late.png")) == nil && !fm.fileExists(atPath: launch.path),

@@ -1,7 +1,7 @@
 """The device-sync model and wire format shared with the Mac and Windows apps (docs/sync-protocol.md)."""
 import math
 import struct
-from dataclasses import dataclass, field
+from typing import NamedTuple, Tuple
 
 PROTO = 1
 MAX_FRAME = 4 << 20
@@ -14,8 +14,8 @@ class Malformed(Exception):
     pass
 
 
-@dataclass(frozen=True)
-class Stamp:
+# Tuples, since a history has tens of thousands of stamps and every link reads them all.
+class Stamp(NamedTuple):
     hash: str
     time: float
     deleted: bool
@@ -27,22 +27,20 @@ class Stamp:
         return self.time > other.time or (self.time == other.time and self.deleted and not other.deleted)
 
 
-@dataclass(frozen=True)
-class Blob:
+class Blob(NamedTuple):
     name: str
     size: int
     sha: str
 
 
-@dataclass(frozen=True)
-class Entry:
+class Entry(NamedTuple):
     hash: str
     time: float
     kind: str
     text: str
     source: str
     origin: str
-    blobs: tuple = ()
+    blobs: Tuple[Blob, ...] = ()
 
     @property
     def stamp(self):
@@ -53,8 +51,7 @@ class Entry:
         return sum(b.size for b in self.blobs)
 
 
-@dataclass(frozen=True)
-class Hello:
+class Hello(NamedTuple):
     proto: int
     device: str
     name: str
@@ -82,25 +79,31 @@ def is_bulk(frame):
     return frame[0] == CHUNK
 
 
+_U32 = struct.Struct(">I")
+_MARK = struct.Struct(">dB")  # a stamp's time and whether it's a delete
+
+
 class _W:
     def __init__(self):
-        self.parts = []
+        self.parts = [b""]  # the frame's length goes here
 
-    def u8(self, v): self.parts.append(struct.pack(">B", v))
-    def u32(self, v): self.parts.append(struct.pack(">I", v))
+    def u8(self, v): self.parts.append(bytes((v,)))
+    def u32(self, v): self.parts.append(_U32.pack(v))
     def i64(self, v): self.parts.append(struct.pack(">q", v))
     def f64(self, v): self.parts.append(struct.pack(">d", v))
 
     def bytes(self, b):
-        self.u32(len(b))
-        self.parts.append(bytes(b))
+        self.parts += (_U32.pack(len(b)), b)
 
     def str(self, s): self.bytes(s.encode("utf-8"))
 
     def stamp(self, s):
-        self.str(s.hash)
-        self.f64(s.time)
-        self.u8(1 if s.deleted else 0)
+        h = s.hash.encode("utf-8")
+        self.parts += (_U32.pack(len(h)), h, _MARK.pack(s.time, 1 if s.deleted else 0))
+
+    def frame(self):
+        self.parts[0] = _U32.pack(sum(map(len, self.parts)))
+        return b"".join(self.parts)
 
 
 def encode(frame):
@@ -135,8 +138,7 @@ def encode(frame):
         w.str(p[0]); w.str(p[1]); w.str(p[2])
     else:
         raise ValueError(code)
-    body = b"".join(w.parts)
-    return struct.pack(">I", len(body)) + body
+    return w.frame()
 
 
 class _R:
@@ -156,7 +158,7 @@ class _R:
         return b
 
     def u8(self): return self.take(1)[0]
-    def u32(self): return struct.unpack(">I", self.take(4))[0]
+    def u32(self): return _U32.unpack(self.take(4))[0]
     def i64(self): return struct.unpack(">q", self.take(8))[0]
 
     def f64(self):
@@ -173,11 +175,22 @@ class _R:
         except UnicodeDecodeError:
             raise Malformed()
 
-    def stamp(self):
-        h, t, d = self.str(), self.f64(), self.u8()
-        if d > 1:
+    def stamps(self, n):
+        """`n` stamps in a row, read in place: a summary holds one for every item of the week."""
+        d, at, out = self.d, self.at, []
+        try:
+            for _ in range(n):
+                start = at + 4
+                at = start + _U32.unpack_from(d, at)[0]
+                t, gone = _MARK.unpack_from(d, at)
+                if gone > 1 or not math.isfinite(t):
+                    raise Malformed()
+                out.append(Stamp(str(d[start:at], "utf-8"), t, gone == 1))
+                at += 9
+        except (struct.error, UnicodeDecodeError):
             raise Malformed()
-        return Stamp(h, t, d == 1)
+        self.at = at
+        return out
 
 
 def decode(body):
@@ -190,7 +203,7 @@ def decode(body):
         n = r.u32()
         if n > r.remaining // 13:
             raise Malformed()
-        p = [r.stamp() for _ in range(n)]
+        p = r.stamps(n)
     elif code == PUT:
         h, t, kind, text, source, origin = r.str(), r.f64(), r.str(), r.str(), r.str(), r.str()
         n = r.u32()
@@ -201,7 +214,7 @@ def decode(body):
             raise Malformed()
         p = Entry(h, t, kind, text, source, origin, blobs)
     elif code == TOMBSTONE:
-        p = r.stamp()
+        p = r.stamps(1)[0]
     elif code == FETCH:
         p = (r.str(), r.u32(), r.i64())
     elif code == CHUNK:
@@ -226,16 +239,19 @@ class FrameReader:
         self.buf = bytearray()
 
     def feed(self, data):
-        self.buf += data
-        out = []
-        while len(self.buf) >= 4:
-            n = struct.unpack(">I", self.buf[:4])[0]
+        buf, out, at = self.buf, [], 0
+        buf += data
+        while len(buf) - at >= 4:
+            n = _U32.unpack_from(buf, at)[0]
             if n == 0 or n > MAX_FRAME:
                 raise Malformed("frame length")
-            if len(self.buf) < 4 + n:
+            end = at + 4 + n
+            if len(buf) < end:
                 break
-            out.append(decode(bytes(self.buf[4:4 + n])))
-            del self.buf[:4 + n]
+            out.append(decode(bytes(memoryview(buf)[at + 4:end])))
+            at = end
+        if at:
+            del buf[:at]
         return out
 
 
@@ -254,4 +270,5 @@ def reconcile(local, remote):
     for s in remote:
         if s.beats(theirs.get(s.hash)):
             theirs[s.hash] = s
-    return [s for s in local if s.beats(theirs.get(s.hash))]
+    # Most are the same on both sides, and comparing is quicker than asking which wins.
+    return [s for s in local if (other := theirs.get(s.hash)) != s and s.beats(other)]

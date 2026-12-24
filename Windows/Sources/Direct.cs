@@ -157,10 +157,22 @@ sealed class DirectPeers
     public DirectPeers(string directory)
     {
         path = Path.Combine(directory, "direct-peers.json");
-        peers = File.Exists(path) ? Store.Json.Deserialize<DirectPeer[]>(Store.ReadText(path))
-            ?? Array.Empty<DirectPeer>() : Array.Empty<DirectPeer>();
-        peers = peers.Where(p => p is { Valid: true }).ToArray();
+        var saved = File.Exists(path) ? Json.Read(Store.ReadText(path)) ?? Array.Empty<object>() : Array.Empty<object>();
+        peers = (saved as object?[] ?? throw new ArgumentException("This isn't a list of devices."))
+            .OfType<Dictionary<string, object?>>().Select(Peer).Where(p => p.Valid).ToArray();
     }
+
+    static DirectPeer Peer(Dictionary<string, object?> d) => new()
+    {
+        Id = DirectWire.Field(d, "Id"), Name = DirectWire.Field(d, "Name"), Os = DirectWire.Field(d, "Os"),
+        Fingerprint = DirectWire.Field(d, "Fingerprint"), Port = d.TryGetValue("Port", out var port) && port is int n ? n : 0,
+        Addresses = d.TryGetValue("Addresses", out var all) && all is object?[] list ? list.OfType<string>().ToArray() : Array.Empty<string>(),
+    };
+
+    static Dictionary<string, object?> Fields(DirectPeer p) => new()
+    {
+        ["Id"] = p.Id, ["Name"] = p.Name, ["Os"] = p.Os, ["Fingerprint"] = p.Fingerprint, ["Addresses"] = p.Addresses, ["Port"] = p.Port,
+    };
 
     public DirectPeer[] All() { lock (gate) return peers.Select(Copy).ToArray(); }
     public DirectPeer? ById(string id) { lock (gate) return Find(p => p.Id == id); }
@@ -190,7 +202,7 @@ sealed class DirectPeers
     void Write(DirectPeer[] next)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        Store.WriteAtomic(path, Encoding.UTF8.GetBytes(Store.Json.Serialize(next)));
+        Store.WriteAtomic(path, Encoding.UTF8.GetBytes(Json.Write(next.Select(Fields))));
         peers = next;
     }
 }
@@ -236,14 +248,10 @@ static class DirectWire
             {
                 try
                 {
-                    return Store.Json.Deserialize<Dictionary<string, object?>>(Utf8.GetString(bytes, 0, n))
+                    return Json.Object(Utf8.GetString(bytes, 0, n))
                         ?? throw new IOException("Missing Direct preamble.");
                 }
-                catch (Exception e) when (e is ArgumentException or InvalidOperationException
-#if !NETFRAMEWORK
-                    or System.Text.Json.JsonException
-#endif
-                ) { throw new IOException("Invalid Direct preamble.", e); }
+                catch (ArgumentException e) { throw new IOException("Invalid Direct preamble.", e); }
             }
             if (n < MaxLine) bytes[n] = b[0];
         }
@@ -252,7 +260,7 @@ static class DirectWire
 
     public static Task Write(Stream stream, Dictionary<string, object?> fields)
     {
-        var data = Utf8.GetBytes(Store.Json.Serialize(fields) + "\n");
+        var data = Utf8.GetBytes(Json.Write(fields) + "\n");
         if (data.Length > MaxLine + 1) throw new IOException("Direct preamble is too long.");
         return stream.WriteAsync(data, 0, data.Length);
     }

@@ -283,7 +283,7 @@ static class Apps
 
     static Dictionary<string, string> Load()
     {
-        try { return Store.Json.Deserialize<Dictionary<string, string>>(Store.ReadText(File)) ?? new(); }
+        try { return (Json.Object(Store.ReadText(File)) ?? new()).Where(p => p.Value is string).ToDictionary(p => p.Key, p => (string)p.Value!); }
         catch (Exception e) when (e is IOException or ArgumentException or InvalidOperationException or UnauthorizedAccessException) { return new(); }
     }
 
@@ -321,7 +321,7 @@ static class Apps
         {
             if (PathsByName.TryGetValue(name, out var known) && known == exe) return name;
             PathsByName[name] = exe;
-            try { Store.WriteAtomic(File, Encoding.UTF8.GetBytes(Store.Json.Serialize(PathsByName))); }
+            try { Store.WriteAtomic(File, Encoding.UTF8.GetBytes(Json.Write(PathsByName))); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
         }
         return name;

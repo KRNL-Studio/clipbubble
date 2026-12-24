@@ -80,6 +80,51 @@ static partial class Program
             try { Updater.Parse(macOnly); Check(false, "a release without the exe isn't offered"); }
             catch (InvalidOperationException) { }
         }),
+        ("JSON is read and written as .NET Framework's serializer did", () =>
+        {
+            var old = new JavaScriptSerializer { MaxJsonLength = int.MaxValue, RecursionLimit = 64 };
+            var rnd = new Random(3);
+            string Word() => new string(Enumerable.Range(0, rnd.Next(12)).Select(_ => rnd.Next(4) switch
+            {
+                0 => (char)rnd.Next(0x20, 0x7f), 1 => (char)rnd.Next(0, 0x100), 2 => (char)rnd.Next(0x2020, 0x2030), _ => "\"\\/'<>&\n\r\t"[rnd.Next(10)],
+            }).ToArray());
+            object? Value(int depth) => rnd.Next(depth < 4 ? 11 : 8) switch
+            {
+                0 => null, 1 => true, 2 => false, 3 => rnd.Next() - rnd.Next(), 4 => rnd.Next() * 5_000_000_000L, 5 => rnd.Next() / 1000m,
+                6 => (rnd.NextDouble() - 0.5) * Math.Pow(10, rnd.Next(-30, 30)), 7 => Word(),
+                8 => Enumerable.Range(0, rnd.Next(4)).Select(_ => Value(depth + 1)).ToArray(),
+                9 => Enumerable.Range(0, rnd.Next(4)).Select(_ => Word()).ToArray(),
+                _ => Map(depth + 1),
+            };
+            Dictionary<string, object?> Map(int depth)
+            {
+                var d = new Dictionary<string, object?>();
+                for (var n = rnd.Next(5); n > 0; n--) d[Word()] = Value(depth);
+                return d;
+            }
+            static bool Same(object? a, object? b) => (a, b) switch
+            {
+                (Dictionary<string, object> x, Dictionary<string, object> y) => x.Count == y.Count && x.All(p => y.TryGetValue(p.Key, out var v) && Same(p.Value, v)),
+                (object[] x, object[] y) => x.Length == y.Length && x.Zip(y, Same).All(s => s),
+                _ => Equals(a, b),   // the type counts too: 1 isn't 1.0
+            };
+            for (var n = 0; n < 3000; n++)
+            {
+                var value = Map(0);
+                var text = old.Serialize(value);
+                Check(Json.Write(value) == text, "written: " + text);
+                Check(Same(old.DeserializeObject(text), Json.Read(text)), "read: " + text);
+            }
+            foreach (var number in new[] { "0", "-0", "1.50", "1e3", "1E-7", "2147483648", "-9223372036854775809", "123456789012345678901234567890", "0.1234567890123456789012345678901" })
+                Check(Same(old.DeserializeObject(number), Json.Read(number)), "number " + number);
+
+            var dir = Path.Combine(Home, "json-peers");
+            var peers = new DirectPeers(dir);
+            peers.Save(new DirectPeer { Id = Guid.NewGuid().ToString("D"), Name = "Sam's <PC>", Os = "windows", Fingerprint = new string('a', 64), Addresses = new[] { "10.0.0.2", "fe80::1" }, Port = 4242 });
+            Check(File.ReadAllText(Path.Combine(dir, "direct-peers.json")) == old.Serialize(peers.All()), "linked devices are saved as before");
+            var again = new DirectPeers(dir).All().Single();
+            Check(old.Serialize(new[] { again }) == old.Serialize(peers.All()), "and read back whole");
+        }),
         ("schema matches the Mac app", () =>
         {
             using (new Db()) { }

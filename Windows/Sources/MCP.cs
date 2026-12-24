@@ -96,7 +96,7 @@ Verify the registration by listing the available tool names. Reload MCP servers 
         {
             if (line.Trim().Length == 0) continue;
             Dictionary<string, object?>? msg;
-            try { msg = Store.Json.Deserialize<Dictionary<string, object?>>(line); }
+            try { msg = Json.Object(line); }
             catch (Exception) { msg = null; }   // however it fails to parse
             if (msg == null)   // not a JSON object (`null` parses, but isn't one either): say so and keep serving
             {
@@ -249,7 +249,7 @@ Verify the registration by listing the available tool names. Reload MCP servers 
 
     static void Send(Stream output, Dictionary<string, object> obj)
     {
-        var bytes = Encoding.UTF8.GetBytes(Store.Json.Serialize(obj) + "\n");
+        var bytes = Encoding.UTF8.GetBytes(Json.Write(obj) + "\n");
         output.Write(bytes, 0, bytes.Length);
         output.Flush();
     }

@@ -6,7 +6,6 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
-using System.Web.Script.Serialization;
 
 namespace ClipBubble;
 
@@ -79,8 +78,6 @@ static partial class Store
     /// (a broken WebP, for one) arrive as COMException.
     public static bool Unreadable(Exception e) =>
         e is IOException or UnauthorizedAccessException or NotSupportedException or FormatException or ArgumentException or COMException or OutOfMemoryException;
-
-    public static readonly JavaScriptSerializer Json = new() { MaxJsonLength = int.MaxValue, RecursionLimit = 64 };
 
     /// Waits (up to 2 s) while another app still has the file open for writing, like a screenshot tool saving it.
     /// A half-written picture never matches its copy.
@@ -570,7 +567,7 @@ sealed partial class Db : IDisposable
         var json = Path.Combine(Paths.Dir, "forgotten.json");
         if (!System.IO.File.Exists(json)) return true;
         Dictionary<string, object?> old;
-        try { old = Store.Json.Deserialize<Dictionary<string, object?>>(Store.ReadText(json)) ?? new(); }
+        try { old = Json.Object(Store.ReadText(json)) ?? new(); }
         catch (Exception e) when (e is ArgumentException or InvalidOperationException) { old = new(); }   // not JSON: nothing to keep
         static double Seconds(object? ms)
         {
@@ -660,7 +657,7 @@ static class Prefs
     static Dictionary<string, object?>? Load()
     {
         if (!System.IO.File.Exists(File)) return new();
-        try { return Store.Json.Deserialize<Dictionary<string, object?>>(Store.ReadText(File)) ?? new(); }
+        try { return Json.Object(Store.ReadText(File)) ?? new(); }
         catch (Exception e) when (e is IOException or ArgumentException or InvalidOperationException or UnauthorizedAccessException) { return null; }
     }
 
@@ -678,7 +675,7 @@ static class Prefs
         var next = new Dictionary<string, object?>(values);
         if (value == null) next.Remove(key); else next[key] = value;
         Directory.CreateDirectory(Paths.Dir);
-        Store.WriteAtomic(File, Encoding.UTF8.GetBytes(Store.Json.Serialize(next)));
+        Store.WriteAtomic(File, Encoding.UTF8.GetBytes(Json.Write(next)));
         values = next;
     }
 

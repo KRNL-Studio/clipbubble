@@ -113,11 +113,11 @@ sealed class Updater
 
     public static Release Parse(string json)
     {
-        var o = Store.Json.DeserializeObject(json) as Dictionary<string, object>;
+        var o = Json.Object(json);
         var tag = o?.TryGetValue("tag_name", out var t) == true ? t as string : null;
         var page = o?.TryGetValue("html_url", out var p) == true ? p as string : null;
         var exe = (o?.TryGetValue("assets", out var a) == true ? a as object[] : null)?
-            .OfType<Dictionary<string, object>>()
+            .OfType<Dictionary<string, object?>>()
             .FirstOrDefault(x => x.TryGetValue("name", out var n) && n as string == "ClipBubble.exe")?["browser_download_url"] as string;
         if (tag == null || page == null || exe == null) throw new InvalidOperationException("the latest release has no Windows download");
         return new Release(tag.TrimStart('v'), exe, page);

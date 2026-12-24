@@ -52,7 +52,7 @@ static class Mascots
     {
         if (!Directory.Exists(Dir)) return new();
         return Directory.GetFiles(Dir, "*.json")
-            .Select(f => { try { return Mascot.FromJson(Store.Json.Deserialize<Dictionary<string, object?>>(Store.ReadText(f))); } catch (Exception e) when (e is IOException or ArgumentException or InvalidOperationException) { return null; } })
+            .Select(f => { try { return Mascot.FromJson(Json.Object(Store.ReadText(f))); } catch (Exception e) when (e is IOException or ArgumentException or InvalidOperationException) { return null; } })
             .OfType<Mascot>()
             .OrderBy(m => m.Name, StringComparer.CurrentCultureIgnoreCase)
             .ToList();
@@ -62,7 +62,7 @@ static class Mascots
 
     static Dictionary<string, object?> Preferences()
     {
-        try { return Store.Json.Deserialize<Dictionary<string, object?>>(Store.ReadText(Settings)) ?? new(); }
+        try { return Json.Object(Store.ReadText(Settings)) ?? new(); }
         catch (Exception e) when (e is IOException or ArgumentException or InvalidOperationException or UnauthorizedAccessException) { return new(); }
     }
 
@@ -81,7 +81,7 @@ static class Mascots
         Directory.CreateDirectory(Paths.Dir);
         var values = Preferences();
         values["mascot"] = id;
-        Store.WriteAtomic(Settings, Encoding.UTF8.GetBytes(Store.Json.Serialize(values)));
+        Store.WriteAtomic(Settings, Encoding.UTF8.GetBytes(Json.Write(values)));
         Notify();
     }
 
@@ -159,7 +159,7 @@ static class Mascots
                 values[state] = value!;
             }
             var m = new Mascot(id, name, kind, kind == "blob" ? color : null, values.GetValueOrDefault("idle"), values.GetValueOrDefault("hover"), values.GetValueOrDefault("active"));
-            Store.WriteAtomic(Path.Combine(Dir, id + ".json"), Encoding.UTF8.GetBytes(Store.Json.Serialize(m.ToJson())));
+            Store.WriteAtomic(Path.Combine(Dir, id + ".json"), Encoding.UTF8.GetBytes(Json.Write(m.ToJson())));
             Notify();
             return m;
         }

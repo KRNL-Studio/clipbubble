@@ -10,6 +10,6 @@
     <NoWarn>$(NoWarn);CA1416</NoWarn>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="..\Sources\Sync.cs;..\Sources\Link.cs;..\Sources\Store.cs;..\Sources\Search.cs;..\Sources\Qr.cs;..\Sources\Pairing.cs;..\Sources\Direct.cs;..\Sources\Pro.cs;..\Tests\ProTests.cs;..\Tests\Bench.cs;*.cs" />
+    <Compile Include="..\Sources\Sync.cs;..\Sources\Link.cs;..\Sources\Store.cs;..\Sources\Search.cs;..\Sources\Json.cs;..\Sources\Qr.cs;..\Sources\Pairing.cs;..\Sources\Direct.cs;..\Sources\Pro.cs;..\Tests\ProTests.cs;..\Tests\Bench.cs;*.cs" />
   </ItemGroup>
 </Project>

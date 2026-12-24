@@ -218,7 +218,7 @@ sealed class Pairing
         string? phone = null;
         try
         {
-            var req = Store.Json.Deserialize<Dictionary<string, object>>(line);
+            var req = Json.Object(line);
             if (req != null && req.TryGetValue("code", out var got) && got is string given && SameCode(given)
                 && req.TryGetValue("key", out var k) && k is string key && req.TryGetValue("name", out var nm) && nm is string phoneName)
             {
@@ -244,7 +244,7 @@ sealed class Pairing
         }
         try
         {
-            var out_ = Encoding.UTF8.GetBytes(Store.Json.Serialize(reply) + "\n");
+            var out_ = Encoding.UTF8.GetBytes(Json.Write(reply) + "\n");
             stream.Write(out_, 0, out_.Length);
         }
         catch (IOException) { }

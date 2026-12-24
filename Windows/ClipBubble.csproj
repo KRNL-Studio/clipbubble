@@ -18,7 +18,6 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="Sources\*.cs" />
-    <Reference Include="System.Web.Extensions" />
     <EmbeddedResource Include="..\Assets\mark.svg" LogicalName="ClipBubble.Mark.svg" />
     <Resource Include="..\Assets\KRNL\*.ttf"><Link>Fonts\%(Filename)%(Extension)</Link></Resource>
     <Resource Include="..\Assets\KRNL\*.txt"><Link>Fonts\%(Filename)%(Extension)</Link></Resource>

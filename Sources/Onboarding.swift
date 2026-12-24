@@ -278,13 +278,9 @@ final class AccessibilityDragPanel: NSPanel {
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         isMovableByWindowBackground = true
 
-        let container = panelContainer(frame: frame, radius: 18)
-        let host = ClickThroughHostingView(rootView: AccessibilityDragCard(dismiss: dismiss))
-        host.frame = container.bounds
-        host.autoresizingMask = [.width, .height]
-        container.addSubview(host)
-        container.layoutSubtreeIfNeeded()
-        contentView = container
+        let card = hosted(AccessibilityDragCard(dismiss: dismiss), size: frame.size, radius: 18)
+        card.layoutSubtreeIfNeeded()
+        contentView = card
     }
 
     override var canBecomeKey: Bool { false }
@@ -405,7 +401,7 @@ private struct AccessibilityDragCard: View {
 }
 
 struct OnboardingView: View {
-    @ObservedObject var model: Model
+    let model: Model
     @ObservedObject var state: OnboardingState
     let openAccessibilitySettings: () -> Void
     let finish: (AppPage) -> Void

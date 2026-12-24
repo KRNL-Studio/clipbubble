@@ -39,8 +39,8 @@ func undoTests() {
     // From the History window, with the same undo.
     browser.selection = browser.clips[2].id
     browser.delete(browser.clips[2])
-    check(browser.count == 3 && browser.selected?.text == "four" && model.leaving.count == 1, "History deletes the same way")
-    check(browser.undoDelete() && browser.count == 4 && browser.selected?.text == "three", "and brings it back selected")
+    check(browser.results.count == 3 && browser.selected?.text == "four" && model.leaving.count == 1, "History deletes the same way")
+    check(browser.undoDelete() && browser.results.count == 4 && browser.selected?.text == "three", "and brings it back selected")
     check(!browser.undoDelete(), "once")
 
     // Time's up.
@@ -149,14 +149,14 @@ func pictureTests() {
     db.saveWords("", hash: blank.hash)
     let model = Model(), browser = HistoryBrowser(model: model)
     model.query = "48213"
-    check(model.clips.map(\.hash) == [receipt.hash] && model.matches[receipt.hash]?.hit == "48213", "Quick Search finds it and shows where")
+    check(model.clips.map(\.hash) == [receipt.hash] && model.results.matches[receipt.hash]?.hit == "48213", "Quick Search finds it and shows where")
     browser.query = "receipt order"
-    check(browser.clips.map(\.hash) == [receipt.hash] && browser.matches[receipt.hash]?.hit.lowercased() == "receipt order",
+    check(browser.clips.map(\.hash) == [receipt.hash] && browser.results.matches[receipt.hash]?.hit.lowercased() == "receipt order",
           "History does too, across a line break")
     model.query = "Screenshot"
-    check(model.clips.count == 2 && model.matches.isEmpty, "a match by name or app is shown as usual")
+    check(model.clips.count == 2 && model.results.matches.isEmpty, "a match by name or app is shown as usual")
     model.query = ""
-    check(model.matches.isEmpty, "and so is everything without a search")
+    check(model.results.matches.isEmpty, "and so is everything without a search")
 
     func parts(_ text: String, _ query: String) -> [String]? { PictureMatch(text, query: query).map { [$0.before, $0.hit, $0.after] } }
     check(parts("Total due today is 42.50 EUR", "42.5") == ["…due today is ", "42.5", "0 EUR"], "a match starts at a word, got \(parts("Total due today is 42.50 EUR", "42.5") ?? [])")

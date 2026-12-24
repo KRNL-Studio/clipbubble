@@ -132,13 +132,6 @@ protocol ProVault: AnyObject {
     @discardableResult func write(_ record: ProRecord) -> Bool
 }
 
-final class MemoryVault: ProVault {
-    var record: ProRecord?
-    init(_ record: ProRecord? = nil) { self.record = record }
-    func read() -> ProRecord? { record }
-    func write(_ record: ProRecord) -> Bool { self.record = record; return true }
-}
-
 /// One Keychain item. Builds without a provisioned App ID use the login Keychain, without ever showing a prompt.
 final class KeychainVault: ProVault {
     private let service = "studio.krnl.clipbubble.pro"

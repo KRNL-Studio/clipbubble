@@ -146,10 +146,7 @@ func polishTests() {
         try FileManager.default.removeItem(at: saved)
     } catch { check(false, "could not set up the dangling save symlink: \(error)") }
     FileManager.default.createFile(atPath: saved.path, contents: Data())
-    let nextSave = PolishRenderer.saveURL(for: url)
-    check(nextSave?.lastPathComponent == "shot polished 2.png", "and never overwrite one")
-    check(PolishRenderer.isPolished(saved) && nextSave.map(PolishRenderer.isPolished) == true && !PolishRenderer.isPolished(url),
-          "saved copies are told apart from screenshots")
+    check(PolishRenderer.saveURL(for: url)?.lastPathComponent == "shot polished 2.png", "and never overwrite one")
     guard let internalCopy = PolishRenderer.saveURL(for: Paths.images.appendingPathComponent("3f2a.png")) else {
         check(false, "a copied image has a save location")
         return

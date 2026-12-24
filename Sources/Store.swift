@@ -19,7 +19,8 @@ struct Clip: Identifiable, Hashable {
     var imagePath: String? { kind == "image" ? file : paths.first(where: isImagePath) }
 }
 
-let imageExts: Set<String> = ["png", "jpg", "jpeg", "heic", "tiff", "tif", "gif", "webp", "bmp"]
+/// Likeliest first: looking for pictures tries them in this order.
+let imageExts = ["png", "jpg", "jpeg", "heic", "tiff", "tif", "gif", "webp", "bmp"]
 func isImagePath(_ p: String) -> Bool { imageExts.contains((p as NSString).pathExtension.lowercased()) }
 
 private let hexDigits = Array("0123456789abcdef".utf8)
@@ -40,6 +41,34 @@ enum Paths {
         ?? Platform.dataDir
     static let images = dir.appendingPathComponent("images")
     static let db = dir.appendingPathComponent("clips.sqlite")
+}
+
+/// Whether `text` has `wanted` in it, whatever the case of A to Z. It finds what LIKE '%…%' finds, looking at 16 bytes at
+/// a time: a search reads every item there is, for every letter typed.
+private func holds(_ text: UnsafeBufferPointer<UInt8>, _ wanted: UnsafeBufferPointer<UInt8>) -> Bool {
+    typealias Block = SIMD16<UInt8>
+    let n = wanted.count, last = text.count - n
+    guard n > 0 else { return true }
+    guard last >= 0, let t = text.baseAddress else { return false }
+    func upper(_ c: UInt8) -> UInt8 { c >= 97 && c <= 122 ? c - 32 : c }
+    func lower(_ c: UInt8) -> UInt8 { c >= 65 && c <= 90 ? c + 32 : c }
+    func same(at i: Int) -> Bool {
+        for k in 0..<n where upper(t[i + k]) != upper(wanted[k]) { return false }
+        return true
+    }
+    // Only places where both the first and the last letter fit are worth a closer look.
+    let a = Block(repeating: upper(wanted[0])), b = Block(repeating: lower(wanted[0]))
+    let y = Block(repeating: upper(wanted[n - 1])), z = Block(repeating: lower(wanted[n - 1]))
+    let raw = UnsafeRawPointer(t)
+    var i = 0
+    while i + 16 <= last + 1 {
+        let first = raw.loadUnaligned(fromByteOffset: i, as: Block.self), end = raw.loadUnaligned(fromByteOffset: i + n - 1, as: Block.self)
+        let fits = unsafeBitCast(((first .== a) .| (first .== b)) .& ((end .== y) .| (end .== z)), to: SIMD2<UInt64>.self)
+        if fits.x | fits.y != 0 { for k in i..<i + 16 where same(at: k) { return true } }
+        i += 16
+    }
+    while i <= last { if same(at: i) { return true }; i += 1 }
+    return false
 }
 
 private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
@@ -63,6 +92,12 @@ final class DB {
         try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: Paths.dir.path)
         guard sqlite3_open(Paths.db.path, &h) == SQLITE_OK else { return }
         sqlite3_busy_timeout(h, Int32(timeout * 1000))
+        sqlite3_create_function_v2(h, "holds", 2, SQLITE_UTF8 | SQLITE_DETERMINISTIC, nil, { context, _, values in
+            guard let text = sqlite3_value_text(values![0]), let wanted = sqlite3_value_text(values![1]) else { return sqlite3_result_int(context, 0) }
+            let found = holds(UnsafeBufferPointer(start: text, count: Int(sqlite3_value_bytes(values![0]))),
+                              UnsafeBufferPointer(start: wanted, count: Int(sqlite3_value_bytes(values![1]))))
+            sqlite3_result_int(context, found ? 1 : 0)
+        }, nil, nil, nil)
         sqlite3_exec(h, "PRAGMA journal_mode=WAL", nil, nil, nil)
         // Overwrite what's deleted instead of only unlinking it: these are private copies.
         sqlite3_exec(h, "PRAGMA secure_delete=ON", nil, nil, nil)
@@ -137,12 +172,8 @@ final class DB {
     }
 
     private func prepare(_ sql: String, _ args: [Any?]) -> OpaquePointer? {
-        Self.prepare(h, sql, args)
-    }
-
-    static func prepare(_ db: OpaquePointer?, _ sql: String, _ args: [Any?]) -> OpaquePointer? {
         var s: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &s, nil) == SQLITE_OK else { return nil }
+        guard sqlite3_prepare_v2(h, sql, -1, &s, nil) == SQLITE_OK else { return nil }
         for (i, a) in args.enumerated() {
             let idx = Int32(i + 1)
             let result: Int32
@@ -174,13 +205,13 @@ final class DB {
         return sqlite3_step(s) == SQLITE_ROW ? Int(sqlite3_column_int64(s, 0)) : 0
     }
 
-    /// How many items matching these filters are kept from before the last `hours`: what a free desktop hides.
-    func count(kind: String?, source: String?, query: String?, olderThanHours hours: Double) -> Int {
-        let (filter, args) = Self.clipFilter(kind: kind, source: source, query: query)
-        guard let s = prepare("SELECT COUNT(*) FROM clips " + filter + " AND created < ?",
-                              args + [Date().timeIntervalSince1970 - hours * 3600]) else { return 0 }
+    /// How many items match these filters. `olderThanHours` counts only what a free desktop hides. Nil when history couldn't be read.
+    func count(kind: String?, source: String?, query: String?, sinceHours: Double? = nil, olderThanHours: Double? = nil) -> Int? {
+        let (filter, args) = Self.clipFilter(kind: kind, source: source, query: query, sinceHours: sinceHours)
+        let older = olderThanHours.map { [Date().timeIntervalSince1970 - $0 * 3600] } ?? []
+        let s = prepare("SELECT COUNT(*) FROM clips " + filter + (older.isEmpty ? "" : " AND created < ?"), args + older)
         defer { sqlite3_finalize(s) }
-        return sqlite3_step(s) == SQLITE_ROW ? Int(sqlite3_column_int64(s, 0)) : 0
+        return sqlite3_step(s) == SQLITE_ROW ? Int(sqlite3_column_int64(s, 0)) : nil
     }
 
     private func select(_ tail: String, _ args: [Any?], preview: Bool = false) -> [Clip] {
@@ -202,7 +233,7 @@ final class DB {
         }
     }
 
-    static func readClip(_ s: OpaquePointer?) -> Clip {
+    private static func readClip(_ s: OpaquePointer?) -> Clip {
         func col(_ i: Int32) -> String { sqlite3_column_text(s, i).map { String(cString: $0) } ?? "" }
         return Clip(id: sqlite3_column_int64(s, 0), kind: col(1), text: col(2),
                     file: sqlite3_column_type(s, 3) == SQLITE_NULL ? nil : col(3),
@@ -333,13 +364,27 @@ final class DB {
         }
     }
 
-    static func clipFilter(kind: String?, source: String?, query: String?, sinceHours: Double? = nil) -> (String, [Any?]) {
+    /// A page of what matches, newest first, after `cursor`; or just `id`, if it matches. Nil when history couldn't be read.
+    func page(kind: String?, source: String?, query: String?, sinceHours: Double?, after cursor: Clip? = nil, id: Int64? = nil, limit: Int) -> [Clip]? {
+        var (filter, args) = Self.clipFilter(kind: kind, source: source, query: query, sinceHours: sinceHours)
+        if let cursor {
+            // The ID breaks ties when several clips share a timestamp.
+            filter += " AND (created, id) < (?, ?)"
+            args += [cursor.created.timeIntervalSince1970, cursor.id]
+        }
+        if let id {
+            filter += " AND id = ?"
+            args.append(id)
+        }
+        return selectChecked(filter + " ORDER BY created DESC, id DESC LIMIT ?", args + [limit])
+    }
+
+    private static func clipFilter(kind: String?, source: String?, query: String?, sinceHours: Double? = nil) -> (String, [Any?]) {
         var filter = "WHERE created >= ?"
         var args: [Any?] = [Date().timeIntervalSince1970 - (sinceHours.map { $0 * 3600 } ?? Self.retention)]
         if kind == "image" {
             // Image files (like screenshots) count as images too.
-            filter += " AND (kind = 'image' OR (kind = 'file' AND (" +
-                imageExts.map { "text LIKE '%.\($0)'" }.joined(separator: " OR ") + ")))"
+            filter += " AND " + pictures
         } else if let kind {
             filter += " AND kind = ?"
             args.append(kind)
@@ -349,13 +394,10 @@ final class DB {
             args += [source, source]
         }
         if let query, !query.isEmpty {
-            // Match % and _ literally: search is plain text, not a pattern.
-            let q = "%" + query.replacingOccurrences(of: "\\", with: "\\\\")
-                .replacingOccurrences(of: "%", with: "\\%").replacingOccurrences(of: "_", with: "\\_") + "%"
-            filter += " AND (text LIKE ? ESCAPE '\\' OR source LIKE ? ESCAPE '\\'"
-                // Words that wrapped onto the next line in the picture are still next to each other.
-                + " OR hash IN (SELECT hash FROM words WHERE replace(replace(text, char(10), ' '), '  ', ' ') LIKE ? ESCAPE '\\'))"
-            args += [q, q, q]
+            // Words that wrapped onto the next line in the picture are still next to each other.
+            let words = query.contains(" ") ? "replace(replace(text, char(10), ' '), '  ', ' ')" : "text"
+            filter += " AND (holds(text, ?) OR holds(source, ?) OR hash IN (SELECT hash FROM words WHERE holds(\(words), ?)))"
+            args += [query, query, query]
         }
         return (filter + leaving.sql + Prefs.hiddenSQL, args)
     }
@@ -444,15 +486,18 @@ final class DB {
 
     /// Check references after the deletion commits, under a write lock so another row can't claim a file during cleanup.
     private func cleanFiles(_ rows: [Clip], sweepBefore cutoff: Double? = nil) {
-        guard cutoff != nil || rows.contains(where: {
-            $0.kind == "image" && $0.file != nil || Platform.os == "ios" && $0.kind == "file"
-        }) else { return }
-        _ = transaction {
-            guard let kept = referencedFiles() else { return false }
-            removeFiles(rows, keeping: kept)
-            if let cutoff { sweep(before: cutoff, keeping: kept) }
-            return true
+        let owned = rows.contains { $0.kind == "image" && $0.file != nil || Platform.os == "ios" && $0.kind == "file" }
+        // Mostly there's nothing old lying around, and no need to look up what every item refers to.
+        let old = cutoff.map(leftovers) ?? []
+        if owned || !old.isEmpty {
+            _ = transaction {
+                guard let kept = referencedFiles() else { return false }
+                removeFiles(rows, keeping: kept)
+                remove(old, keeping: kept)
+                return true
+            }
         }
+        if cutoff == .infinity { rmdir(Self.incoming.path) }
     }
 
     private func referencedFiles() -> Set<String>? {
@@ -619,28 +664,28 @@ final class DB {
         scrub()
     }
 
-    /// Clean orphan images and abandoned staging files. Clear all also removes recent staging files.
-    private func sweep(before cutoff: Double, keeping kept: Set<String>) {
-        let incoming = Paths.dir.appendingPathComponent("incoming")
-        let clearIncoming = cutoff == .infinity
-        for dir in clearIncoming ? [incoming] : [Paths.images, incoming] {
-            for f in (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? [] {
-                guard !kept.contains(f.resolvingSymlinksInPath().path),
-                      let at = try? f.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
-                      at.timeIntervalSince1970 < cutoff else { continue }
-                if dir == incoming {
-                    let fd = open(f.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW)
-                    guard fd >= 0 else { continue }
-                    if flock(fd, LOCK_EX | LOCK_NB) == 0 { unlink(f.path) }
-                    close(fd)
-                } else {
-                    unlink(f.path)
-                }
+    private static let incoming = Paths.dir.appendingPathComponent("incoming")
+
+    /// Stored images and staging files from before `cutoff`, which may have been abandoned. For Clear all, every staging file.
+    private func leftovers(before cutoff: Double) -> [URL] {
+        (cutoff == .infinity ? [Self.incoming] : [Paths.images, Self.incoming]).flatMap { dir in
+            ((try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []).filter { f in
+                let at = try? f.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+                return at.map { $0.timeIntervalSince1970 < cutoff } ?? false
             }
         }
-        if clearIncoming { rmdir(incoming.path) }
     }
 
+    private func remove(_ old: [URL], keeping kept: Set<String>) {
+        for f in old where !kept.contains(f.resolvingSymlinksInPath().path) {
+            guard f.deletingLastPathComponent().lastPathComponent == Self.incoming.lastPathComponent else { unlink(f.path); continue }
+            // Locked while something is still arriving in it.
+            let fd = open(f.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW)
+            guard fd >= 0 else { continue }
+            if flock(fd, LOCK_EX | LOCK_NB) == 0 { unlink(f.path) }
+            close(fd)
+        }
+    }
 }
 
 /// What gets saved. Off means it isn't captured and existing items are hidden everywhere, MCP included.

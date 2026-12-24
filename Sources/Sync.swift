@@ -108,9 +108,6 @@ enum Frame: Equatable {
         }
     }
 
-    /// File chunks queue behind everything else, so a copy never waits on a transfer.
-    var isBulk: Bool { if case .chunk = self { true } else { false } }
-
     func encoded() -> Data {
         var w = Writer()
         w.u8(code)

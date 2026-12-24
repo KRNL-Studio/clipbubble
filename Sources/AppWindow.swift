@@ -1,7 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
 import Combine
-import SQLite3
 import SwiftUI
 
 // MARK: - Pages
@@ -237,7 +236,9 @@ final class AppWindow: NSObject, NSWindowDelegate {
     }
 
     private func installMainContent(in w: NSWindow) {
-        w.contentViewController = NSHostingController(rootView: AppRootView(model: model, nav: nav, history: history).environmentObject(nav))
+        let main = NSHostingController(rootView: AppRootView(model: model, nav: nav, history: history).environmentObject(nav))
+        main.sizingOptions = []
+        w.contentViewController = main
     }
 
     /// Pictures were read: a search that's on screen may find more now.
@@ -444,7 +445,7 @@ enum MainMenu {
 // MARK: - Layout
 
 struct AppRootView: View {
-    @ObservedObject var model: Model
+    let model: Model
     @ObservedObject var nav: AppNav
     let history: HistoryBrowser
 
@@ -455,7 +456,7 @@ struct AppRootView: View {
             Sidebar(model: model, nav: nav)
                 .frame(width: 202)
                 .environment(\.colorScheme, look.frameScheme)
-            Group {
+            Filling {
                 switch nav.page {
                 case .history: HistoryPage(model: model, browser: history)
                 case .general: GeneralPage(model: model)
@@ -468,7 +469,6 @@ struct AppRootView: View {
                 case .about: AboutPage()
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .id(nav.page)
             .foregroundStyle(look.text)
             .background(look.page)
@@ -485,8 +485,21 @@ struct AppRootView: View {
     }
 }
 
+/// Takes the size it's offered without asking what's inside. SwiftUI otherwise passes every change of a word up through
+/// all the stacks and frames around it, measuring each of them several times.
+struct Filling: Layout {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize { proposal.replacingUnspecifiedDimensions() }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        for view in subviews { view.place(at: bounds.origin, proposal: ProposedViewSize(bounds.size)) }
+    }
+
+    func explicitAlignment(of guide: HorizontalAlignment, in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGFloat? { nil }
+    func explicitAlignment(of guide: VerticalAlignment, in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGFloat? { nil }
+}
+
 struct Sidebar: View {
-    @ObservedObject var model: Model
+    let model: Model
     @ObservedObject private var health = LinkHealth.shared
     @ObservedObject var nav: AppNav
     @ObservedObject private var updater = Updater.shared
@@ -576,23 +589,40 @@ struct Sidebar: View {
 // MARK: - History
 
 /// The History page's own search, filter and selection, so it never fights the panel over them.
-final class HistoryBrowser: ObservableObject {
+@Observable
+final class HistoryBrowser {
     private static let pageSize = 100
     let focusSearch = PassthroughSubject<Void, Never>()
     let model: Model
-    @Published private(set) var clips: [Clip] = []
-    @Published private(set) var count = 0
-    /// What the search found in pictures, by hash.
-    @Published private(set) var matches: [String: PictureMatch] = [:]
-    /// Kept items older than the free tier shows, for the row that offers Pro.
-    @Published private(set) var locked = 0
-    @Published var query = "" { didSet { if query != oldValue { reload(resetPages: true) } } }
-    @Published var filter = "all" { didSet { if filter != oldValue { reload(resetPages: true) } } }
-    @Published var selection: Int64? { didSet { if selection != oldValue { clearCopyFeedback() } } }
-    @Published private(set) var copyFeedback: Bool?
-    private var copyFeedbackReset: DispatchWorkItem?
+    /// Everything one reading of the history found. In one piece, because SwiftUI updates the page once for every
+    /// property that changes, even when they change together.
+    struct Results {
+        var clips: [Clip] = []
+        /// How many there are in all; `clips` has the first pages of them.
+        var count = 0
+        var matches = PictureMatches()
+        /// Kept items older than the free tier shows, for the row that offers Pro.
+        var locked = 0
+        /// Ages count from here, so they're right again each time the page opens.
+        var asOf = Date()
+    }
+    private(set) var results = Results()
+    var clips: [Clip] { results.clips }
+    var query = "" { didSet { if query != oldValue { reload(resetPages: true) } } }
+    var filter = "all" { didSet { if filter != oldValue { reload(resetPages: true) } } }
+    var selection: Int64? {
+        didSet {
+            guard selection != oldValue else { return }
+            clearCopyFeedback()
+            if inspecting != (selection != nil) { inspecting = selection != nil }
+        }
+    }
+    /// Whether something is selected, for what doesn't care which.
+    private(set) var inspecting = false
+    private(set) var copyFeedback: Bool?
+    @ObservationIgnored private var copyFeedbackReset: DispatchWorkItem?
     /// How many cards fit across the grid right now, so ↑ and ↓ move by a whole row. Set by the page as it lays out.
-    var columns = 1
+    @ObservationIgnored var columns = 1
 
     init(model: Model) { self.model = model }
 
@@ -609,83 +639,40 @@ final class HistoryBrowser: ObservableObject {
 
     var selected: Clip? {
         guard let selection else { return nil }
-        return clips.first { $0.id == selection } ?? matchingClips(limit: 1, id: selection)?.first
+        return clips.first { $0.id == selection } ?? page(limit: 1, id: selection)?.first
     }
 
     func reload(resetPages: Bool = false) {
         model.refreshDeviceNames()
         let limit = resetPages ? Self.pageSize : max(Self.pageSize, clips.count)
-        guard let total = matchingCount(), let rows = matchingClips(limit: limit) else { return }
-        count = total
-        clips = rows
-        matches = Model.matches(query, in: rows, db: model.db)
-        locked = lockedCount() ?? 0
+        guard let rows = page(limit: limit), let total = total(with: rows, limit: limit) else { return }
+        let (kind, source) = Model.scope(filter)
+        results = Results(clips: rows, count: total, matches: PictureMatches(query, in: rows, db: model.db),
+                          locked: Tier.sinceHours.flatMap { model.db.count(kind: kind, source: source, query: query, olderThanHours: $0) } ?? 0)
         if selection != nil, selected == nil { selection = nil }
         Thumbs.prewarm(clips.prefix(60))
     }
 
     func loadMore(after id: Int64) {
-        guard let last = clips.last, id == last.id, clips.count < count,
-              let rows = matchingClips(limit: Self.pageSize, after: last), let total = matchingCount() else { return }
-        count = total
-        clips += rows
-        if !query.isEmpty { matches.merge(Model.matches(query, in: rows, db: model.db)) { $1 } }
+        guard let last = clips.last, id == last.id, clips.count < results.count,
+              let rows = page(limit: Self.pageSize, after: last), let total = total(with: clips + rows, limit: clips.count + Self.pageSize) else { return }
+        var longer = results
+        longer.count = total
+        longer.clips += rows
+        longer.matches.add(PictureMatches(query, in: rows, db: model.db))
+        results = longer
     }
 
-    private func matchingCount() -> Int? {
-        readMatches("count(*)") { s in
-            sqlite3_step(s) == SQLITE_ROW ? Int(sqlite3_column_int64(s, 0)) : nil
-        }
+    private func page(limit: Int, after cursor: Clip? = nil, id: Int64? = nil) -> [Clip]? {
+        let (kind, source) = Model.scope(filter)
+        return model.db.page(kind: kind, source: source, query: query, sinceHours: Tier.sinceHours, after: cursor, id: id, limit: limit)
     }
 
-    private func lockedCount() -> Int? {
-        guard let hours = Tier.sinceHours else { return 0 }
-        return readMatches("count(*)", tail: " AND created < ?", bindings: [Date().timeIntervalSince1970 - hours * 3600],
-                           sinceHours: nil) { s in
-            sqlite3_step(s) == SQLITE_ROW ? Int(sqlite3_column_int64(s, 0)) : nil
-        }
-    }
-
-    private func matchingClips(limit: Int, after cursor: Clip? = nil, id: Int64? = nil) -> [Clip]? {
-        var tail = ""
-        var bindings: [Any?] = []
-        if let cursor {
-            // The ID breaks ties when several clips share a timestamp.
-            tail += " AND (created, id) < (?, ?)"
-            bindings += [cursor.created.timeIntervalSince1970, cursor.id]
-        }
-        if let id {
-            tail += " AND id = ?"
-            bindings.append(id)
-        }
-        tail += " ORDER BY created DESC, id DESC LIMIT ?"
-        bindings.append(limit)
-        return readMatches("id, kind, text, file, source, created, hash, origin, remote, 0", tail: tail, bindings: bindings) { s in
-            var clips: [Clip] = []
-            var result = sqlite3_step(s)
-            while result == SQLITE_ROW {
-                clips.append(DB.readClip(s))
-                result = sqlite3_step(s)
-            }
-            return result == SQLITE_DONE ? clips : nil
-        }
-    }
-
-    /// Apply the same filters to the count, every page and a selection outside the loaded pages.
-    private func readMatches<T>(_ columns: String, tail: String = "", bindings: [Any?] = [],
-                                sinceHours: Double? = Tier.sinceHours, read: (OpaquePointer?) -> T?) -> T? {
-        var db: OpaquePointer?
-        defer { sqlite3_close(db) }
-        guard sqlite3_open_v2(Paths.db.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else { return nil }
-        sqlite3_busy_timeout(db, 3000)
-
-        let kind = ["text", "image", "file"].contains(filter) ? filter : nil
-        let source = ["iphone": "iPhone", "shots": "Screenshot", "downloads": "Downloads"][filter]
-        let (whereClause, args) = DB.clipFilter(kind: kind, source: source, query: query, sinceHours: sinceHours)
-        let sql = "SELECT \(columns) FROM clips " + whereClause + tail
-        guard let statement = DB.prepare(db, sql, args + bindings) else { return nil }
-        defer { sqlite3_finalize(statement) }
-        return read(statement)
+    /// How many there are in all. Only worth counting when they didn't all fit.
+    private func total(with rows: [Clip], limit: Int) -> Int? {
+        guard rows.count >= limit else { return rows.count }
+        let (kind, source) = Model.scope(filter)
+        return model.db.count(kind: kind, source: source, query: query, sinceHours: Tier.sinceHours)
     }
 
     /// Returns whether the keyboard shortcut had a selected item to copy.
@@ -728,41 +715,44 @@ final class HistoryBrowser: ObservableObject {
     }
 }
 
+/// Each part reads only what it shows, so moving the selection redraws two items and the inspector, not every item.
 struct HistoryPage: View {
-    @ObservedObject var model: Model
-    @ObservedObject var browser: HistoryBrowser
-    @FocusState private var searching: Bool
+    let model: Model
+    let browser: HistoryBrowser
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage(ClipAppearance.key) private var look = ClipAppearance.mixed
     @AppStorage("history.grid") private var grid = false
 
     var body: some View {
         VStack(spacing: 0) {
-            bar
+            HistoryBar(browser: browser, look: look, grid: $grid)
             Rectangle().fill(look.line).frame(height: 1)
             GeometryReader { bounds in
-                let selected = browser.selected
                 let width: CGFloat = bounds.size.width < 620 ? 251 : 274
                 HStack(spacing: 0) {
-                    content.frame(width: max(1, bounds.size.width - (selected == nil ? 0 : width + 1)))
+                    HistoryList(model: model, browser: browser, look: look, grid: grid)
+                        .frame(width: max(1, bounds.size.width - (browser.inspecting ? width + 1 : 0)))
                         .overlay(alignment: .bottom) { DeletedToast(model: model, look: look) { browser.undoDelete() } }
-                    if let c = selected {
+                    if browser.inspecting {
                         Rectangle().fill(look.line).frame(width: 1)
-                        HistoryInspector(clip: c, device: model.devices[c.origin], linked: model.linked,
-                                         copyFeedback: browser.copyFeedback, polishStatus: model.polishStatus(for: c),
-                                         model: model, browser: browser)
+                        HistoryInspector(model: model, browser: browser)
                             .frame(width: width)
                             .transition(.opacity)
                     }
                 }
             }
         }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: browser.selection == nil)
-        .onAppear { searching = true }
-        .onReceive(browser.focusSearch) { searching = true }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: browser.inspecting)
     }
+}
 
-    private var bar: some View {
+private struct HistoryBar: View {
+    @Bindable var browser: HistoryBrowser
+    let look: ClipAppearance
+    @Binding var grid: Bool
+    @FocusState private var searching: Bool
+
+    var body: some View {
         VStack(spacing: 11) {
             HStack(spacing: 12) {
                 Text("History").font(.label(29)).tracking(-1.1).fixedSize()
@@ -805,11 +795,13 @@ struct HistoryPage: View {
                         }
                     }
                 }.fixedSize(horizontal: false, vertical: true)
-                Text("\(browser.count) " + (browser.count == 1 ? "ITEM" : "ITEMS"))
+                Text("\(browser.results.count) " + (browser.results.count == 1 ? "ITEM" : "ITEMS"))
                     .font(.fact(11)).tracking(0.4).foregroundStyle(look.muted).fixedSize()
             }
         }
         .padding(.horizontal, 22).padding(.top, 18)
+        .onAppear { searching = true }
+        .onReceive(browser.focusSearch) { searching = true }
     }
 
     private func layoutButton(_ symbol: String, _ name: String, _ usesGrid: Bool) -> some View {
@@ -822,55 +814,31 @@ struct HistoryPage: View {
         }.buttonStyle(.plain).help(name).accessibilityLabel(name)
             .accessibilityAddTraits(active ? .isSelected : [])
     }
+}
 
-    @ViewBuilder private var content: some View {
-        if browser.clips.isEmpty {
-            let empty = EmptyHistory(filter: browser.filter, query: browser.query)
-            VStack(spacing: 10) {
-                Image(systemName: empty.symbol)
-                    .font(.system(size: 30, weight: .regular)).foregroundStyle(look.muted)
-                    .frame(height: 40)
-                Text(empty.title).font(.label(17))
-                    .lineLimit(1).truncationMode(.middle).padding(.horizontal, 32)
-                if let hint = empty.hint { Text(hint).font(.read(13)).foregroundStyle(look.muted) }
-                if browser.locked > 0 { LockedHistoryRow(count: browser.locked).frame(maxWidth: 460).padding(.top, 10) }
-            }
-            .padding(20)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .accessibilityElement(children: .combine)
-        } else {
+private struct HistoryList: View {
+    let model: Model
+    let browser: HistoryBrowser
+    let look: ClipAppearance
+    let grid: Bool
+
+    var body: some View {
+        let results = browser.results
+        if results.clips.isEmpty { empty } else {
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVGrid(columns: grid ? [GridItem(.adaptive(minimum: Self.cardMin), spacing: Self.gap)] : [GridItem(.flexible())], spacing: grid ? Self.gap : 0) {
-                        ForEach(browser.clips) { c in
-                            Group {
-                                if grid {
-                                    HistoryCard(clip: c, selected: c.id == browser.selection, device: model.devices[c.origin],
-                                                look: look, match: browser.matches[c.hash])
-                                } else {
-                                    HistoryLine(clip: c, selected: c.id == browser.selection, device: model.devices[c.origin],
-                                                look: look, inspecting: browser.selection != nil, match: browser.matches[c.hash],
-                                                redact: { model.redact(c) }, polish: { model.polish(c) })
-                                }
-                            }
-                                .id(c.id)
-                                // Through the browser, so the inspector's Copy button says whether it worked.
-                                .onTapGesture(count: 2) {
-                                    if c.remote { model.pick(c, false) } else { browser.selection = c.id; browser.copySelected() }
-                                }
-                                .simultaneousGesture(TapGesture().onEnded { browser.selection = c.id })
-                                .attachmentDrag(c, model: model)
-                                .contextMenu {
-                                    HistoryActions(clip: c, device: model.devices[c.origin], linked: model.linked,
-                                                   model: model, browser: browser)
-                                }
-                                .onAppear { browser.loadMore(after: c.id) }
+                    Group {
+                        if grid {
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: Self.cardMin), spacing: Self.gap)], spacing: Self.gap) { items(results) }
+                                .padding(Self.inset)
+                        } else {
+                            LazyVStack(spacing: 0) { items(results) }.padding(10)
                         }
                     }
-                    .padding(grid ? Self.inset : 10)
+                    .background { HistoryFollow(browser: browser, proxy: proxy) }
                     // After the last page, so it never sits between items.
-                    if browser.locked > 0, browser.clips.count >= browser.count {
-                        LockedHistoryRow(count: browser.locked).padding(.horizontal, 20).padding(.bottom, 20)
+                    if results.locked > 0, results.clips.count >= results.count {
+                        LockedHistoryRow(count: results.locked).padding(.horizontal, 20).padding(.bottom, 20)
                     }
                 }
                 // The arrow keys move by whole rows, so they need to know how many cards fit across.
@@ -880,13 +848,31 @@ struct HistoryPage: View {
                         .onChange(of: grid) { _, enabled in browser.columns = enabled ? Self.columns(for: g.size.width) : 1 }
                         .onChange(of: g.size.width) { _, w in browser.columns = grid ? Self.columns(for: w) : 1 }
                 })
-                // Keep a card picked with the keyboard in view, without jumping when it's already on screen.
-                .onChange(of: browser.selection) { _, id in
-                    guard let id else { return }
-                    withAnimation(Motion.reduced ? nil : .easeOut(duration: 0.18)) { proxy.scrollTo(id) }
-                }
             }
         }
+    }
+
+    private func items(_ results: HistoryBrowser.Results) -> some View {
+        ForEach(results.clips) { c in
+            HistoryItem(clip: c, device: model.devices[c.origin], age: ago(c.created, asOf: results.asOf), match: results.matches[c.hash],
+                        look: look, grid: grid, model: model, browser: browser)
+        }
+    }
+
+    private var empty: some View {
+        let empty = EmptyHistory(filter: browser.filter, query: browser.query)
+        return VStack(spacing: 10) {
+            Image(systemName: empty.symbol)
+                .font(.system(size: 30, weight: .regular)).foregroundStyle(look.muted)
+                .frame(height: 40)
+            Text(empty.title).font(.label(17))
+                .lineLimit(1).truncationMode(.middle).padding(.horizontal, 32)
+            if let hint = empty.hint { Text(hint).font(.read(13)).foregroundStyle(look.muted) }
+            if browser.results.locked > 0 { LockedHistoryRow(count: browser.results.locked).frame(maxWidth: 460).padding(.top, 10) }
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityElement(children: .combine)
     }
 
     private static let cardMin: CGFloat = 170, gap: CGFloat = 12, inset: CGFloat = 18
@@ -897,14 +883,60 @@ struct HistoryPage: View {
     }
 }
 
+/// Keeps an item picked with the keyboard in view, without jumping when it's already on screen.
+private struct HistoryFollow: View {
+    let browser: HistoryBrowser
+    let proxy: ScrollViewProxy
+
+    var body: some View {
+        Color.clear.onChange(of: browser.selection) { _, id in
+            guard let id else { return }
+            withAnimation(Motion.reduced ? nil : .easeOut(duration: 0.18)) { proxy.scrollTo(id) }
+        }
+    }
+}
+
+/// One item, as a line or a card, and what clicking and dragging it do.
+private struct HistoryItem: View {
+    let clip: Clip
+    let device: String?
+    let age: String
+    let match: PictureMatch?
+    let look: ClipAppearance
+    let grid: Bool
+    let model: Model
+    let browser: HistoryBrowser
+
+    var body: some View {
+        let selected = clip.id == browser.selection
+        Group {
+            if grid {
+                HistoryCard(clip: clip, selected: selected, device: device, age: age, look: look, match: match)
+            } else {
+                HistoryLine(clip: clip, selected: selected, device: device, age: age, look: look, inspecting: browser.inspecting,
+                            match: match, model: model)
+            }
+        }
+        // Through the browser, so the inspector's Copy button says whether it worked.
+        .onTapGesture(count: 2) {
+            if clip.remote { model.pick(clip, false) } else { browser.selection = clip.id; browser.copySelected() }
+        }
+        .simultaneousGesture(TapGesture().onEnded { browser.selection = clip.id })
+        .attachmentDrag(clip, model: model)
+        .contextMenu { HistoryActions(clip: clip, model: model, browser: browser) }
+        .onAppear { browser.loadMore(after: clip.id) }
+    }
+}
+
 private struct HistoryLine: View {
     let clip: Clip
     let selected: Bool
     let device: String?
+    let age: String
     let look: ClipAppearance
     let inspecting: Bool
     let match: PictureMatch?
-    let redact: () -> Void, polish: () -> Void
+    let model: Model
     @State private var hover = false
 
     /// Wide enough for "Rohit’s MacBook · Safari" to say what matters before it's cut.
@@ -928,8 +960,8 @@ private struct HistoryLine: View {
                 Group {
                     if hover, clip.polishPath != nil {
                         HStack(spacing: 4) {
-                            action("Redact", "eye.slash", "⇧⌘X", redact)
-                            action("Polish and copy", "sparkles", "⌘E", polish)
+                            action("Redact", "eye.slash", "⇧⌘X") { model.redact(clip) }
+                            action("Polish and copy", "sparkles", "⌘E") { model.polish(clip) }
                         }
                     } else {
                         Text([device, clip.source].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
@@ -943,7 +975,7 @@ private struct HistoryLine: View {
                     Image(systemName: "icloud.and.arrow.down").font(.system(size: 12, weight: .medium))
                         .help("Still on \(device ?? "the other device")").accessibilityLabel("Waiting for download")
                 } else {
-                    Text(ago(clip.created)).font(.fact(11.5)).lineLimit(1).fixedSize()
+                    Text(age).font(.fact(11.5)).lineLimit(1).fixedSize()
                 }
             }
             .foregroundStyle(secondary).frame(width: 30, alignment: .trailing)
@@ -972,8 +1004,8 @@ private struct HistoryLine: View {
 extension PictureMatch {
     /// The words around a match, with the match itself standing out.
     func label(look secondary: Color, size: CGFloat = 13.5) -> some View {
-        let found = Text(verbatim: hit).font(.label(size)).foregroundColor(.primary)
-        return Text("\(Text(verbatim: before))\(found)\(Text(verbatim: after))")
+        // Joined with +: `Text("\(a)\(b)")` also looks for a translation, on every redraw.
+        (Text(verbatim: before) + Text(verbatim: hit).font(.label(size)).foregroundColor(.primary) + Text(verbatim: after))
             .font(.read(size)).foregroundColor(secondary).lineLimit(1).truncationMode(.tail)
     }
 }
@@ -982,6 +1014,7 @@ struct HistoryCard: View {
     let clip: Clip
     let selected: Bool
     let device: String?
+    let age: String
     let look: ClipAppearance
     let match: PictureMatch?
     @State private var hover = false
@@ -996,7 +1029,7 @@ struct HistoryCard: View {
                 if let match {
                     match.label(look: .secondary, size: 12)
                 } else {
-                    Text([device, clip.source, ago(clip.created)].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
+                    Text([device, clip.source, age].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
                         .font(.read(12)).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer(minLength: 0)
@@ -1064,14 +1097,12 @@ struct HistoryCard: View {
 /// Copy, open, send and delete, the same for a card's menu and the inspector.
 struct HistoryActions: View {
     let clip: Clip
-    let device: String?
-    let linked: [Hello]
     let model: Model
     let browser: HistoryBrowser
 
     var body: some View {
         if clip.remote {
-            Button("Get from \(device ?? "other device")") { SyncEngine.shared.get(clip.hash) }
+            Button("Get from \(model.devices[clip.origin] ?? "other device")") { SyncEngine.shared.get(clip.hash) }
         } else {
             Button("Copy") { model.pick(clip, false) }
             if clip.singleImage != nil {
@@ -1087,9 +1118,9 @@ struct HistoryActions: View {
                 Button("Open") { NSWorkspace.shared.open(URL(fileURLWithPath: p)) }
                 Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: p)]) }
             }
-            if clip.kind != "text", !linked.isEmpty {
+            if clip.kind != "text", !model.linked.isEmpty {
                 Menu("Send to") {
-                    ForEach(linked, id: \.device) { h in Button(h.name) { SyncEngine.shared.send(clip.hash, toDevice: h.device) } }
+                    ForEach(model.linked, id: \.device) { h in Button(h.name) { SyncEngine.shared.send(clip.hash, toDevice: h.device) } }
                 }
             }
         }
@@ -1098,16 +1129,23 @@ struct HistoryActions: View {
     }
 }
 
+/// The selected item, large, with everything known about it.
 struct HistoryInspector: View {
-    let clip: Clip
-    let device: String?
-    let linked: [Hello]
-    let copyFeedback: Bool?
-    let polishStatus: OneShotStatus?
     let model: Model
     let browser: HistoryBrowser
 
     var body: some View {
+        if let clip = browser.selected { InspectedClip(clip: clip, model: model, browser: browser) }
+    }
+}
+
+private struct InspectedClip: View {
+    let clip: Clip
+    let model: Model
+    let browser: HistoryBrowser
+
+    var body: some View {
+        let copyFeedback = browser.copyFeedback, polishStatus = model.polishStatus(for: clip)
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text(title).font(.label(17)).lineLimit(1)
@@ -1124,7 +1162,7 @@ struct HistoryInspector: View {
                 .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.primary.opacity(0.05)))
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             VStack(alignment: .leading, spacing: 6) {
-                fact("From", [device, clip.source].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
+                fact("From", [model.devices[clip.origin], clip.source].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
                 fact("Copied", clip.created.formatted(date: .abbreviated, time: .shortened))
                 if let s = size { fact("Size", s) }
                 if let p = clip.imagePath ?? clip.paths.first { fact("Where", (p as NSString).abbreviatingWithTildeInPath) }
@@ -1164,7 +1202,7 @@ struct HistoryInspector: View {
                     }
                 }
                 Menu {
-                    HistoryActions(clip: clip, device: device, linked: linked, model: model, browser: browser)
+                    HistoryActions(clip: clip, model: model, browser: browser)
                 } label: { Image(systemName: "ellipsis") }
                     .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                     .controlSize(.large)

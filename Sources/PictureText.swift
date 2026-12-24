@@ -149,13 +149,32 @@ enum PictureText {
     }
 }
 
+/// What a search found in pictures, by hash. Each row works out its own match, and only when it's shown.
+struct PictureMatches: Equatable {
+    private var query = ""
+    private var words: [String: String] = [:]
+    var isEmpty: Bool { words.isEmpty }
+    subscript(hash: String) -> PictureMatch? { words[hash].flatMap { PictureMatch($0, query: query) } }
+
+    init() {}
+    /// A picture that matches by name or app needs no explaining.
+    init(_ query: String, in clips: [Clip], db: DB) {
+        guard !query.isEmpty else { return }
+        self.query = query
+        words = db.words(in: clips.filter {
+            $0.imagePath != nil && !$0.text.localizedCaseInsensitiveContains(query) && !$0.source.localizedCaseInsensitiveContains(query)
+        }.map(\.hash))
+    }
+
+    mutating func add(_ more: PictureMatches) { words.merge(more.words) { $1 } }
+}
+
 /// The part of a picture's text that a search matched, for its row in the results.
 struct PictureMatch: Equatable {
     let before, hit, after: String
 
     init?(_ text: String, query: String) {
-        let flat = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        let wanted = query.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let flat = Self.oneLine(text), wanted = Self.oneLine(query)
         guard !wanted.isEmpty, let range = flat.range(of: wanted, options: .caseInsensitive) else { return nil }
         // Enough before it to place it, starting at a word, and the match still in sight on a narrow row.
         let start = flat.index(range.lowerBound, offsetBy: -18, limitedBy: flat.startIndex) ?? flat.startIndex
@@ -164,5 +183,17 @@ struct PictureMatch: Equatable {
         before = (start > flat.startIndex ? "…" : "") + lead
         hit = String(flat[range])
         after = String(flat[range.upperBound...].prefix(160))
+    }
+
+    /// Every run of spaces and line breaks as one space. Byte by byte, since a picture can say a lot.
+    private static func oneLine(_ text: String) -> String {
+        var line: [UInt8] = []
+        line.reserveCapacity(text.utf8.count)
+        for byte in text.utf8 {
+            if byte != 0x20, !(0x09...0x0D).contains(byte) { line.append(byte) }
+            else if let last = line.last, last != 0x20 { line.append(0x20) }
+        }
+        if line.last == 0x20 { line.removeLast() }
+        return String(decoding: line, as: UTF8.self)
     }
 }

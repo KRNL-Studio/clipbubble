@@ -222,11 +222,7 @@ final class BubbleToast {
         panel.appearance = nil
         panel.ignoresMouseEvents = true
         host = NSHostingView(rootView: BubbleToastView(state: state))
-        let container = panelContainer(frame: NSRect(origin: .zero, size: panel.frame.size), radius: 8)
-        host.frame = container.bounds
-        host.autoresizingMask = [.width, .height]
-        container.addSubview(host)
-        panel.contentView = container
+        panel.contentView = rounded(host, size: panel.frame.size, radius: 8)
     }
 
     /// Shows `text` level with the bubble, on the side facing the middle of the screen.

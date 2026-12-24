@@ -32,7 +32,7 @@ Tier.set(true) // Plan-specific cases run in proTests().
 /// In the order one process runs them. Each process has its own data folder and defaults, so `tests.sh` spreads
 /// them over a few: name groups to run only those, or `--groups` to list them.
 let groups: [(name: String, run: () -> Void)] = [
-    ("sync", syncTests), ("store", storeTests), ("scrub", scrubTests), ("undo", undoTests), ("pictures", pictureTests), ("capture", captureTests), ("paste-through", pasteThroughTests), ("link", linkTests), ("direct", directTests),
+    ("sync", syncTests), ("store", storeTests), ("search", searchTests), ("scrub", scrubTests), ("undo", undoTests), ("pictures", pictureTests), ("capture", captureTests), ("paste-through", pasteThroughTests), ("link", linkTests), ("direct", directTests),
     ("boundary", boundaryTests), ("sweep", sweepTests), ("pairing", pairingTests), ("health", linkHealthTests),
     ("peer", peerTests), ("updater", updaterTests), ("badge", syncBadgeTests), ("shortcut", shortcutTests),
     // Exercise the startup sweep before any drag creates a handoff.

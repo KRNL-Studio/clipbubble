@@ -26,6 +26,37 @@ func sweepTests() {
     check(!fm.fileExists(atPath: incoming.path), "Clear all takes partial downloads too")
 }
 
+/// Search has its own way of looking through text. It has to find just what SQLite's LIKE does.
+func searchTests() {
+    DB().deleteAll()
+    let db = DB(), now = Date()
+    var state: UInt64 = 7
+    func roll(_ n: Int) -> Int { state = state &* 6364136223846793005 &+ 1442695040888963407; return Int(state >> 33) % n }
+    // Few letters, so near misses are common, at every length around the 16 bytes it looks at together.
+    let letters = Array("aAbBzZ@[`{ é%_\\\n")
+    func text(_ n: Int) -> String { String((0..<n).map { _ in letters[roll(letters.count)] }) }
+    let texts = (0..<600).map { text($0 % 60 + 1) } + ["the end", "THE END OF IT", String(repeating: "a", count: 40) + "b"]
+    db.addMissing(texts.enumerated().map { i, t in .init(kind: "text", text: t, source: "Notes", hash: "t:\(i)", created: now) })
+    var raw: OpaquePointer?
+    sqlite3_open(Paths.db.path, &raw)
+    defer { sqlite3_close(raw); db.deleteAll() }
+    func like(_ q: String) -> Int {
+        var s: OpaquePointer?
+        let pattern = "%" + ["\\", "%", "_"].reduce(q) { $0.replacingOccurrences(of: $1, with: "\\" + $1) } + "%"
+        sqlite3_prepare_v2(raw, "SELECT count(*) FROM clips WHERE text LIKE ? ESCAPE '\\'", -1, &s, nil)
+        defer { sqlite3_finalize(s) }
+        sqlite3_bind_text(s, 1, pattern, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+        return sqlite3_step(s) == SQLITE_ROW ? Int(sqlite3_column_int(s, 0)) : -1
+    }
+    var wrong: [String] = [], hits = 0
+    for q in (0..<400).map({ text($0 % 5 + 1) }) + ["the end", "aaaaaaaaaaaaaaaaaaaaaaaab", "É", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"] {
+        let found = db.clips(limit: 10_000, query: q).count
+        hits += found
+        if found != like(q) { wrong.append(q) }
+    }
+    check(wrong.isEmpty && hits > 1000, "a search finds exactly what LIKE does: \(wrong.prefix(3))")
+}
+
 func storeTests() {
     // A 1.3.0 database upgrades in place and keeps every row.
     try? FileManager.default.createDirectory(at: Paths.dir, withIntermediateDirectories: true)

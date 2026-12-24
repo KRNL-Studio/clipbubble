@@ -4,7 +4,7 @@ import SwiftUI
 /// Settings → Sync over SSH: computers linked with Add a computer, then one switch per host in ~/.ssh/config, each with
 /// its live status and the one action that fixes what's wrong.
 struct SyncSettings: View {
-    @ObservedObject var model: Model
+    let model: Model
     @State private var configHosts: [String] = []
     @State private var peers: [Peer] = Peers.all
     @State private var enabled = Set(SyncEngine.enabledHosts.filter { !DirectPeers.isDirect($0) })
@@ -374,14 +374,6 @@ struct PhonePairing: View {
 
 // MARK: - Building blocks
 
-/// Fills shared by the window's cards. Light mode keeps the crisp white of System Settings; dark mode lifts the
-/// card a step above the window, rather than sinking it into a darker well as controlBackgroundColor does.
-enum Surface {
-    static let card = Color(nsColor: NSColor(name: "ClipBubbleCard") { appearance in
-        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? NSColor(K.hover) : NSColor(K.white)
-    })
-}
-
 struct SettingsPage<Content: View>: View {
     let page: AppPage
     @ViewBuilder let content: () -> Content
@@ -594,7 +586,7 @@ final class Access: ObservableObject {
 // MARK: - Pages
 
 struct GeneralPage: View {
-    @ObservedObject var model: Model
+    @Bindable var model: Model
     @EnvironmentObject private var nav: AppNav
     @State private var openAtLogin = LoginItem.on
     @State private var loginNote: String?
@@ -644,7 +636,7 @@ struct GeneralPage: View {
 }
 
 struct CapturePage: View {
-    @ObservedObject var model: Model
+    let model: Model
     @EnvironmentObject private var nav: AppNav
     @StateObject private var access = Access()
     @State private var autoPaste = UserDefaults.standard.object(forKey: "autoPaste") as? Bool ?? true
@@ -700,7 +692,7 @@ private extension Model {
 }
 
 struct ScreenshotsPage: View {
-    @ObservedObject var model: Model
+    let model: Model
     @EnvironmentObject private var nav: AppNav
     @State private var copyShots = UserDefaults.standard.bool(forKey: "copyScreenshots")
     @State private var polishCard = UserDefaults.standard.bool(forKey: "polishCard")
@@ -901,7 +893,7 @@ final class Screencapture {
 }
 
 struct DevicesPage: View {
-    @ObservedObject var model: Model
+    let model: Model
     @ObservedObject private var health = LinkHealth.shared
     @EnvironmentObject private var nav: AppNav
     @ObservedObject private var pro = ProStore.shared
@@ -1178,7 +1170,7 @@ struct DevicesPage: View {
 }
 
 struct AppearancePage: View {
-    @ObservedObject var model: Model
+    @Bindable var model: Model
     @AppStorage(ClipAppearance.key) private var look = ClipAppearance.mixed
 
     var body: some View {

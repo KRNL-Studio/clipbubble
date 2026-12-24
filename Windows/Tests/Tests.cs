@@ -29,6 +29,7 @@ static partial class Program
         try
         {
             if (args.Length == 2 && args[0] == "--snapshots") { Snapshots.Run(args[1]); return 0; }
+            if (args.Length > 0 && args[0] == "--bench") return Benchmarks.Bench.Run(args, Benchmarks.BenchUI.Run, Benchmarks.BenchUI.Shot);
             var failures = 0;
             foreach (var (name, test) in All().Concat(ProTests()))
             {

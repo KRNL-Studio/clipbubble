@@ -19,7 +19,8 @@ struct Clip: Identifiable, Hashable {
     var imagePath: String? { kind == "image" ? file : paths.first(where: isImagePath) }
 }
 
-let imageExts: Set<String> = ["png", "jpg", "jpeg", "heic", "tiff", "tif", "gif", "webp", "bmp"]
+/// Likeliest first: looking for pictures tries them in this order.
+let imageExts = ["png", "jpg", "jpeg", "heic", "tiff", "tif", "gif", "webp", "bmp"]
 func isImagePath(_ p: String) -> Bool { imageExts.contains((p as NSString).pathExtension.lowercased()) }
 
 private let hexDigits = Array("0123456789abcdef".utf8)
@@ -383,8 +384,7 @@ final class DB {
         var args: [Any?] = [Date().timeIntervalSince1970 - (sinceHours.map { $0 * 3600 } ?? Self.retention)]
         if kind == "image" {
             // Image files (like screenshots) count as images too.
-            filter += " AND (kind = 'image' OR (kind = 'file' AND (" +
-                imageExts.map { "text LIKE '%.\($0)'" }.joined(separator: " OR ") + ")))"
+            filter += " AND " + pictures
         } else if let kind {
             filter += " AND kind = ?"
             args.append(kind)

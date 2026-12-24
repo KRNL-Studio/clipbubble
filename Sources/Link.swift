@@ -350,10 +350,9 @@ final class SyncEngine {
     }
 
     private func regularFileSize(_ path: String) -> Int64? {
-        guard path.hasPrefix("/"),
-              let attributes = try? FileManager.default.attributesOfItem(atPath: path),
-              attributes[.type] as? FileAttributeType == .typeRegular else { return nil }
-        return (attributes[.size] as? NSNumber)?.int64Value
+        var info = stat()
+        guard path.hasPrefix("/"), lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+        return info.st_size
     }
 
     // MARK: Frames

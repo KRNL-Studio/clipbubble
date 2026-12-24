@@ -555,12 +555,6 @@ final class PolishCanvas: NSView, NSTextViewDelegate {
         ctx.restoreGState()
     }
 
-    /// A rounded rect whose corners always fit, even mid-animation.
-    private func roundedPath(_ r: CGRect, _ radius: CGFloat) -> CGPath {
-        let c = max(0, min(radius, r.width / 2, r.height / 2))
-        return CGPath(roundedRect: r, cornerWidth: c, cornerHeight: c, transform: nil)
-    }
-
     /// A stand-in for the rendered picture, drawn straight from the style: background, a soft shadow, the title bar
     /// and the screenshot. Cheap enough to draw every frame of a slider drag.
     private func drawLive(_ m: PolishModel, _ g: Geometry, _ ctx: CGContext) {

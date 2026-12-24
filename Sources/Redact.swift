@@ -172,12 +172,6 @@ enum Redactor {
         return req
     }
 
-    private static func recognize(_ image: CGImage, corrected: Bool) throws -> [VNRecognizedTextObservation] {
-        let req = textRequest(corrected: corrected)
-        try perform([req], in: image)
-        return req.results ?? []
-    }
-
     /// A Vision box (normalized, origin bottom left) in pixels with origin top left.
     static func pixels(_ r: CGRect, in size: CGSize) -> CGRect {
         CGRect(x: r.minX * size.width, y: (1 - r.maxY) * size.height, width: r.width * size.width, height: r.height * size.height)

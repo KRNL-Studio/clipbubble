@@ -1,6 +1,13 @@
 import Foundation
 import Network
 
+private final class MemoryVault: ProVault {
+    var record: ProRecord?
+    init(_ record: ProRecord? = nil) { self.record = record }
+    func read() -> ProRecord? { record }
+    func write(_ record: ProRecord) -> Bool { self.record = record; return true }
+}
+
 /// Dodo's license endpoints, played by the test: each path answers with a status and a body, or the network fails.
 private final class MockLicenseHTTP: LicenseHTTP, @unchecked Sendable {
     private let lock = NSLock()

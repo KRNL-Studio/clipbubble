@@ -824,15 +824,6 @@ enum PolishRenderer {
 #endif
 }
 
-#if os(macOS)
-extension PolishRenderer {
-    /// A copy this editor saved, so the screenshot watcher doesn't treat it as a new screenshot.
-    static func isPolished(_ url: URL) -> Bool {
-        url.deletingPathExtension().lastPathComponent.range(of: #" polished( \d+)?$"#, options: .regularExpression) != nil
-    }
-}
-#endif
-
 // MARK: - Undo
 
 /// Undo and redo as whole-document snapshots: documents are small, and it can't get out of step.

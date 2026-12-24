@@ -374,14 +374,6 @@ struct PhonePairing: View {
 
 // MARK: - Building blocks
 
-/// Fills shared by the window's cards. Light mode keeps the crisp white of System Settings; dark mode lifts the
-/// card a step above the window, rather than sinking it into a darker well as controlBackgroundColor does.
-enum Surface {
-    static let card = Color(nsColor: NSColor(name: "ClipBubbleCard") { appearance in
-        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? NSColor(K.hover) : NSColor(K.white)
-    })
-}
-
 struct SettingsPage<Content: View>: View {
     let page: AppPage
     @ViewBuilder let content: () -> Content

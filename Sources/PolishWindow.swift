@@ -1048,7 +1048,9 @@ final class PolishWindow: NSObject, NSWindowDelegate {
         window.titleVisibility = .hidden
         window.isReleasedWhenClosed = false
         window.delegate = self
-        window.contentView = NSHostingView(rootView: Optional(PolishView(model: model, canvas: canvas)))
+        let host = NSHostingView(rootView: Optional(PolishView(model: model, canvas: canvas)))
+        host.sizingOptions = []
+        window.contentView = host
         model.onClose = { [weak self] in self?.window.performClose(nil) }
         model.onSaved = { PolishWindow.onSaved($0) }
     }

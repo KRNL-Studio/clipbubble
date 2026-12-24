@@ -70,7 +70,7 @@ func windowTests() {
     model.db.insertIfMissing(kind: "text", text: "historyA%Bpage decoy", source: "Notes",
                              hash: "window-page-underscore-decoy", created: now)
     browser.query = prefix
-    check(browser.count == 501 && browser.clips.count < browser.count, "History counts all matches before loading the later pages")
+    check(browser.results.count == 501 && browser.clips.count < browser.results.count, "History counts all matches before loading the later pages")
     for _ in 0..<10 {
         if let last = browser.clips.last { browser.loadMore(after: last.id) }
     }
@@ -92,13 +92,13 @@ func windowTests() {
 
     model.historyChanged = { [weak browser] in browser?.reload() }
     if let selected { model.delete(selected) }
-    check(browser.count == 500 && browser.selection == nil, "a panel deletion updates History and clears the selected clip")
+    check(browser.results.count == 500 && browser.selection == nil, "a panel deletion updates History and clears the selected clip")
 
     browser.filter = "shots"
     let shot = testHome.appendingPathComponent("\(prefix).png")
     model.db.insertIfMissing(kind: "file", text: shot.path, source: "Screenshot", hash: "window-shot", created: now)
     browser.reload()
-    check(browser.count == 1 && browser.clips.first?.hash == "window-shot", "History counts source-filtered matches")
+    check(browser.results.count == 1 && browser.clips.first?.hash == "window-shot", "History counts source-filtered matches")
 
     historyRecycledIDTest(model)
     launchActivationTests()
@@ -171,14 +171,14 @@ private func historyRecycledIDTest(_ model: Model) {
     browser.filter = "text"
     browser.query = prefix
     let removed = model.db.clip(hash: "recycled-101")
-    check(browser.count == 102 && browser.clips.count == 100 && removed != nil, "the recycled ID fixture starts beyond the first page")
+    check(browser.results.count == 102 && browser.clips.count == 100 && removed != nil, "the recycled ID fixture starts beyond the first page")
     if let removed { model.db.delete(id: removed.id) }
     model.db.insertIfMissing(kind: "text", text: "unrelated replacement", source: "Notes", hash: "recycled-decoy",
                              created: now.addingTimeInterval(-101))
     let replacement = model.db.clip(hash: "recycled-decoy")
     check(replacement != nil && replacement?.id == removed?.id, "SQLite reuses the unloaded row's ID")
     if let boundary = browser.clips.last { browser.loadMore(after: boundary.id) }
-    check(browser.count == 101 && browser.clips.count == 101 && browser.clips.last?.hash == "recycled-100",
+    check(browser.results.count == 101 && browser.clips.count == 101 && browser.clips.last?.hash == "recycled-100",
           "the next page includes the remaining match and excludes the recycled ID's unrelated clip")
 }
 

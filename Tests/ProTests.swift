@@ -321,17 +321,17 @@ private func hiddenHistoryTests() {
     check(shown == "No clipboard items match.", "free MCP hides older history")
     check(MCP.call("clipboard_get", ["id": older.id])["isError"] as? Bool == true, "MCP also checks the plan for a known id")
     model.query = "pro-window"
-    check(model.clips.count == 3 && model.locked == 4, "the panel shows a day and counts the rest: \(model.clips.count), \(model.locked)")
+    check(model.clips.count == 3 && model.results.locked == 4, "the panel shows a day and counts the rest: \(model.clips.count), \(model.results.locked)")
     let browser = HistoryBrowser(model: model)
     browser.query = "pro-window"
-    check(browser.clips.count == 3 && browser.count == 3 && browser.locked == 4, "so does the History page")
+    check(browser.clips.count == 3 && browser.results.count == 3 && browser.results.locked == 4, "so does the History page")
     Tier.set(true)
     model.reload()
     browser.reload()
     check(Tier.historyHours(10_000) == 168, "even Pro uses the retention window")
     check(MCP.call("clipboard_get", ["id": older.id])["content"] != nil && MCP.call("clipboard_get", ["id": older.id])["isError"] == nil,
           "the stored id is available immediately after activation")
-    check(model.clips.count == 7 && model.locked == 0 && browser.clips.count == 7 && browser.locked == 0, "Pro hides nothing")
+    check(model.clips.count == 7 && model.results.locked == 0 && browser.clips.count == 7 && browser.results.locked == 0, "Pro hides nothing")
     check(db.clips(limit: 1000).contains { $0.hash == "t:pro-window-6" }, "and free never deleted anything")
     Tier.set(false)
 }

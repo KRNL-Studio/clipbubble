@@ -108,12 +108,7 @@ final class ShotCard {
 
     init() {
         panel.appearance = nil
-        let container = panelContainer(frame: NSRect(origin: .zero, size: ShotCard.size), radius: PanelMetrics.radius)
-        let host = ClickThroughHostingView(rootView: ShotCardView(state: state))
-        host.frame = container.bounds
-        host.autoresizingMask = [.width, .height]
-        container.addSubview(host)
-        panel.contentView = container
+        panel.contentView = hosted(ShotCardView(state: state), size: ShotCard.size, radius: PanelMetrics.radius)
         state.polish = { [weak self] in self?.polish() }
         state.edit = { [weak self] in
             guard let self, let url = self.state.url else { return }

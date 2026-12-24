@@ -13,10 +13,17 @@ final class Model {
         [("all", "All"), ("text", "Text"), ("image", "Images"), ("file", "Files"), ("shots", "Screenshots"),
          ("downloads", "Downloads"), ("iphone", "iPhone")]
 
-    var clips: [Clip] = [] { didSet { if clips.isEmpty, previewing { previewing = false } } }
+    /// What a search found. In one piece, because SwiftUI updates the panel once for every property that changes, even
+    /// when they change together.
+    struct Results {
+        var clips: [Clip] = []
+        /// Kept items older than free ClipBubble shows (see `Tier`).
+        var locked = 0
+        var matches = PictureMatches()
+    }
+    private(set) var results = Results() { didSet { if results.clips.isEmpty, previewing { previewing = false } } }
+    var clips: [Clip] { results.clips }
     var recent: [Clip] = []
-    /// Kept items older than free ClipBubble shows (see `Tier`).
-    var locked = 0
     @ObservationIgnored private var resettingSearch = false
     var query = "" { didSet { if query != oldValue { searchChanged() } } }
     var filter = "all" { didSet { if filter != oldValue { searchChanged() } } }
@@ -76,7 +83,6 @@ final class Model {
     @ObservationIgnored var bubbleModeChanged: () -> Void = {}
     @ObservationIgnored var openApp: (AppPage) -> Void = { _ in }
     @ObservationIgnored var historyChanged: () -> Void = {}
-    private(set) var matches = PictureMatches()
     @ObservationIgnored var polish: (Clip) -> Void = { _ in }
     @ObservationIgnored var openPolishEditor: (URL) -> Void = { _ in }
     @ObservationIgnored var openRedactionEditor: (URL) -> Void = { _ in }
@@ -128,7 +134,7 @@ final class Model {
     }
 
     private func searchChanged() {
-        showingShortcuts = false
+        if showingShortcuts { showingShortcuts = false }
         if !resettingSearch { reload() }
     }
 
@@ -152,10 +158,10 @@ final class Model {
 
     func reload() {
         let (kind, source) = Self.scope(filter)
-        clips = db.clips(kind: kind, source: source, query: query, sinceHours: Tier.sinceHours)
-        locked = Tier.sinceHours.flatMap { db.count(kind: kind, source: source, query: query, olderThanHours: $0) } ?? 0
-        let found = PictureMatches(query, in: clips, db: db)
-        if matches != found { matches = found }
+        let clips = db.clips(kind: kind, source: source, query: query, sinceHours: Tier.sinceHours)
+        results = Results(clips: clips,
+                          locked: Tier.sinceHours.flatMap { db.count(kind: kind, source: source, query: query, olderThanHours: $0) } ?? 0,
+                          matches: PictureMatches(query, in: clips, db: db))
         if clips.contains(where: { !$0.origin.isEmpty }) { refreshDeviceNames() }
         if !clips.contains(where: { $0.id == selection }) { selection = clips.first?.id }
         Thumbs.prewarm(clips.prefix(40))
@@ -243,7 +249,7 @@ final class Model {
         DB.leaving.add(c.id, at: at)
         withAnimation(Motion.reduced ? nil : Motion.snappy) {
             leaving.append(Leaving(clip: c, at: at))
-            clips.removeAll { $0.id == c.id }
+            results.clips.removeAll { $0.id == c.id }
             if selection == c.id { selection = clips.isEmpty ? nil : clips[min(i, clips.count - 1)].id }
         }
         waitToDelete()
@@ -296,9 +302,8 @@ final class Model {
         leavingWork?.cancel()
         let rows = leaving.map(\.clip.id)
         leaving = []
-        clips = []
+        results = Results()
         recent = []
-        locked = 0
         Self.deletes.async { [weak self] in
             let cleared = Self.deletesDB.deleteAll()
             DB.leaving.remove(rows)
@@ -528,8 +533,8 @@ struct EmptyHistory {
 /// One formatter for every transfer row, instead of a new one per redraw.
 let byteFormatter = ByteCountFormatter()
 
-func ago(_ d: Date) -> String {
-    let s = Int(-d.timeIntervalSinceNow)
+func ago(_ d: Date, asOf now: Date = Date()) -> String {
+    let s = Int(now.timeIntervalSince(d))
     if s < 60 { return "now" }
     if s < 3600 { return "\(s / 60)m" }
     if s < 86400 { return "\(s / 3600)h" }
@@ -572,7 +577,7 @@ struct Display {
 }
 
 /// Hosting view that takes the first click even when its window isn't key.
-final class ClickThroughHostingView<V: View>: NSHostingView<V> {
+private final class ClickThroughHostingView<V: View>: NSHostingView<V> {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
@@ -626,14 +631,24 @@ enum PanelMetrics {
     static let gap = KRNLTokens.Spacing.sm
 }
 
-/// The SwiftUI surface supplies the fill. Opaque content needs no live desktop blur.
-func panelContainer(frame: NSRect, radius: CGFloat) -> NSView {
-    let v = NSView(frame: frame)
+/// What a small floating window shows. The SwiftUI surface supplies the fill, and opaque content needs no live desktop blur.
+func hosted<V: View>(_ view: V, size: NSSize, radius: CGFloat) -> NSView {
+    let host = ClickThroughHostingView(rootView: view)
+    host.sizingOptions = []
+    return rounded(host, size: size, radius: radius)
+}
+
+/// `host` filling a view with round corners.
+func rounded(_ host: NSView, size: NSSize, radius: CGFloat) -> NSView {
+    let v = NSView(frame: NSRect(origin: .zero, size: size))
     v.wantsLayer = true
     v.autoresizingMask = [.width, .height]
     v.layer?.cornerRadius = radius
     v.layer?.cornerCurve = .continuous
     v.layer?.masksToBounds = true
+    host.frame = v.bounds
+    host.autoresizingMask = [.width, .height]
+    v.addSubview(host)
     return v
 }
 
@@ -862,7 +877,8 @@ struct Row: View, Equatable {
             match.label(look: secondary, size: size)
         } else if let link = clip.rowLink {
             // A single line shares one truncation point, even if the host is wider than the row.
-            Text(styled(link.host, .label(size)) + styled(link.path, .read(size), secondary)).lineLimit(1).truncationMode(.tail)
+            (Text(verbatim: link.host).font(.label(size)) + Text(verbatim: link.path).font(.read(size)).foregroundColor(secondary))
+                .lineLimit(1).truncationMode(.tail)
         } else {
             Text(verbatim: title)
                 .font(selected ? .label(size) : .read(size))
@@ -1049,14 +1065,6 @@ private struct NameAndDetail: Layout {
         // Without room for it, far outside the list, which clips.
         subviews[1].place(at: CGPoint(x: bounds.maxX + (fits ? 0 : 10_000), y: bounds.midY), anchor: .trailing, proposal: .unspecified)
     }
-}
-
-/// A piece of a line in its own font and color. `Text("\(a)\(b)")` would also look for a translation, on every redraw.
-func styled(_ text: String, _ font: Font, _ color: Color? = nil) -> AttributedString {
-    var piece = AttributedString(text)
-    piece.swiftUI.font = font
-    piece.swiftUI.foregroundColor = color
-    return piece
 }
 
 struct Tile: View {
@@ -1302,18 +1310,19 @@ private struct PanelList: View {
     let look: ClipAppearance
 
     var body: some View {
-        if model.clips.isEmpty { empty } else {
+        let results = model.results
+        if results.clips.isEmpty { empty } else {
             // Opening the panel again brings the ages up to date.
             let _ = model.shown
-            let numbers = Dictionary(uniqueKeysWithValues: model.clips.prefix(PanelMetrics.quickCount).enumerated().map { ($1.id, $0 + 1) })
+            let numbers = Dictionary(uniqueKeysWithValues: results.clips.prefix(PanelMetrics.quickCount).enumerated().map { ($1.id, $0 + 1) })
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(spacing: 0) {
-                        ForEach(model.clips) { c in
-                            PanelRow(model: model, clip: c, number: numbers[c.id], age: ago(c.created), match: model.matches[c.hash], look: look)
+                        ForEach(results.clips) { c in
+                            PanelRow(model: model, clip: c, number: numbers[c.id], age: ago(c.created), match: results.matches[c.hash], look: look)
                                 .transition(.opacity)
                         }
-                        if model.locked > 0 { LockedHistoryRow(count: model.locked, compact: true).padding(.top, 4) }
+                        if results.locked > 0 { LockedHistoryRow(count: results.locked, compact: true).padding(.top, 4) }
                     }
                     .background(alignment: .top) { PanelSelection(model: model, look: look, proxy: proxy) }
                 }
@@ -1334,7 +1343,7 @@ private struct PanelList: View {
             if let hint = empty.hint {
                 Text(hint).font(.read(12)).foregroundStyle(look.muted)
             }
-            if model.locked > 0 { LockedHistoryRow(count: model.locked, compact: true).padding(.horizontal, 12).padding(.top, 6) }
+            if model.results.locked > 0 { LockedHistoryRow(count: model.results.locked, compact: true).padding(.horizontal, 12).padding(.top, 6) }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .accessibilityElement(children: .combine)
@@ -1778,6 +1787,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         glide = WindowGlide(bubble)
         let view = BubbleView(frame: NSRect(origin: .zero, size: bubble.frame.size))
         let tile = NSHostingView(rootView: FloatingTile(model: model))
+        tile.sizingOptions = []
         tile.frame = view.bounds
         tile.autoresizingMask = [.width, .height]
         view.addSubview(tile)
@@ -2153,15 +2163,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
-    }
-
-    private func hosted<V: View>(_ view: V, size: NSSize, radius: CGFloat) -> NSView {
-        let container = panelContainer(frame: NSRect(origin: .zero, size: size), radius: radius)
-        let host = ClickThroughHostingView(rootView: view)
-        host.frame = container.bounds
-        host.autoresizingMask = [.width, .height]
-        container.addSubview(host)
-        return container
     }
 
     // MARK: Picking

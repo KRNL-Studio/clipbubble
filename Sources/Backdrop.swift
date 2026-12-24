@@ -304,13 +304,11 @@ extension Backdrop {
     static let maxSide: CGFloat = 3200
 
     private final class Key: NSObject {
-        let kind: Kind, seed: Int, colors: [RGBA], width: Int, height: Int, grain: Int
-        init(_ b: Backdrop, _ c: [RGBA], _ w: Int, _ h: Int, _ grain: Int) { (kind, seed, colors, width, height, self.grain) = (b.kind, b.seed, c, w, h, grain) }
-        override var hash: Int { var h = Hasher(); h.combine(kind); h.combine(seed); h.combine(colors); h.combine(width); h.combine(height); h.combine(grain); return h.finalize() }
-        override func isEqual(_ o: Any?) -> Bool {
-            guard let o = o as? Key else { return false }
-            return kind == o.kind && seed == o.seed && colors == o.colors && width == o.width && height == o.height && grain == o.grain
-        }
+        struct Value: Hashable { let kind: Kind, seed: Int, colors: [RGBA], width: Int, height: Int, grain: Int, hidden: Pane? }
+        let value: Value
+        init(_ value: Value) { self.value = value }
+        override var hash: Int { value.hashValue }
+        override func isEqual(_ o: Any?) -> Bool { (o as? Key)?.value == value }
     }
     /// Small ones only: swatches, thumbnails and the editor's stand-in while something moves.
     private static let cache: NSCache<Key, CGImage> = {
@@ -327,21 +325,32 @@ extension Backdrop {
         return c
     }()
 
-    /// The painting at a size in pixels. `grain` is 0…1; a trace is always there, so long soft fades don't show steps.
-    func image(_ set: ColorSet, size: CGSize, grain: CGFloat) -> CGImage? {
+    /// The pixels a painting leaves out.
+    private struct Pane: Hashable { let x: Range<Int>, y: Range<Int> }
+
+    /// The painting at a size in pixels. `hidden` is a part, in 0…1, that something covers up. `grain` is 0…1; a trace is always there, so long soft fades don't show steps.
+    func image(_ set: ColorSet, size: CGSize, grain: CGFloat, hidden: CGRect = .null) -> CGImage? {
         guard size.width.isFinite, size.height.isFinite, size.width >= 1, size.height >= 1 else { return nil }
         let k = min(1, Self.maxSide / max(size.width, size.height))
         let w = max(1, Int((size.width * k).rounded())), h = max(1, Int((size.height * k).rounded()))
-        let key = Key(self, set.colors, w, h, Int((grain * 100).rounded())), cache = w * h <= 700 * 700 ? Self.cache : w * h <= 4_000_000 ? Self.last : nil
+        // Not quite up to its edge, since stretching the painting reads a few pixels around each.
+        let pane: Pane? = {
+            guard !hidden.isEmpty else { return nil }
+            let x0 = Int(hidden.minX * CGFloat(w)) + 8, x1 = Int(hidden.maxX * CGFloat(w)) - 8
+            let y0 = Int(hidden.minY * CGFloat(h)) + 8, y1 = Int(hidden.maxY * CGFloat(h)) - 8
+            return x0 < x1 && y0 < y1 && x0 >= 0 && y0 >= 0 && x1 <= w && y1 <= h ? Pane(x: x0..<x1, y: y0..<y1) : nil
+        }()
+        let key = Key(.init(kind: kind, seed: seed, colors: set.colors, width: w, height: h, grain: Int((grain * 100).rounded()), hidden: pane)), cache = w * h <= 700 * 700 ? Self.cache : w * h <= 4_000_000 ? Self.last : nil
         if let image = cache?.object(forKey: key) { return image }
-        guard let image = paint(set, width: w, height: h, grain: Float(grain)) else { return nil }
+        guard let image = paint(set, width: w, height: h, grain: Float(grain), hidden: pane) else { return nil }
         cache?.setObject(image, forKey: key, cost: w * h * 4)
         return image
     }
 
+    private struct Nodes: @unchecked Sendable { let p: UnsafeMutablePointer<V3> }
     private struct Pixels: @unchecked Sendable { let p: UnsafeMutablePointer<UInt8>; let stride: Int }
 
-    private func paint(_ set: ColorSet, width w: Int, height h: Int, grain: Float) -> CGImage? {
+    private func paint(_ set: ColorSet, width w: Int, height h: Int, grain: Float, hidden: Pane?) -> CGImage? {
         guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
                                   space: CGColorSpace(name: CGColorSpace.sRGB)!,
                                   bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue),
@@ -349,16 +358,38 @@ extension Backdrop {
         let out = Pixels(p: data.assumingMemoryBound(to: UInt8.self), stride: ctx.bytesPerRow)
         let color = field(set, aspect: Float(w) / Float(h))
         let amount: Float = kind == .plain && grain == 0 ? 0 : 0.0035 + 0.045 * grain * grain + 0.012 * grain
+        // These two are soft all over: blending between colors worked out every few pixels looks the same as working out each.
+        let step = kind == .glow || kind == .silk ? min(8, max(1, min(w, h) / 256)) : 1
+        let across = (w - 1) / step + 2, down = (h - 1) / step + 2
+        let nodes = step == 1 ? [] : [V3](unsafeUninitializedCapacity: across * down) { buffer, count in
+            let nodes = Nodes(p: buffer.baseAddress!)
+            DispatchQueue.concurrentPerform(iterations: down) { j in
+                for i in 0..<across {
+                    (nodes.p + j * across + i).initialize(to: color(V2((Float(i * step) + 0.5) / Float(w), (Float(j * step) + 0.5) / Float(h))))
+                }
+            }
+            count = across * down
+        }
         // Noise in steps of the picture, not of the pixel, so a big export and a small one have the same texture.
         let gamma = Self.gamma
         // Rows are independent, and a full-size export has millions of pixels.
         gamma.withUnsafeBufferPointer { table in
             let table = table
             DispatchQueue.concurrentPerform(iterations: (h + 7) / 8) { block in
+                var line = [V3](repeating: .zero, count: step == 1 ? 0 : across)
                 for y in (block * 8)..<min(h, block * 8 + 8) {
                     let row = out.p + y * out.stride, v = (Float(y) + 0.5) / Float(h)
-                    for x in 0..<w {
-                        var c = color(V2((Float(x) + 0.5) / Float(w), v))
+                    if step > 1 {
+                        let above = y / step * across, t = Float(y % step) / Float(step)
+                        for i in 0..<across { line[i] = Self.mix(nodes[above + i], nodes[above + across + i], t) }
+                    }
+                    let skip = hidden.flatMap { $0.y.contains(y) ? $0.x : nil } ?? w..<w
+                    var x = 0
+                    while x < w {
+                        if x == skip.lowerBound { x = skip.upperBound; continue }
+                        defer { x += 1 }
+                        var c = step == 1 ? color(V2((Float(x) + 0.5) / Float(w), v))
+                            : Self.mix(line[x / step], line[x / step + 1], Float(x % step) / Float(step))
                         c.x += (Self.noise(x, y) + Self.noise(x &+ 91, y &+ 47) - 1) * amount
                         let p = simd_clamp(OKLab.linear(c), .zero, .one) * Float(table.count - 1)
                         row[x * 4] = table[Int(p.x)]; row[x * 4 + 1] = table[Int(p.y)]; row[x * 4 + 2] = table[Int(p.z)]; row[x * 4 + 3] = 255

@@ -26,7 +26,7 @@ static partial class Program
         try
         {
             if (args.Length > 0 && args[0] == "--bench") return Benchmarks.Bench.Run(args);
-            foreach (var (name, test) in All().Concat(DirectTests.All()).Concat(ProTests()))
+            foreach (var (name, test) in HistoryTests().Concat(All()).Concat(DirectTests.All()).Concat(ProTests()))
             {
                 try { test(); Console.WriteLine("ok   " + name); }
                 catch (Exception e) { failures++; Console.WriteLine("FAIL " + name + "\n     " + e.Message); }

@@ -83,12 +83,13 @@ static partial class Program
         ("schema matches the Mac app", () =>
         {
             using (new Db()) { }
-            var sql = Sql.Query(Paths.Db, "SELECT sql FROM sqlite_master WHERE name IN ('clips','clips_created','forgotten') ORDER BY name");
+            var sql = Sql.Query(Paths.Db, "SELECT sql FROM sqlite_master WHERE name IN ('clips','clips_list','forgotten') ORDER BY name");
             Check(Squash(sql[0]) == Squash(@"CREATE TABLE clips(
               id INTEGER PRIMARY KEY, kind TEXT NOT NULL, text TEXT NOT NULL DEFAULT '',
               file TEXT, source TEXT NOT NULL DEFAULT '', hash TEXT UNIQUE NOT NULL, created REAL NOT NULL,
               origin TEXT NOT NULL DEFAULT '', remote INTEGER NOT NULL DEFAULT 0)"), "clips table: " + sql[0]);
-            Check(Squash(sql[1]) == Squash("CREATE INDEX clips_created ON clips(created)"), "index: " + sql[1]);
+            // The Mac's index has only `created`. Nothing but the app itself depends on it.
+            Check(Squash(sql[1]) == Squash("CREATE INDEX clips_list ON clips(created, id, kind, source, hash, origin, remote)"), "index: " + sql[1]);
             Check(Squash(sql[2]) == Squash("CREATE TABLE forgotten(hash TEXT PRIMARY KEY, at REAL NOT NULL)"), "forgotten table: " + sql[2]);
             var devices = Sql.Query(Paths.Db, "SELECT sql FROM sqlite_master WHERE name = 'devices'");
             Check(Squash(devices[0]) == Squash("CREATE TABLE devices(id TEXT PRIMARY KEY, name TEXT NOT NULL, os TEXT NOT NULL DEFAULT '')"), "devices: " + devices[0]);

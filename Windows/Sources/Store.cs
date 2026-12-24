@@ -157,10 +157,17 @@ sealed partial class Db : IDisposable
             CREATE TABLE IF NOT EXISTS clips(
               id INTEGER PRIMARY KEY, kind TEXT NOT NULL, text TEXT NOT NULL DEFAULT '',
               file TEXT, source TEXT NOT NULL DEFAULT '', hash TEXT UNIQUE NOT NULL, created REAL NOT NULL);
-            CREATE INDEX IF NOT EXISTS clips_created ON clips(created);
             CREATE TABLE IF NOT EXISTS forgotten(hash TEXT PRIMARY KEY, at REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY, name TEXT NOT NULL, os TEXT NOT NULL DEFAULT '');");
-        if (Scalar("PRAGMA user_version") >= 1) return;
+        if (Scalar("PRAGMA user_version") < 1) Update();
+        // One from before this index is changed over by Index().
+        if (!Has("clips_created")) Script("set up", ListIndex + ";");
+    }
+
+    const string ListIndex = "CREATE INDEX IF NOT EXISTS clips_list ON clips(created, id, kind, source, hash, origin, remote)";
+
+    void Update()
+    {
         // Another connection may have finished the update while this one waited for the write lock, so look again.
         Script("update", "BEGIN IMMEDIATE;");
         // The same columns as the Mac's: where a synced item came from, and whether its bytes are still there.
@@ -171,6 +178,8 @@ sealed partial class Db : IDisposable
                 PRAGMA user_version = 1;");
         Script("update", "COMMIT;");
     }
+
+    bool Has(string name) => Scalar("SELECT 1 FROM sqlite_master WHERE name = ?", name) == 1;
 
     void Script(string what, string sql)
     {
@@ -364,9 +373,19 @@ sealed partial class Db : IDisposable
     /// Everything a list, a count or sync asks about an item except its text, so those don't read through the long ones.
     /// Made here, away from the UI thread: an existing history is read once to build it. ClipBubble works the same without
     /// it, only slower, so when it can't be made (a full disk, or another process busy writing) the next start tries again.
+    /// It does the work of clips_created too, which every copy would otherwise also be written to. An older version that
+    /// opens the file makes that one again.
     void Index()
     {
-        try { Run("CREATE INDEX IF NOT EXISTS clips_list ON clips(created, id, kind, source, hash, origin, remote)"); }
+        if (!Has("clips_created")) return;
+        try
+        {
+            Together(() =>
+            {
+                Run(ListIndex);
+                Run("DROP INDEX IF EXISTS clips_created");
+            });
+        }
         catch (InvalidOperationException) { }
     }
 

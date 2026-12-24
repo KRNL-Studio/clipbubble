@@ -778,12 +778,18 @@ sealed class DirectMdns : IDisposable
     readonly Dictionary<string, (Dictionary<string, string> Values, long Expires)> texts = new(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<string, Dictionary<IPAddress, long>> hosts = new(StringComparer.OrdinalIgnoreCase);
     readonly Timer refresh;
+    readonly Func<bool> looking;
     bool collision;
     bool disposed;
-    int ticks;
+    /// When it last said it's here, and whether the network has changed since.
+    long announced;
+    bool moved = true, asked;
 
-    public DirectMdns(DirectIdentity identity, Func<string> name, int port)
+    /// `looking` says whether a linked device can't be reached right now. Only then does it keep asking who's around:
+    /// the rest of the time it answers others, and says it's here once a minute.
+    public DirectMdns(DirectIdentity identity, Func<string> name, int port, Func<bool> looking)
     {
+        this.looking = looking;
         this.identity = identity;
         this.name = name;
         servicePort = port;
@@ -798,7 +804,20 @@ sealed class DirectMdns : IDisposable
         }
         catch { udp.Dispose(); throw; }
         _ = Receive();
-        refresh = new Timer(_ => Refresh(), null, TimeSpan.Zero, TimeSpan.FromSeconds(10));
+        refresh = new Timer(_ => Refresh());
+        refresh.Change(TimeSpan.Zero, Timeout.InfiniteTimeSpan);
+        NetworkChange.NetworkAddressChanged += Moved;
+    }
+
+    /// Joined or left a network. Windows says so several times in a row.
+    void Moved(object? sender, EventArgs e)
+    {
+        lock (gate)
+        {
+            if (disposed) return;
+            moved = true;
+            refresh.Change(TimeSpan.FromSeconds(1), Timeout.InfiniteTimeSpan);
+        }
     }
 
     static string ClipUtf8(string value, int limit)
@@ -835,18 +854,37 @@ sealed class DirectMdns : IDisposable
         lock (gate)
         {
             if (disposed) return;
+            var now = Stopwatch.GetTimestamp();
+            var ask = asked || looking();
+            asked = false;
             try
             {
-                UpdateInterfaces();
-                Prune(Stopwatch.GetTimestamp());
-                Browse();
-                if (ticks++ % 6 == 0) Send(a => Announcement(a, Ttl), Group);
+                Prune(now);
+                if (moved || now - announced > 50 * Stopwatch.Frequency)
+                {
+                    UpdateInterfaces();
+                    (moved, announced) = (false, now);
+                    Send(a => Announcement(a, Ttl), Group);
+                }
+                if (ask) Browse();
             }
             catch (Exception e) when (e is SocketException or NetworkInformationException) { }
+            refresh.Change(TimeSpan.FromSeconds(ask ? 10 : 60), Timeout.InfiniteTimeSpan);
         }
     }
 
-    public void Browse()
+    /// Asks now, and keeps asking while a linked device is out of reach.
+    public void Look()
+    {
+        lock (gate)
+        {
+            if (disposed) return;
+            asked = true;
+            refresh.Change(TimeSpan.Zero, Timeout.InfiniteTimeSpan);
+        }
+    }
+
+    void Browse()
     {
         lock (gate)
         {
@@ -1126,6 +1164,7 @@ sealed class DirectMdns : IDisposable
         {
             if (disposed) return;
             disposed = true;
+            NetworkChange.NetworkAddressChanged -= Moved;
             refresh.Dispose();
             Send(a => Announcement(a, 0), Group);
             udp.Dispose();

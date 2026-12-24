@@ -17,12 +17,12 @@ class Shell:
         except Exception:
             self.bus = None
 
-    def call(self, method, sig=None, args=(), timeout=3000):
+    def call(self, method, sig=None, args=(), timeout=3000, packed=None):
         from gi.repository import GLib
         if self.bus is None:
             return None
         try:
-            return self.bus.call_sync(NAME, PATH, IFACE, method, GLib.Variant(sig, args) if sig else None,
+            return self.bus.call_sync(NAME, PATH, IFACE, method, packed or (GLib.Variant(sig, args) if sig else None),
                                       None, self.Gio.DBusCallFlags.NONE, timeout, None)
         except Exception:
             return None
@@ -41,7 +41,11 @@ class Shell:
 
     def set(self, mime, data):
         """Puts data on the clipboard. The extension tags it as ours so capture skips it."""
-        if self.call("SetClipboard", "(say)", (mime, data)) is not None:
+        from gi.repository import GLib
+        # GLib.Variant("(say)", …) makes an object of every byte: several seconds for a screenshot.
+        packed = GLib.Variant.new_tuple(GLib.Variant("s", mime), GLib.Variant.new_from_bytes(
+            GLib.VariantType("ay"), GLib.Bytes.new(data), True))
+        if self.call("SetClipboard", packed=packed) is not None:
             return True
         if not shutil.which("wl-copy"):
             return False

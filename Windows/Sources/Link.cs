@@ -181,7 +181,6 @@ sealed class Engine
         Post(ServePipe);
         Post(StartDirect);
         Post(ReconcileLinks);
-        Post(WatchOtherWriters);
     }
 
     void StartDirect()
@@ -192,6 +191,7 @@ sealed class Engine
             var service = new DirectPairing(Paths.Dir, Device, () => Name,
                 (peer, connection) => Post(() => Begin(DirectSession(peer, connection))),
                 peer => Post(() => EnableDirect(peer)));
+            service.Reached = id => Linked.Any(h => string.Equals(h.Device, id, StringComparison.OrdinalIgnoreCase));
             service.Peers.Changed += () => Post(DirectTrustChanged);
             direct = service;
         }
@@ -230,24 +230,6 @@ sealed class Engine
     {
         DirectPeer = peer, Abort = connection.Abort, OnClose = connection.Dispose,
     };
-
-    /// Agents (ClipBubble.exe --mcp) write history from their own process. SQLite's data_version moves when another
-    /// connection commits, so a once-a-second check costs nothing while nothing changes.
-    void WatchOtherWriters()
-    {
-        long? version = null;
-        var known = new Dictionary<string, Stamp>();
-        void Check()
-        {
-            var v = db.DataVersion();
-            if (v == version) return;
-            var now = db.Stamps().ToDictionary(s => s.Hash);
-            if (version != null && Sessions.Count > 0)
-                Broadcast(now.Where(p => !known.TryGetValue(p.Key, out var k) || k != p.Value).Select(p => p.Key).ToList());
-            (version, known) = (v, now);
-        }
-        Background("ClipBubble watch", () => { while (true) { Post(Check); Thread.Sleep(1000); } });
-    }
 
     public static string[] Hosts => Prefs.Get<object?>("sync.hosts", null) is System.Collections.IEnumerable e and not string ? e.OfType<string>().ToArray() : Array.Empty<string>();
     public static bool Paused => Prefs.Get("sync.paused", false);
@@ -400,6 +382,15 @@ sealed class Engine
         }
     }
 
+    /// Reads a little more of what the peer is missing, and the session asks again once that's nearly sent. A week of
+    /// history is never in memory at once, and a copy made meanwhile goes ahead of the rest of it.
+    internal void CatchUp(Session s)
+    {
+        while (s.Backlog.Count > 0 && s.HasRoom)
+            // Newer news of it may have gone either way since.
+            if (s.Backlog.Dequeue() is var st && st.Beats(s.Known.TryGetValue(st.Hash, out var k) ? k : null)) Send(st, s);
+    }
+
     void Send(Stamp st, Session s)
     {
         if (st.Deleted)
@@ -448,6 +439,50 @@ sealed class Engine
         (Path.DirectorySeparatorChar == '/' && p.StartsWith("/"));   // the sync suite also runs on Mac and Linux
 
     // MARK: Frames
+
+    /// Everything one read brought. A run of puts and tombstones is saved together, which is most of the work of a
+    /// catch-up. One that can't be handled doesn't take the rest with it.
+    internal void Handle(List<Frame> frames, Session s)
+    {
+        for (var i = 0; i < frames.Count && !s.Closed;)
+        {
+            var run = frames.Skip(i).TakeWhile(f => f is Entry or Tombstone).ToList();
+            if (run.Count > 1 && Together(run, s)) { i += run.Count; continue; }
+            // On its own, or each on its own when they couldn't be saved together.
+            foreach (var f in run.Count > 1 ? run : new List<Frame> { frames[i] })
+            {
+                i++;
+                if (s.Closed) return;
+                try { Handle(f, s); }
+                catch (Exception e) { SyncLog.Write("error: " + e); }
+            }
+        }
+    }
+
+    /// What has to wait until the changes being saved together are saved: null when each is saved by itself.
+    List<Action>? saved;
+    void Saved(Action act) { if (saved != null) saved.Add(act); else act(); }
+
+    bool Together(List<Frame> run, Session s)
+    {
+        saved = new();
+        try
+        {
+            db.Together(() => { foreach (var f in run) if (!s.Closed) Handle(f, s); }, deletes: run.Any(f => f is Tombstone));
+        }
+        catch (Exception e)
+        {
+            SyncLog.Write("error: " + e.Message);
+            saved = null;
+            return false;
+        }
+        var after = saved;
+        saved = null;
+        foreach (var act in after)
+            try { act(); }
+            catch (Exception e) { SyncLog.Write("error: " + e); }
+        return true;
+    }
 
     internal void Handle(Frame frame, Session s)
     {
@@ -502,7 +537,8 @@ sealed class Engine
                     if (st.Beats(s.Known.TryGetValue(st.Hash, out var k) ? k : null)) s.Known[st.Hash] = st;
                 s.Summarized = true;
                 var mine = SyncRules.Reconcile(db.Stamps(), p.Stamps);
-                foreach (var st in mine.OrderBy(x => x.Time)) Send(st, s);
+                foreach (var st in mine.OrderBy(x => x.Time)) s.Backlog.Enqueue(st);
+                CatchUp(s);
                 SyncLog.Write($"reconciled with {s.Peer.Name}: sent {mine.Count} of {p.Stamps.Count} known there");
                 break;
             case Entry p:
@@ -514,9 +550,8 @@ sealed class Engine
                 if (ts.Beats(s.Known.TryGetValue(ts.Hash, out var known) ? known : null)) s.Known[ts.Hash] = ts;
                 if (SyncRules.Merge(db.Stamp(ts.Hash), db.Exists(ts.Hash), ts) == MergeAction.Delete)
                 {
-                    s.CancelDownload(ts.Hash);
                     db.Tombstone(ts);
-                    Received();
+                    Saved(() => { s.CancelDownload(ts.Hash); Received(); });
                 }
                 break;
             case Fetch p:
@@ -574,21 +609,19 @@ sealed class Engine
         if (st.Beats(s.Known.TryGetValue(e.Hash, out var k) ? k : null)) s.Known[e.Hash] = st;
         var now = Now;
         if (e.Time < now - Db.Retention) return;
-        var hasRow = db.Exists(e.Hash);
-        var newest = db.Clips(limit: 1).FirstOrDefault();
-        var fresh = now - (e.Time - s.Offset) < 10 && e.Time > (newest?.Time ?? 0);
+        var fresh = now - (e.Time - s.Offset) < 10 && e.Time > db.Newest();
         var isNew = false;
-        switch (SyncRules.Merge(db.Stamp(e.Hash), hasRow, st))
+        switch (SyncRules.Merge(db.Stamp(e.Hash), db.Exists(e.Hash), st))
         {
             case MergeAction.Delete:
                 return;
             case MergeAction.Ignore:
-                if (db.ByHash(e.Hash) is not { Remote: true }) return;
+                if (!db.Waiting(e.Hash)) return;
                 break;
             case MergeAction.Bump:
                 db.Bump(e.Hash, e.Time);
                 isNew = true;
-                if (fresh && db.ByHash(e.Hash) is { Remote: false } bumped) ApplyNow(bumped, s);
+                if (fresh && db.ByHash(e.Hash) is { Remote: false } bumped) Saved(() => ApplyNow(bumped, s));
                 break;
             default:
                 if (!db.Allowed(e.Kind, e.Source)) return;
@@ -596,21 +629,25 @@ sealed class Engine
                 var local = string.Equals(e.Origin, Device, s.DirectPeer == null ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase);
                 db.Insert(named, local ? "" : e.Origin);
                 isNew = true;
-                if (e.Kind == "text" && fresh && db.ByHash(e.Hash) is { } added) ApplyNow(added, s);
+                if (e.Kind == "text" && fresh && db.ByHash(e.Hash) is { } added) Saved(() => ApplyNow(added, s));
                 break;
         }
         // Still missing its bytes, whether new here or left over from a link that dropped mid-download.
-        if (e.Blobs.Count > 0 && db.ByHash(e.Hash) is { Remote: true })
+        var waiting = e.Blobs.Count > 0 && db.Waiting(e.Hash);
+        Saved(() =>
         {
-            s.Offered[e.Hash] = e;
-            if (e.Size <= SyncProto.AutoFetchLimit || wanted.Contains(e.Hash))
+            if (waiting)
             {
-                s.Download(MakeDownload(e, s, fresh));
-                WatchTransfers();
+                s.Offered[e.Hash] = e;
+                if (e.Size <= SyncProto.AutoFetchLimit || wanted.Contains(e.Hash))
+                {
+                    s.Download(MakeDownload(e, s, fresh));
+                    WatchTransfers();
+                }
             }
-        }
-        Received();
-        if (isNew) New();
+            Received();
+            if (isNew) New();
+        });
     }
 
     void ApplyNow(Clip c, Session s)
@@ -625,7 +662,7 @@ sealed class Engine
         s.Offered.Remove(d.Hash);
         if (d.Kind == "image") db.Received(d.Hash, file: d.Paths[0]);
         else db.Received(d.Hash, text: string.Join("\n", d.Paths));
-        if (d.Apply && !d.Bounced && db.Clips(limit: 1).FirstOrDefault() is { } newest && newest.Hash == d.Hash) ApplyNow(newest, s);
+        if (d.Apply && !d.Bounced && db.List(limit: 1).FirstOrDefault() is { } newest && newest.Hash == d.Hash) ApplyNow(newest, s);
         Received();
     }
 
@@ -986,13 +1023,21 @@ sealed class Session(Stream input, Stream output, Engine engine)
     internal readonly Dictionary<string, Entry> Offered = new();
     /// Items sent to the peer with bytes on this link: the only ones it may fetch. Known won't do, since the peer's summary fills it.
     internal readonly HashSet<string> Fetchable = new();
+    /// What the peer was missing when it linked, still to be sent.
+    internal readonly Queue<Stamp> Backlog = new();
     readonly FrameReader reader = new();
     readonly Dictionary<string, Download> downloads = new();
     readonly LinkedList<Download> pending = new();
     readonly object gate = new();
     readonly Queue<byte[]> control = new();
     readonly List<Upload> uploads = new();
+    /// Bytes in `control`, and bytes read that the engine hasn't handled yet.
+    int queued, unread;
     bool closed;
+
+    internal bool Closed => closed;
+    const int Room = 512 << 10;
+    internal bool HasRoom { get { lock (gate) return !closed && queued < Room; } }
 
     public void Start(Hello hello, List<Stamp> summary)
     {
@@ -1015,27 +1060,29 @@ sealed class Session(Stream input, Stream output, Engine engine)
                 engine.Post(Close);
                 return;
             }
-            var data = new byte[n];
-            Array.Copy(buf, data, n);
-            engine.Post(() => Feed(data));
-        }
-    }
-
-    void Feed(byte[] data)
-    {
-        if (closed) return;
-        List<Frame> frames;
-        try { frames = reader.Feed(data, data.Length); }
-        catch (Malformed)
-        {
-            SyncLog.Write($"dropped {Peer?.Name ?? "peer"}: malformed frame");
-            Close();
-            return;
-        }
-        foreach (var f in frames)
-        {
-            if (closed) return;
-            engine.Handle(f, this);
+            List<Frame> frames;
+            try { frames = reader.Feed(buf, n); }
+            catch (Malformed)
+            {
+                engine.Post(() =>
+                {
+                    if (!closed) SyncLog.Write($"dropped {Peer?.Name ?? "peer"}: malformed frame");
+                    Close();
+                });
+                return;
+            }
+            if (frames.Count == 0) continue;
+            // A fast network can bring a file quicker than the disk takes it: wait, rather than hold the rest in memory.
+            lock (gate)
+            {
+                while (unread > 8 << 20 && !closed) Monitor.Wait(gate);
+                unread += n;
+            }
+            engine.Post(() =>
+            {
+                try { if (!closed) engine.Handle(frames, this); }
+                finally { lock (gate) { unread -= n; Monitor.PulseAll(gate); } }
+            });
         }
     }
 
@@ -1045,17 +1092,40 @@ sealed class Session(Stream input, Stream output, Engine engine)
         lock (gate)
         {
             control.Enqueue(data);
+            queued += data.Length;
             Monitor.PulseAll(gate);
         }
     }
 
-    byte[]? Next()
+    readonly byte[] together = new byte[65536];
+
+    /// The next bytes to write. Small frames that are waiting go out in one piece.
+    (byte[] Data, int Count)? Next()
     {
         lock (gate)
             while (true)
             {
                 if (closed) return null;
-                if (control.Count > 0) return control.Dequeue();
+                if (control.Count > 0)
+                {
+                    var had = queued;
+                    var first = control.Dequeue();
+                    var count = first.Length;
+                    if (control.Count > 0 && count + control.Peek().Length <= together.Length)
+                    {
+                        Buffer.BlockCopy(first, 0, together, 0, count);
+                        first = together;
+                        while (control.Count > 0 && count + control.Peek().Length <= together.Length)
+                        {
+                            var next = control.Dequeue();
+                            Buffer.BlockCopy(next, 0, together, count, next.Length);
+                            count += next.Length;
+                        }
+                    }
+                    queued -= count;
+                    if (had >= Room / 2 && queued < Room / 2) engine.Post(() => engine.CatchUp(this));
+                    return (first, count);
+                }
                 if (uploads.Count > 0)
                 {
                     var u = uploads[0];
@@ -1063,13 +1133,15 @@ sealed class Session(Stream input, Stream output, Engine engine)
                     {
                         uploads.RemoveAt(0);
                         u.Dispose();
-                        return Codec.Encode(new Cancel(u.Hash));
+                        return Whole(new Cancel(u.Hash));
                     }
                     if (u.Done) { uploads.RemoveAt(0); u.Dispose(); }
-                    return Codec.Encode(frame);
+                    return Whole(frame);
                 }
                 Monitor.Wait(gate);
             }
+
+        static (byte[], int) Whole(Frame f) { var data = Codec.Encode(f); return (data, data.Length); }
     }
 
     void Write()
@@ -1078,7 +1150,7 @@ sealed class Session(Stream input, Stream output, Engine engine)
         {
             while (Next() is { } data)
             {
-                output.Write(data, 0, data.Length);
+                output.Write(data.Data, 0, data.Count);
                 output.Flush();
             }
         }

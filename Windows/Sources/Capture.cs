@@ -283,7 +283,7 @@ static class Apps
 
     static Dictionary<string, string> Load()
     {
-        try { return Store.Json.Deserialize<Dictionary<string, string>>(Store.ReadText(File)) ?? new(); }
+        try { return (Json.Object(Store.ReadText(File)) ?? new()).Where(p => p.Value is string).ToDictionary(p => p.Key, p => (string)p.Value!); }
         catch (Exception e) when (e is IOException or ArgumentException or InvalidOperationException or UnauthorizedAccessException) { return new(); }
     }
 
@@ -306,9 +306,13 @@ static class Apps
 
     static bool IsOurs(string? exe) => exe != null && string.Equals(exe, OwnExe, StringComparison.OrdinalIgnoreCase);
 
-    static string? Name(string? exe)
+    /// UI thread only: names already looked up, so most copies don't open the app's file.
+    static readonly Dictionary<string, string> NamesByExe = new(StringComparer.OrdinalIgnoreCase);
+
+    static string? Name(string? exe) => exe == null ? null : NamesByExe.TryGetValue(exe, out var known) ? known : NamesByExe[exe] = FindName(exe);
+
+    static string FindName(string exe)
     {
-        if (exe == null) return null;
         string name;
         try { name = FileVersionInfo.GetVersionInfo(exe).FileDescription?.Trim() ?? ""; }
         catch (System.IO.FileNotFoundException) { name = ""; }
@@ -317,7 +321,7 @@ static class Apps
         {
             if (PathsByName.TryGetValue(name, out var known) && known == exe) return name;
             PathsByName[name] = exe;
-            try { Store.WriteAtomic(File, Encoding.UTF8.GetBytes(Store.Json.Serialize(PathsByName))); }
+            try { Store.WriteAtomic(File, Encoding.UTF8.GetBytes(Json.Write(PathsByName))); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
         }
         return name;
@@ -379,16 +383,20 @@ sealed class FolderWatcher : IDisposable
     readonly double? maxAge;
     readonly Action<string, DateTime> onNew;
     readonly DispatcherTimer debounce = new() { Interval = TimeSpan.FromSeconds(0.4) };
-    /// Every 5 s: starts watching once the folder exists, and again if it was renamed or replaced, because Windows
-    /// keeps watching a renamed folder under its new name and says nothing.
-    readonly DispatcherTimer check = new() { Interval = TimeSpan.FromSeconds(5) };
+    /// Starts watching once the folder exists, and again if it was renamed or replaced, because Windows keeps watching a
+    /// renamed folder under its new name and says nothing. The folder around it does hear of that. So while `parent`
+    /// watches that one this runs a second after it says so and once a minute besides, and otherwise every 5 s.
+    readonly DispatcherTimer check = new();
+    FileSystemWatcher? parent;
+    /// The folder may have changed since the last check started.
+    bool stale;
     (uint Volume, ulong Index)? watchedId;
     /// Null until the folder could be listed once. Until then only files created after `since` count as new,
     /// so a folder that appears later (Snipping Tool's first save) reports its new screenshot, while one that was
     /// missing or unreadable for a while (an unplugged drive) doesn't report everything already in it.
     HashSet<string>? known;
     /// Files created after this count as new while `known` is null: when the watcher started, and later the last time
-    /// the 5 s check saw the folder fine (so a folder restored days later doesn't announce what was already there).
+    /// a check saw the folder fine (so a folder restored days later doesn't announce what was already there).
     DateTime since = DateTime.Now;
     FileSystemWatcher? watcher;
     bool stopped;
@@ -402,7 +410,7 @@ sealed class FolderWatcher : IDisposable
         this.onNew = onNew;
         debounce.Tick += (_, _) => { debounce.Stop(); Scan(); };
         check.Tick += (_, _) => Check();
-        if (Listing() is { } now) known = new(now);
+        if (Listing() is { } now) known = new(now.Select(f => f.Path));
         Start();
     }
 
@@ -412,7 +420,8 @@ sealed class FolderWatcher : IDisposable
         check.Stop();
         debounce.Stop();
         watcher?.Dispose();
-        watcher = null;
+        parent?.Dispose();
+        watcher = parent = null;
     }
 
     /// Waits until the folder exists (Snipping Tool creates Screenshots on the first save). Each (re)start ends with
@@ -421,8 +430,21 @@ sealed class FolderWatcher : IDisposable
     void Start()
     {
         if (stopped) return;
+        parent ??= WatchParent();
+        var exists = Directory.Exists(Folder);
+        if (exists) Watch();
+        CheckLater(exists);
+    }
+
+    /// One that's there but can't be watched is tried again soon.
+    void CheckLater(bool exists)
+    {
+        check.Interval = TimeSpan.FromSeconds(stale ? 1 : parent != null && (watcher != null || !exists) ? 60 : 5);
         check.Start();
-        if (!Directory.Exists(Folder)) return;
+    }
+
+    void Watch()
+    {
         // A different folder than last time (renamed and made again, deleted and restored): its files aren't new,
         // except ones made since it was last seen fine. One that can't be told apart is taken as the same folder.
         var id = Identity(Folder);
@@ -433,7 +455,7 @@ sealed class FolderWatcher : IDisposable
         FileSystemEventHandler changed = (_, _) => dispatcher.BeginInvoke(new Action(() => { debounce.Stop(); debounce.Start(); }));
         w.Created += changed;
         w.Renamed += (s, e) => changed(s, e);
-        w.Error += (_, _) => dispatcher.BeginInvoke(new Action(Restart));   // e.g. the folder was deleted
+        w.Error += (_, _) => dispatcher.BeginInvoke(new Action(() => { if (w == watcher) Restart(); }));   // e.g. the folder was deleted
         try { w.EnableRaisingEvents = true; }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException)
         {
@@ -444,6 +466,47 @@ sealed class FolderWatcher : IDisposable
         Scan();
     }
 
+    /// Hears when a folder of that name is made, renamed or deleted. Null when the folder around it can't be watched.
+    FileSystemWatcher? WatchParent()
+    {
+        FileSystemWatcher? w = null;
+        try
+        {
+            if (Path.GetDirectoryName(Folder.TrimEnd('\\', '/')) is not { Length: > 0 } around) return null;   // a whole drive
+            w = new FileSystemWatcher(around, Path.GetFileName(Folder.TrimEnd('\\', '/'))) { NotifyFilter = NotifyFilters.DirectoryName, IncludeSubdirectories = false };
+            var (dispatcher, mine) = (Dispatcher.CurrentDispatcher, w);
+            FileSystemEventHandler changed = (_, _) =>
+            {
+                var at = DateTime.Now;
+                dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (stopped) return;
+                    // It was fine until now. A few seconds of slack: this may be late.
+                    if (watcher != null && !stale && at.AddSeconds(-5) is var fine && fine > since) since = fine;
+                    stale = true;
+                    CheckLater(true);   // whoever is making it may still be filling it
+                }));
+            };
+            w.Created += changed;
+            w.Deleted += changed;
+            w.Renamed += (s, e) => changed(s, e);
+            w.Error += (_, _) => dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (parent != mine) return;
+                parent = null;
+                mine.Dispose();
+                Restart();
+            }));
+            w.EnableRaisingEvents = true;
+            return w;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            w?.Dispose();
+            return null;
+        }
+    }
+
     bool checking;
 
     /// Off the UI thread: a folder on a network drive that stopped answering can take seconds to look at.
@@ -451,6 +514,7 @@ sealed class FolderWatcher : IDisposable
     {
         if (checking) return;
         checking = true;
+        stale = false;
         var (dispatcher, watching, id, probed) = (Dispatcher.CurrentDispatcher, watcher != null, watchedId, DateTime.Now);
         Task.Run(() =>
         {
@@ -463,6 +527,7 @@ sealed class FolderWatcher : IDisposable
                 checking = false;
                 if (stopped) return;
                 if (restart) { Restart(); return; }
+                CheckLater(exists);
                 if (watching && exists) since = probed;
                 if (watchedId == null && now != null) watchedId = now;   // it became readable
             }));
@@ -492,27 +557,22 @@ sealed class FolderWatcher : IDisposable
     static extern SafeFileHandle CreateFile(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetFileInformationByHandle(SafeFileHandle h, out HandleInfo info);
 
-    public static DateTime Added(string path)
-    {
-        try { return File.GetCreationTime(path); }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return DateTime.MinValue; }
-    }
-
     /// Everything already in the folder from the last `days` days, for backfilling history.
     public IEnumerable<(string Path, DateTime Added)> Existing(double days)
     {
         var cutoff = DateTime.Now.AddDays(-days);
-        return (Listing() ?? new()).Select(p => (p, Added(p))).Where(x => x.Item2 > cutoff).ToList();
+        return (Listing() ?? new()).Where(f => f.Added > cutoff).ToList();
     }
 
-    /// Null when the folder can't be listed right now (gone, no access, a network share not answering).
-    List<string>? Listing()
+    /// Null when the folder can't be listed right now (gone, no access, a network share not answering). When each was
+    /// added comes with the listing: asking for it again would open every file in a full Downloads folder.
+    List<(string Path, DateTime Added)>? Listing()
     {
         try
         {
             return new DirectoryInfo(Folder).EnumerateFileSystemInfos()
                 .Where(i => (i.Attributes & FileAttributes.Hidden) == 0)
-                .Select(i => i.FullName).Where(include).ToList();
+                .Where(i => include(i.FullName)).Select(i => (i.FullName, i.CreationTime)).ToList();
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
     }
@@ -520,12 +580,11 @@ sealed class FolderWatcher : IDisposable
     void Scan()
     {
         if (stopped || Listing() is not { } now) return;
-        var fresh = now.Where(p => known == null ? Added(p) >= since : !known.Contains(p)).ToList();
-        known = new HashSet<string>(now);
+        var fresh = now.Where(f => known == null ? f.Added >= since : !known.Contains(f.Path)).ToList();
+        known = new(now.Select(f => f.Path));
         DateTime? cutoff = maxAge.HasValue ? DateTime.Now.AddSeconds(-maxAge.Value) : null;
-        foreach (var path in fresh.OrderBy(Added))
+        foreach (var (path, date) in fresh.OrderBy(f => f.Added))
         {
-            var date = Added(path);
             if (cutoff.HasValue && date < cutoff) continue;
             onNew(path, maxAge == null ? DateTime.Now : date);
         }

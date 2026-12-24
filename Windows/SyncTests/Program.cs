@@ -25,7 +25,8 @@ static partial class Program
         var failures = 0;
         try
         {
-            foreach (var (name, test) in All().Concat(DirectTests.All()).Concat(ProTests()))
+            if (args.Length > 0 && args[0] == "--bench") return Benchmarks.Bench.Run(args);
+            foreach (var (name, test) in HistoryTests().Concat(JsonTests()).Concat(All()).Concat(DirectTests.All()).Concat(ProTests()))
             {
                 try { test(); Console.WriteLine("ok   " + name); }
                 catch (Exception e) { failures++; Console.WriteLine("FAIL " + name + "\n     " + e.Message); }

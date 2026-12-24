@@ -1,5 +1,6 @@
 using System;
 using System.Linq;
+using System.Runtime;
 using System.Threading;
 
 namespace ClipBubble
@@ -32,6 +33,9 @@ namespace ClipBubble
             }
             // Made before the app starts, so a second launch during startup still opens the panel once it's up.
             using var openSignal = new EventWaitHandle(false, EventResetMode.AutoReset, OpenEvent);
+            // .NET notes which code a start runs, and next time compiles it on another core while this one gets going.
+            ProfileOptimization.SetProfileRoot(Paths.Dir);
+            ProfileOptimization.StartProfile("startup.profile");
             new App().Run();
             return 0;
         }

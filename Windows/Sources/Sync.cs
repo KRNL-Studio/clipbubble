@@ -102,7 +102,15 @@ static class Codec
 
     public static byte[] Encode(Frame f)
     {
-        var w = new Writer();
+        // Room for all of a chunk or a text, so the buffer that's filled is the one that's sent.
+        var w = new Writer(f switch
+        {
+            Chunk c => 4 + 1 + 4 + Encoding.UTF8.GetByteCount(c.Hash) + 4 + 8 + 8 + 4 + c.Data.Length,
+            Summary s => 16 + s.Stamps.Count * 80,
+            Entry e => 512 + e.Text.Length,
+            _ => 256,
+        });
+        w.U32(0);   // the length, once it's known
         w.U8((byte)f.Type);
         switch (f)
         {
@@ -123,17 +131,15 @@ static class Codec
             case Pong p: w.F64(p.At); break;
             case DeviceInfo d: w.Str(d.Id); w.Str(d.Name); w.Str(d.Os); break;
         }
-        var body = w.ToArray();
-        var framed = new byte[4 + body.Length];
-        BigEndian(framed, 0, (uint)body.Length);
-        body.CopyTo(framed, 4);
-        return framed;
+        return w.Framed();
     }
 
+    public static Frame Decode(byte[] body) => Decode(body, 0, body.Length);
+
     /// Parses one frame body (type byte onward). Anything malformed throws, and the link closes.
-    public static Frame Decode(byte[] body)
+    public static Frame Decode(byte[] data, int from, int count)
     {
-        var r = new Reader(body);
+        var r = new Reader(data, from, from + count);
         Frame f = (FrameType)r.U8() switch
         {
             FrameType.Hello => new Hello(r.Int(), r.Str(), r.Str(), r.Str(), r.Str(), r.F64()),
@@ -159,23 +165,45 @@ static class Codec
         b[at] = (byte)(v >> 24); b[at + 1] = (byte)(v >> 16); b[at + 2] = (byte)(v >> 8); b[at + 3] = (byte)v;
     }
 
-    sealed class Writer
+    sealed class Writer(int size)
     {
-        readonly MemoryStream s = new();
-        public void U8(byte v) => s.WriteByte(v);
-        public void U32(uint v) { var b = new byte[4]; BigEndian(b, 0, v); s.Write(b, 0, 4); }
+        byte[] buf = new byte[size];
+        int at;
+
+        int Take(int n)
+        {
+            if (at + n > buf.Length) Array.Resize(ref buf, Math.Max(buf.Length * 2, at + n));
+            at += n;
+            return at - n;
+        }
+
+        public void U8(byte v) { var i = Take(1); buf[i] = v; }
+        public void U32(uint v) { var i = Take(4); BigEndian(buf, i, v); }
         public void I64(long v) { U32((uint)((ulong)v >> 32)); U32((uint)v); }
         public void F64(double v) => I64(BitConverter.DoubleToInt64Bits(v));
-        public void Bytes(byte[] b) { U32((uint)b.Length); s.Write(b, 0, b.Length); }
-        public void Str(string v) => Bytes(Encoding.UTF8.GetBytes(v));
+        public void Bytes(byte[] b) { U32((uint)b.Length); var i = Take(b.Length); Buffer.BlockCopy(b, 0, buf, i, b.Length); }
+
+        public void Str(string v)
+        {
+            var n = Encoding.UTF8.GetByteCount(v);
+            U32((uint)n);
+            var i = Take(n);
+            Encoding.UTF8.GetBytes(v, 0, v.Length, buf, i);
+        }
+
         public void Stamp(Stamp st) { Str(st.Hash); F64(st.Time); U8(st.Deleted ? (byte)1 : (byte)0); }
-        public byte[] ToArray() => s.ToArray();
+
+        public byte[] Framed()
+        {
+            BigEndian(buf, 0, (uint)at - 4);
+            if (at < buf.Length) Array.Resize(ref buf, at);
+            return buf;
+        }
     }
 
-    sealed class Reader(byte[] d)
+    sealed class Reader(byte[] d, int at, int end)
     {
-        int at;
-        public int Remaining => d.Length - at;
+        public int Remaining => end - at;
 
         int Take(long n)
         {
@@ -207,7 +235,9 @@ static class Codec
 
         public string Str()
         {
-            try { return Utf8.GetString(Bytes()); }
+            var n = U32();
+            var i = Take(n);
+            try { return Utf8.GetString(d, i, (int)n); }
             catch (DecoderFallbackException) { throw new Malformed(); }
         }
 
@@ -255,13 +285,12 @@ sealed class FrameReader
             var n = (uint)(buf[at] << 24 | buf[at + 1] << 16 | buf[at + 2] << 8 | buf[at + 3]);
             if (n == 0 || n > SyncProto.MaxFrame) throw new Malformed();
             if (len - at - 4 < n) break;
-            var body = new byte[n];
-            Array.Copy(buf, at + 4, body, 0, n);
-            output.Add(Codec.Decode(body));
+            output.Add(Codec.Decode(buf, at + 4, (int)n));
             at += 4 + (int)n;
         }
-        Array.Copy(buf, at, buf, 0, len - at);
+        if (at > 0) Array.Copy(buf, at, buf, 0, len - at);
         len -= at;
+        if (len == 0 && buf.Length > 1 << 20) buf = new byte[0];   // the room a long summary needed isn't kept for the whole link
         return output;
     }
 }

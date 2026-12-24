@@ -96,7 +96,7 @@ Verify the registration by listing the available tool names. Reload MCP servers 
         {
             if (line.Trim().Length == 0) continue;
             Dictionary<string, object?>? msg;
-            try { msg = Store.Json.Deserialize<Dictionary<string, object?>>(line); }
+            try { msg = Json.Object(line); }
             catch (Exception) { msg = null; }   // however it fails to parse
             if (msg == null)   // not a JSON object (`null` parses, but isn't one either): say so and keep serving
             {
@@ -167,8 +167,8 @@ Verify the registration by listing the available tool names. Reload MCP servers 
         {
             case "clipboard_history":
                 Prefs.Reload();
-                var clips = db.Clips(limit: (int)Math.Max(1, Math.Min(Int(a.GetValueOrDefault("limit")) ?? 20, 100)), kind: Store.ParseKind(S("kind")),
-                                     source: S("source"), query: S("query"), sinceHours: Tier.HistoryHours(Number(a.GetValueOrDefault("since_hours"))));
+                var clips = db.List(limit: (int)Math.Max(1, Math.Min(Int(a.GetValueOrDefault("limit")) ?? 20, 100)), kind: Store.ParseKind(S("kind")),
+                                    source: S("source"), query: S("query"), sinceHours: Tier.HistoryHours(Number(a.GetValueOrDefault("since_hours"))));
                 if (clips.Count == 0) return Text("No clipboard items match.");
                 return Text(string.Join("\n\n", clips.Select(c => Header(c) + "\n" + (c.Kind == ClipKind.Image ? c.File ?? "" : Prefix(c.Text, 300)))));
             case "clipboard_get":
@@ -249,7 +249,7 @@ Verify the registration by listing the available tool names. Reload MCP servers 
 
     static void Send(Stream output, Dictionary<string, object> obj)
     {
-        var bytes = Encoding.UTF8.GetBytes(Store.Json.Serialize(obj) + "\n");
+        var bytes = Encoding.UTF8.GetBytes(Json.Write(obj) + "\n");
         output.Write(bytes, 0, bytes.Length);
         output.Flush();
     }

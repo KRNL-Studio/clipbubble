@@ -29,6 +29,7 @@ static partial class Program
         try
         {
             if (args.Length == 2 && args[0] == "--snapshots") { Snapshots.Run(args[1]); return 0; }
+            if (args.Length > 0 && args[0] == "--bench") return Benchmarks.Bench.Run(args, Benchmarks.BenchUI.Run, Benchmarks.BenchUI.Shot);
             var failures = 0;
             foreach (var (name, test) in All().Concat(ProTests()))
             {
@@ -79,15 +80,61 @@ static partial class Program
             try { Updater.Parse(macOnly); Check(false, "a release without the exe isn't offered"); }
             catch (InvalidOperationException) { }
         }),
+        ("JSON is read and written as .NET Framework's serializer did", () =>
+        {
+            var old = new JavaScriptSerializer { MaxJsonLength = int.MaxValue, RecursionLimit = 64 };
+            var rnd = new Random(3);
+            string Word() => new string(Enumerable.Range(0, rnd.Next(12)).Select(_ => rnd.Next(4) switch
+            {
+                0 => (char)rnd.Next(0x20, 0x7f), 1 => (char)rnd.Next(0, 0x100), 2 => (char)rnd.Next(0x2020, 0x2030), _ => "\"\\/'<>&\n\r\t"[rnd.Next(10)],
+            }).ToArray());
+            object? Value(int depth) => rnd.Next(depth < 4 ? 11 : 8) switch
+            {
+                0 => null, 1 => true, 2 => false, 3 => rnd.Next() - rnd.Next(), 4 => rnd.Next() * 5_000_000_000L, 5 => rnd.Next() / 1000m,
+                6 => (rnd.NextDouble() - 0.5) * Math.Pow(10, rnd.Next(-30, 30)), 7 => Word(),
+                8 => Enumerable.Range(0, rnd.Next(4)).Select(_ => Value(depth + 1)).ToArray(),
+                9 => Enumerable.Range(0, rnd.Next(4)).Select(_ => Word()).ToArray(),
+                _ => Map(depth + 1),
+            };
+            Dictionary<string, object?> Map(int depth)
+            {
+                var d = new Dictionary<string, object?>();
+                for (var n = rnd.Next(5); n > 0; n--) d[Word()] = Value(depth);
+                return d;
+            }
+            static bool Same(object? a, object? b) => (a, b) switch
+            {
+                (Dictionary<string, object> x, Dictionary<string, object> y) => x.Count == y.Count && x.All(p => y.TryGetValue(p.Key, out var v) && Same(p.Value, v)),
+                (object[] x, object[] y) => x.Length == y.Length && x.Zip(y, Same).All(s => s),
+                _ => Equals(a, b),   // the type counts too: 1 isn't 1.0
+            };
+            for (var n = 0; n < 3000; n++)
+            {
+                var value = Map(0);
+                var text = old.Serialize(value);
+                Check(Json.Write(value) == text, "written: " + text);
+                Check(Same(old.DeserializeObject(text), Json.Read(text)), "read: " + text);
+            }
+            foreach (var number in new[] { "0", "-0", "1.50", "1e3", "1E-7", "2147483648", "-9223372036854775809", "123456789012345678901234567890", "0.1234567890123456789012345678901" })
+                Check(Same(old.DeserializeObject(number), Json.Read(number)), "number " + number);
+
+            var dir = Path.Combine(Home, "json-peers");
+            var peers = new DirectPeers(dir);
+            peers.Save(new DirectPeer { Id = Guid.NewGuid().ToString("D"), Name = "Sam's <PC>", Os = "windows", Fingerprint = new string('a', 64), Addresses = new[] { "10.0.0.2", "fe80::1" }, Port = 4242 });
+            Check(File.ReadAllText(Path.Combine(dir, "direct-peers.json")) == old.Serialize(peers.All()), "linked devices are saved as before");
+            var again = new DirectPeers(dir).All().Single();
+            Check(old.Serialize(new[] { again }) == old.Serialize(peers.All()), "and read back whole");
+        }),
         ("schema matches the Mac app", () =>
         {
             using (new Db()) { }
-            var sql = Sql.Query(Paths.Db, "SELECT sql FROM sqlite_master WHERE name IN ('clips','clips_created','forgotten') ORDER BY name");
+            var sql = Sql.Query(Paths.Db, "SELECT sql FROM sqlite_master WHERE name IN ('clips','clips_list','forgotten') ORDER BY name");
             Check(Squash(sql[0]) == Squash(@"CREATE TABLE clips(
               id INTEGER PRIMARY KEY, kind TEXT NOT NULL, text TEXT NOT NULL DEFAULT '',
               file TEXT, source TEXT NOT NULL DEFAULT '', hash TEXT UNIQUE NOT NULL, created REAL NOT NULL,
               origin TEXT NOT NULL DEFAULT '', remote INTEGER NOT NULL DEFAULT 0)"), "clips table: " + sql[0]);
-            Check(Squash(sql[1]) == Squash("CREATE INDEX clips_created ON clips(created)"), "index: " + sql[1]);
+            // The Mac's index has only `created`. Nothing but the app itself depends on it.
+            Check(Squash(sql[1]) == Squash("CREATE INDEX clips_list ON clips(created, id, kind, source, hash, origin, remote)"), "index: " + sql[1]);
             Check(Squash(sql[2]) == Squash("CREATE TABLE forgotten(hash TEXT PRIMARY KEY, at REAL NOT NULL)"), "forgotten table: " + sql[2]);
             var devices = Sql.Query(Paths.Db, "SELECT sql FROM sqlite_master WHERE name = 'devices'");
             Check(Squash(devices[0]) == Squash("CREATE TABLE devices(id TEXT PRIMARY KEY, name TEXT NOT NULL, os TEXT NOT NULL DEFAULT '')"), "devices: " + devices[0]);
@@ -899,6 +946,108 @@ static partial class Program
             finally { host.Close(); }
         }),
 
+        ("only the last search counts, and a key like Enter waits for it", () =>
+        {
+            using var db = new Db();
+            foreach (var text in new[] { "beta", "alpine", "alpha" }) db.Upsert(ClipKind.Text, text, null, "Notepad", "t:" + text);
+            var model = new Model();
+            model.Refresh();
+            string Shown() => string.Join(",", model.Clips.Select(c => c.Text).OrderBy(x => x));
+            model.Query = "alp";
+            model.Query = "alph";
+            model.Settle();   // what Enter does first
+            Check(Shown() == "alpha", Shown());
+            model.Query = "al";
+            model.Query = "be";
+            Snapshots.Pump(0.5);
+            Check(Shown() == "beta", Shown());
+            model.Query = "a";
+            model.Query = "";
+            Check(Shown() == "alpha,alpine,beta", "an empty box shows everything at once: " + Shown());
+            Snapshots.Pump(0.3);
+            Check(Shown() == "alpha,alpine,beta", "and the search given up doesn't come back: " + Shown());
+            db.InsertIfMissing(ClipKind.Text, "alpaca", "Notepad", "t:alpaca", DateTime.Now.AddHours(-30));
+            Tier.Set(false);
+            try
+            {
+                model.Query = "alp";
+                Snapshots.Pump(0.5);
+                Check(Shown() == "alpha,alpine" && model.Locked == 1, $"free counts the older match: {Shown()}, {model.Locked}");
+            }
+            finally { Tier.Set(true); }
+        }),
+
+        ("rows that stay the same are kept when the list reloads", () =>
+        {
+            using var db = new Db();
+            for (var i = 0; i < 20; i++) db.InsertIfMissing(ClipKind.Text, "item " + i, "Notepad", "t:item" + i, DateTime.Now.AddMinutes(-1 - i));
+            var model = new Model();
+            model.Refresh();
+            var panel = new PanelView(model, () => new SettingsView(model, TestApp.Value));
+            var host = new Window { Content = panel, Width = panel.Width, Height = panel.Height, Left = -20000, Top = -20000, ShowActivated = false, ShowInTaskbar = false, WindowStyle = WindowStyle.None };
+            host.Show();
+            try
+            {
+                List<Row> Rows() { Snapshots.Pump(0.2); return Visuals(panel).OfType<Row>().ToList(); }
+                List<string> Words(Row r) => Visuals(r).OfType<System.Windows.Controls.TextBlock>().Where(b => b.IsVisible).Select(b => b.Text).ToList();
+                Row Named(string name) => Rows().Single(r => Words(r).Contains(name));
+                var first = Rows();
+                Check(first.Count is > 5 and < 20, $"only the ones on screen: {first.Count}");
+                model.Reload();
+                Check(Rows().All(first.Contains), "nothing new: the same rows");
+                db.Upsert(ClipKind.Text, "just copied", null, "Notepad", "t:just");
+                model.Reload();
+                Check(Rows().Count(r => !first.Contains(r)) == 1, "a copy makes one row");
+                Check(Words(Named("just copied")).Contains("Ctrl+1") && Words(Named("item 0")).Contains("Ctrl+2") && !Words(Named("item 8")).Any(w => w.StartsWith("Ctrl")), "and the others move down one: " + string.Join("|", Words(Named("item 8"))));
+                Check(first.Contains(Named("item 0")) && Rows().Where(r => r.Background == UI.Ink).SequenceEqual(new[] { Named("item 0") }), "the selection stays with its item");
+
+                void Moving(params Transfer[] t) => model.SetTransfers(t.ToDictionary(_ => "t:item2"));
+                System.Windows.Controls.ProgressBar? Bar() => Rows().SelectMany(Visuals).OfType<System.Windows.Controls.ProgressBar>().SingleOrDefault();
+                Moving(new Transfer(10, 100, "Mac", true));
+                var bar = Bar();
+                Check(bar?.Value == 0.1, "a transfer shows how far it is");
+                Moving(new Transfer(50, 100, "Mac", true));
+                Check(Bar() == bar && bar!.Value == 0.5, "and moves on");
+                Moving();
+                Check(Bar() == null, "until it's done");
+
+                model.Delete(model.Clips[1]);
+                Check(Rows().All(r => !Words(r).Contains("item 0")) && Words(Named("item 1")).Contains("Ctrl+2"), "a delete closes the gap");
+                model.Query = "item 1";
+                Check(Words(Named("item 1")).Contains("Ctrl+1") && model.Clips.Count == 11, $"a search numbers its own from the top ({model.Clips.Count})");
+            }
+            finally { host.Close(); }
+        }),
+
+        ("nothing loads for a panel or a peek that's closed", () =>
+        {
+            using var db = new Db();
+            db.Upsert(ClipKind.Text, "one", null, "Notepad", "t:one");
+            var model = new Model { PanelOpen = () => false, PeekOpen = () => false };
+            model.Refresh();
+            Check(model.Clips.Count == 0 && model.Recent.Count == 0, "both closed");
+            model.Reset();
+            Check(model.Clips.Count == 1 && model.Recent.Count == 0, "the panel loads as it opens");
+        }),
+
+        ("a text the list has only the start of is previewed whole", () =>
+        {
+            using var db = new Db();
+            var text = string.Concat(Enumerable.Range(0, 6000).Select(i => "line " + i + "\n"));
+            db.Upsert(ClipKind.Text, text, null, "Notepad", "t:lines");
+            var model = new Model();
+            model.Refresh();
+            var clip = model.Clips.Single();
+            Check(clip.Cut && new Row(clip, 0, isSelected: false, model).ToolTip is string tip && tip.EndsWith("+ lines"), "the row knows there's more");
+            var panel = new PanelView(model, () => new SettingsView(model, TestApp.Value));
+            model.Previewing = true;
+            System.Windows.Controls.TextBox Preview() => Descendants(panel).OfType<PreviewPane>().SelectMany(Descendants).OfType<System.Windows.Controls.TextBox>().Single();
+            var box = Preview();
+            Check(box.Text == text, $"{box.Text.Length} of {text.Length} characters");
+            model.Reload();
+            Check(Preview() == box, "and stays as it is when the list reloads");
+        }),
+
         ("32-bit clipboard bitmaps from .NET apps become PNGs", () =>
         {
             foreach (var masks in new[] { false, true })
@@ -921,6 +1070,7 @@ static partial class Program
             {
                 model.Delete(model.Clips.Single(c => c.Text == "going"));
                 model.Query = "o";
+                model.Settle();
                 Check(model.Clips.All(c => c.Text != "going") && model.Recent.All(c => c.Text != "going"), "not shown again while the database is busy, so it can't be deleted twice");
                 Check(model.DeletesWaiting, "quitting now would wait for it");
             }
@@ -1018,7 +1168,7 @@ static partial class Program
             File.WriteAllText(old, "x");
             File.SetCreationTime(old, DateTime.Now.AddDays(-2));
             File.WriteAllText(Path.Combine(folder, "new.pdf"), "x");
-            Snapshots.Pump(6);   // the watcher re-checks for a missing folder every 5 s
+            Snapshots.Pump(3);   // the folder around it says so, and it's looked at a second later
             Check(seen.SequenceEqual(new[] { "new.pdf" }), "reported: " + string.Join(",", seen));
         }),
 
@@ -1164,7 +1314,7 @@ static partial class Program
             File.WriteAllText(restored, "x");
             File.SetCreationTime(restored, DateTime.Now.AddDays(-2));
             Thread.Sleep(50);
-            Snapshots.Pump(6);   // checked every 5 s
+            Snapshots.Pump(3);   // noticed at once, and looked at a second later
             File.WriteAllText(Path.Combine(folder, "new.png"), "x");
             for (var i = 0; i < 20 && seen.Count == 0; i++) Snapshots.Pump(0.5);   // the check runs off the UI thread: give a busy runner time
             Check(seen.SequenceEqual(new[] { "new.png" }), "reported: " + string.Join(",", seen)

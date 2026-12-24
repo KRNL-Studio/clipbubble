@@ -121,14 +121,14 @@ sealed class ProRecord
 
     public ProRecord Copy() => (ProRecord)MemberwiseClone();
 
-    public string ToJson() => Store.Json.Serialize(new Dictionary<string, object?>
+    public string ToJson() => Json.Write(new Dictionary<string, object?>
     {
         ["key"] = Key, ["instance"] = Instance, ["valid"] = Valid, ["checked"] = Checked, ["attempted"] = Attempted,
     });
 
     public static ProRecord Parse(string json)
     {
-        var d = Store.Json.Deserialize<Dictionary<string, object?>>(json) ?? new Dictionary<string, object?>();
+        var d = Json.Object(json) ?? new Dictionary<string, object?>();
         string? Text(string k) => d.TryGetValue(k, out var v) ? v as string : null;
         double? Number(string k)
         {
@@ -250,11 +250,11 @@ static class LicenseApi
 
     static (int? Status, Dictionary<string, object?>? Json) Send(Poster post, string baseUrl, string path, Dictionary<string, object?> body)
     {
-        if (post(baseUrl.TrimEnd('/') + "/licenses/" + path, Store.Json.Serialize(body)) is not { } got) return (null, null);
+        if (post(baseUrl.TrimEnd('/') + "/licenses/" + path, Json.Write(body)) is not { } got) return (null, null);
         Dictionary<string, object?>? json = null;
         if (!string.IsNullOrWhiteSpace(got.Body))
         {
-            try { json = Store.Json.Deserialize<Dictionary<string, object?>>(got.Body); }
+            try { json = Json.Object(got.Body); }
             catch (Exception e) when (e is ArgumentException or InvalidOperationException or FormatException) { }
         }
         return (got.Status, json);

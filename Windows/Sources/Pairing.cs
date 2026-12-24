@@ -218,7 +218,7 @@ sealed class Pairing
         string? phone = null;
         try
         {
-            var req = Store.Json.Deserialize<Dictionary<string, object>>(line);
+            var req = Json.Object(line);
             if (req != null && req.TryGetValue("code", out var got) && got is string given && SameCode(given)
                 && req.TryGetValue("key", out var k) && k is string key && req.TryGetValue("name", out var nm) && nm is string phoneName)
             {
@@ -244,7 +244,7 @@ sealed class Pairing
         }
         try
         {
-            var out_ = Encoding.UTF8.GetBytes(Store.Json.Serialize(reply) + "\n");
+            var out_ = Encoding.UTF8.GetBytes(Json.Write(reply) + "\n");
             stream.Write(out_, 0, out_.Length);
         }
         catch (IOException) { }
@@ -580,7 +580,7 @@ sealed class DirectPairing : IDisposable
         Identity = DirectIdentity.Open(directory, id);
         try { server = new DirectServer(Identity, Peers, name, sync); }
         catch { Identity.Dispose(); throw; }
-        try { discovery = new DirectMdns(Identity, name, server.Port); }
+        try { discovery = new DirectMdns(Identity, name, server.Port, () => Peers.All().Any(p => !Reached(p.Id))); }
         catch (Exception e) when (e is SocketException or NetworkInformationException)
         { SyncLog.Write("Direct discovery: " + e.Message); }
     }
@@ -595,7 +595,9 @@ sealed class DirectPairing : IDisposable
     public string CreateQrLink() => server.CreateQrLink(Pairing.Addresses());
 
     public DirectNearby[] NearbyDevices() => discovery?.Nearby() ?? Array.Empty<DirectNearby>();
-    public void RefreshNearby() => discovery?.Browse();
+    public void RefreshNearby() => discovery?.Look();
+    /// Whether a device is linked right now. The engine sets it.
+    public Func<string, bool> Reached = _ => false;
 
     /// Asked with the other device's id before linking one this PC hasn't linked. ClipBubble Pro sets it (Pro.cs).
     public static Func<string, bool> MayLink = _ => true;
@@ -634,6 +636,8 @@ sealed class DirectPairing : IDisposable
 
     internal async Task<DirectConnection> Connect(DirectPeer peer, CancellationToken token)
     {
+        // The answer may come too late for this try, but the next one has it.
+        RefreshNearby();
         if (NearbyDevices().FirstOrDefault(p => p.Id == peer.Id) is { } nearby)
         {
             if (nearby.Port == peer.Port)

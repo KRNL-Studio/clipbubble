@@ -26,7 +26,7 @@ static partial class Program
 
         public (int Status, string Body)? Post(string url, string json)
         {
-            Calls.Add((url, new System.Web.Script.Serialization.JavaScriptSerializer().Deserialize<Dictionary<string, object?>>(json)));
+            Calls.Add((url, Json.Object(json)!));
             return Answers.TryGetValue(url.Substring(url.LastIndexOf('/') + 1), out var a) ? a : null;
         }
     }
@@ -335,7 +335,7 @@ static partial class Program
                 var q = new Uri(p.Link).Query.TrimStart('?').Split('&').Select(kv => kv.Split('=')).ToDictionary(kv => kv[0], kv => Uri.UnescapeDataString(kv[1]));
                 using var c = new TcpClient("127.0.0.1", int.Parse(q["p"]));
                 var stream = c.GetStream();
-                var ask = Encoding.UTF8.GetBytes(Store.Json.Serialize(new Dictionary<string, object> { ["code"] = q["c"], ["key"] = PhoneKey, ["name"] = "Second iPhone" }) + "\n");
+                var ask = Encoding.UTF8.GetBytes(Json.Write(new Dictionary<string, object> { ["code"] = q["c"], ["key"] = PhoneKey, ["name"] = "Second iPhone" }) + "\n");
                 stream.Write(ask, 0, ask.Length);
                 var reply = new StreamReader(stream).ReadLine() ?? "";
                 Check(reply.Contains("Test PC already has a linked device"), reply);

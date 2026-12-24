@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
@@ -28,7 +29,7 @@ namespace ClipBubble;
 // MARK: - Model
 
 /// What changed in the model, so views redraw only the part they show.
-enum Change { Clips, Recent, Query, Filter, Selection, Previewing, ShowSettings, Unseen, Mascot, Prefs, Shown, Transfers, Sync, Upgrade }
+enum Change { Clips, Locked, Recent, Query, Filter, Selection, Previewing, ShowSettings, Unseen, Mascot, Prefs, Shown, Transfers, Sync, Upgrade }
 
 /// The app's state. Views subscribe to `Changed` and redraw the part named in it, like a SwiftUI ObservableObject.
 sealed class Model
@@ -58,8 +59,10 @@ sealed class Model
     string? upgrade;
     public Mascot Mascot { get; private set; } = Mascots.Active();
     public List<Mascot> AllMascots { get; private set; } = Mascots.All();
-    /// Reads happen here on the UI thread; every write goes through `Writer`.
+    /// Reads happen here on the UI thread, except searches; every write goes through `Writer`.
     public readonly Db Db = new();
+    readonly Finder finder = new();
+    readonly Dispatcher ui = Dispatcher.CurrentDispatcher;
     public readonly Writer Writer = new();
     /// Sync with ClipBubble on other machines; null until the app starts it.
     public Engine? Sync;
@@ -73,7 +76,8 @@ sealed class Model
     {
         var finished = Transfers.Keys.Any(h => !t.ContainsKey(h));
         Transfers = t;
-        if (finished) Refresh(); else Raise(Change.Transfers);
+        Raise(Change.Transfers);
+        if (finished) Refresh();
     }
 
     public void SyncChanged() => Raise(Change.Sync);
@@ -100,22 +104,59 @@ sealed class Model
         Selection = Clips.FirstOrDefault()?.Id;
     }
 
+    /// The whole list is quick to get. A search may have to look through all of history, so it runs on its own thread.
     public void Reload()
     {
+        finder.Stop();
+        (finding, counting) = (null, null);
         var kind = Store.ParseKind(Filter);
         var source = Filter switch { "shots" => "Screenshot", "downloads" => "Downloads", _ => null };
         var since = Tier.SinceHours;
-        Clips = Db.Clips(kind: kind, source: source, query: Query, sinceHours: since).Where(c => !deleting.Contains(c.Id)).ToList();
-        Locked = since is { } hours ? (int)Db.CountOlder(hours, kind, source, Query) : 0;
+        if (Query.Length > 0) { Find(kind, source, since); return; }
+        Locked = since is { } hours ? (int)Db.CountOlder(hours, kind, source) : 0;
+        Show(Db.List(kind: kind, source: source, sinceHours: since));
+    }
+
+    void Show(List<Clip> clips)
+    {
+        Clips = clips.Where(c => !deleting.Contains(c.Id)).ToList();
         if (Clips.Any(c => c.Origin.Length > 0)) Devices = Db.DeviceNames();
         if (!Clips.Any(c => c.Id == Selection)) selection = Clips.FirstOrDefault()?.Id;
         Thumbs.Prewarm(Clips.Take(40));
         Raise(Change.Clips);
     }
 
+    /// The search that shows next, and the count of what free hides, which takes longer.
+    Task<List<Clip>?>? finding;
+    Task<long?>? counting;
+
+    void Find(ClipKind? kind, string? source, double? since)
+    {
+        var (clips, older) = finder.Find(Query, kind, source, since);
+        (finding, counting) = (clips, older);
+        if (older == null) Locked = 0;
+        Then(clips, () => { if (finding == clips) Settle(); });
+        if (older != null) Then(older, () =>
+        {
+            if (counting != older || older.Result is not { } n) return;
+            Locked = (int)n;
+            Raise(Change.Locked);
+        });
+    }
+
+    void Then(Task task, Action act) => task.ContinueWith(_ => ui.BeginInvoke(act), TaskScheduler.Default);
+
+    /// Waits for the search that's still running, so a key like Enter acts on what was typed and not on the list from before.
+    public void Settle()
+    {
+        if (finding is not { } search) return;
+        finding = null;
+        if (search.GetAwaiter().GetResult() is { } clips) Show(clips);
+    }
+
     public void ReloadRecent()
     {
-        Recent = Db.Clips(limit: 3 + deleting.Count, sinceHours: Tier.SinceHours).Where(c => !deleting.Contains(c.Id)).Take(3).ToList();
+        Recent = Db.List(limit: 3 + deleting.Count, sinceHours: Tier.SinceHours).Where(c => !deleting.Contains(c.Id)).Take(3).ToList();
         Thumbs.Prewarm(Recent);
         Raise(Change.Recent);
     }
@@ -138,6 +179,7 @@ sealed class Model
 
     public void Move(int delta)
     {
+        Settle();
         if (Clips.Count == 0) return;
         var i = Math.Max(0, Clips.FindIndex(c => c.Id == Selection));
         Selection = Clips[Math.Min(Math.Max(i + delta, 0), Clips.Count - 1)].Id;
@@ -187,10 +229,35 @@ sealed class Model
         ? "Another app is using ClipBubble's history right now. Try again in a moment."
         : e.Message;
 
+    /// Whether the panel and the peek are up. Each loads as it opens, so nothing is loaded for one nobody can see.
+    public Func<bool> PanelOpen = () => true, PeekOpen = () => true;
+
     public void Refresh()
     {
-        Reload();
-        ReloadRecent();
+        if (PanelOpen()) Reload();
+        if (PeekOpen()) ReloadRecent();
+    }
+}
+
+/// Searches on a thread and a connection of its own, so typing never waits for a long history. Each search stops the
+/// one before it.
+sealed class Finder
+{
+    Search? search;   // one search at a time uses it
+    Task last = Task.CompletedTask;
+    int asked;
+
+    public void Stop() => Interlocked.Increment(ref asked);
+
+    /// The clips, and with `hours` the count of older ones. Null results were stopped.
+    public (Task<List<Clip>?> Clips, Task<long?>? Older) Find(string query, ClipKind? kind, string? source, double? hours)
+    {
+        var mine = Interlocked.Increment(ref asked);
+        bool Stopped() => Volatile.Read(ref asked) != mine;
+        var clips = last.ContinueWith(_ => Stopped() ? null : (search ??= new Search(new Db())).Find(query, kind, source, hours, Stopped), TaskScheduler.Default);
+        var older = hours is { } h ? clips.ContinueWith(found => Stopped() || found.IsFaulted ? null : search!.Older(query, kind, source, h, Stopped), TaskScheduler.Default) : null;
+        last = older ?? (Task)clips;
+        return (clips, older);
     }
 }
 
@@ -870,18 +937,49 @@ sealed class BubbleView : Grid
 
 // MARK: - Rows
 
-sealed record RowItem(Clip Clip, int Index, bool Last, Model Model);
+/// An item's place in the list. It stays, and so does its row, while reloads leave the item as it was.
+sealed class RowItem
+{
+    public readonly Clip Clip;
+    public readonly Model Model;
+    public int Index { get; private set; }
+    public bool Last { get; private set; }
+    public event Action? Moved;
+
+    public RowItem(Clip clip, int index, bool last, Model model) { Clip = clip; Index = index; Last = last; Model = model; }
+
+    public void Move(int index, bool last)
+    {
+        if (index == Index && last == Last) return;
+        (Index, Last) = (index, last);
+        Moved?.Invoke();
+    }
+
+    /// What screen readers call it.
+    public override string ToString() => Clip.Kind == ClipKind.Image ? "Image" : Store.Head(Clip.Text, 200);
+}
 
 /// What the lazy list creates for each visible item. The list's 6 pt padding lives on the first and last rows,
 /// so it scrolls with them as SwiftUI's does.
 sealed class RowHost : Decorator
 {
+    RowItem? item;
+
     public RowHost() => DataContextChanged += (_, _) =>
     {
-        if (DataContext is not RowItem r) { Child = null; return; }
-        Margin = new Thickness(6, r.Index == 0 ? 6 : 0, 6, r.Last ? 6 : 1);
+        if (item != null) item.Moved -= Place;
+        item = DataContext as RowItem;
+        if (item is not { } r) { Child = null; return; }
+        r.Moved += Place;
         Child = new Row(r.Clip, r.Index, r.Clip.Id == r.Model.Selection, r.Model);
+        Place();
     };
+
+    void Place()
+    {
+        Margin = new Thickness(6, item!.Index == 0 ? 6 : 0, 6, item.Last ? 6 : 1);
+        ((Row)Child).Number(item.Index);
+    }
 }
 
 /// One history item: tile, title, source and age, and the Ctrl+N hint for the first nine.
@@ -892,6 +990,7 @@ sealed class Row : Border
     bool selected;
     TextBlock? hint;
     readonly TextBlock title, subtitle;
+    readonly StackPanel trailing = new() { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
     readonly bool peek;
     readonly StackPanel side = new() { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
     Point? down;
@@ -918,23 +1017,16 @@ sealed class Row : Border
         Grid.SetColumn(title, 1);
         grid.Children.Add(title);
 
-        var trailing = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
         subtitle = UI.Label("", 11, UI.Muted);
         subtitle.MaxWidth = peek ? 46 : 108;
         subtitle.Margin = new Thickness(6, 0, 6, 0);
         subtitle.VerticalAlignment = VerticalAlignment.Center;
         trailing.Children.Add(subtitle);
         trailing.Children.Add(side);
-        if (index is >= 0 and < 9)
-        {
-            hint = UI.Label($"Ctrl+{index + 1}", 11, UI.Tertiary, FontWeights.Medium);
-            hint.Margin = new Thickness(6, 0, 0, 0);
-            hint.VerticalAlignment = VerticalAlignment.Center;
-            trailing.Children.Add(hint);
-        }
         Grid.SetColumn(trailing, 2);
         grid.Children.Add(trailing);
         Child = grid;
+        Number(index);
         Selected = isSelected;
 
         // An image's size is known once its thumbnail has decoded.
@@ -950,7 +1042,7 @@ sealed class Row : Border
             var p = e.GetPosition(this);
             if (Math.Abs(p.X - d.X) < 4 && Math.Abs(p.Y - d.Y) < 4) return;
             down = null;
-            DragDrop.DoDragDrop(this, DragData(), DragDropEffects.Copy);
+            if (DragData() is { } data) DragDrop.DoDragDrop(this, data, DragDropEffects.Copy);
         };
         MouseLeftButtonUp += (_, _) =>
         {
@@ -958,20 +1050,44 @@ sealed class Row : Border
             down = null;
             model.Pick(clip, !Keyboard.Modifiers.HasFlag(ModifierKeys.Alt));
         };
-        // Built on each right-click: what it offers depends on transfers and links at that moment.
-        ContextMenu = UI.Menu();
+        // One menu for all rows, filled on each right-click: what it offers depends on transfers and links at that moment.
+        ContextMenu = menu ??= UI.Menu();
         ContextMenuOpening += (_, _) => { ContextMenu.Items.Clear(); Fill(ContextMenu); };
-        UpdateTransfer();
+        Update();
 
         // Panel rows follow the keyboard selection and transfers; peek rows (index -1) are never selected.
         if (index < 0) return;
         Action<Change> follow = what =>
         {
             if (what == Change.Selection) Selected = clip.Id == model.Selection;
-            else if (what == Change.Transfers) UpdateTransfer();
+            else if (what == Change.Clips || what == Change.Transfers && moving != Moving) Update();
         };
-        Loaded += (_, _) => model.Changed += follow;
+        Loaded += (_, _) =>
+        {
+            model.Changed -= follow;
+            model.Changed += follow;
+            Selected = clip.Id == model.Selection;   // it may have been made before the panel was shown
+            Update();
+        };
         Unloaded += (_, _) => model.Changed -= follow;
+    }
+
+    [ThreadStatic] static ContextMenu? menu;
+
+    /// Shows or hides the shortcut for its place in the list.
+    public void Number(int index)
+    {
+        if (index is < 0 or >= 9) { if (hint != null) hint.Visibility = Visibility.Collapsed; return; }
+        if (hint == null)
+        {
+            hint = UI.Label("", 11, UI.Muted, FontWeights.Medium);
+            hint.Margin = new Thickness(6, 0, 0, 0);
+            hint.VerticalAlignment = VerticalAlignment.Center;
+            trailing.Children.Add(hint);
+        }
+        hint.Text = $"Ctrl+{index + 1}";
+        hint.Visibility = Visibility.Visible;
+        hint.Foreground = selected ? UI.Secondary : UI.Muted;
     }
 
     bool Selected
@@ -986,17 +1102,24 @@ sealed class Row : Border
         }
     }
 
-    /// A synced item still on another machine gets a Get button; one moving shows its progress and a stop button.
-    void UpdateTransfer()
+    Transfer? Moving => model.Transfers.TryGetValue(clip.Hash, out var t) ? t : null;
+    Transfer? moving;   // the one on show
+
+    /// The age, and what's on its right: a synced item still on another machine gets a Get button; one moving shows
+    /// its progress and a stop button.
+    void Update()
     {
-        side.Children.Clear();
         var age = UI.Ago(clip.Created);
         var source = clip.Origin.Length > 0 ? DeviceName : clip.Source;
         subtitle.Text = peek || clip.Remote || string.IsNullOrWhiteSpace(source) ? age :
             Store.Head(source, 12) + (source.Length > 12 ? "…" : "") + "  " + age;
+        var before = moving;
+        moving = Moving;
         ToolTip = Subtitle();
-        if (model.Transfers.TryGetValue(clip.Hash, out var t))
+        if (moving is { } t)
         {
+            if (before != null) { ((ProgressBar)side.Children[0]).Value = t.Fraction; return; }
+            side.Children.Clear();
             side.Children.Add(new ProgressBar { Width = 44, Height = 4, Value = t.Fraction, Maximum = 1, VerticalAlignment = VerticalAlignment.Center, Foreground = UI.AccentBrush, Background = UI.White(0.1), BorderThickness = new Thickness(0) });
             var stop = UI.Icon(UI.Close, 10, UI.Secondary);
             stop.Margin = new Thickness(6, 0, 0, 0);
@@ -1005,13 +1128,15 @@ sealed class Row : Border
             stop.MouseLeftButtonUp += (_, e) => { e.Handled = true; model.Sync?.CancelTransfer(clip.Hash); };
             side.Children.Add(stop);
         }
-        else if (clip.Remote)
+        else if (clip.Remote && (before != null || side.Children.Count == 0))
         {
+            side.Children.Clear();
             var get = new Border { CornerRadius = new CornerRadius(5), Background = UI.Wash, Padding = new Thickness(8, 2, 8, 2), Cursor = Cursors.Hand, ToolTip = "Download it from the other machine" };
             get.Child = UI.Label("Get", 11, UI.Ink, FontWeights.Medium);
             get.MouseLeftButtonUp += (_, e) => { e.Handled = true; model.Sync?.Get(clip.Hash); };
             side.Children.Add(get);
         }
+        else if (!clip.Remote) side.Children.Clear();
     }
 
     string DeviceName => model.Devices.TryGetValue(clip.Origin, out var n) ? n : "other machine";
@@ -1019,7 +1144,7 @@ sealed class Row : Border
     void Fill(ContextMenu menu)
     {
         void Add(string title, Action act) { var item = new MenuItem { Header = title }; item.Click += (_, _) => act(); menu.Items.Add(item); }
-        var moving = model.Transfers.ContainsKey(clip.Hash);
+        var moving = Moving != null;
         if (clip.Remote)
         {
             if (!moving) Add("Get from " + DeviceName, () => model.Sync?.Get(clip.Hash));
@@ -1043,9 +1168,35 @@ sealed class Row : Border
     }
 
     /// Only the start of the text matters for a row, so long copies don't slow the list.
-    string Head => Store.Head(clip.Text, 20_000);
+    string Head => Store.Head(clip.Text, Db.Start);
 
-    string FirstLine => Head.Split('\n', '\r').FirstOrDefault(l => !string.IsNullOrWhiteSpace(l))?.Trim() ?? "";
+    static readonly char[] breaks = { '\n', '\r' };
+
+    string FirstLine
+    {
+        get
+        {
+            var text = Head;
+            for (int from = 0, end; from < text.Length; from = end + 1)
+            {
+                end = text.IndexOfAny(breaks, from) is >= 0 and var at ? at : text.Length;
+                if (text.Substring(from, end - from).Trim() is { Length: > 0 } line) return line;
+            }
+            return "";
+        }
+    }
+
+    /// How many lines have anything on them.
+    static int Lines(string text)
+    {
+        var (count, blank) = (0, true);
+        foreach (var c in text)
+        {
+            if (c == '\n') blank = true;
+            else if (blank && c != '\r') { blank = false; count++; }
+        }
+        return count;
+    }
 
     string Title()
     {
@@ -1064,7 +1215,7 @@ sealed class Row : Border
 
     string Subtitle()
     {
-        if (model.Transfers.TryGetValue(clip.Hash, out var t))
+        if (moving is { } t)
             return $"{(t.Sending ? "Sending to" : "Getting from")} {t.Peer} · {UI.Size(t.Done)} of {UI.Size(t.Total)}";
         var parts = new List<string> { clip.Source, UI.Ago(clip.Created) };
         if (clip.Origin.Length > 0) parts.Insert(0, DeviceName);
@@ -1073,13 +1224,14 @@ sealed class Row : Border
         else if (clip.Kind == ClipKind.Text)
         {
             var head = Head;
-            var lines = head.Split('\n').Count(l => l.Trim('\r').Length > 0);
-            if (lines > 1) parts.Add(clip.Text.Length > head.Length ? $"{lines}+ lines" : $"{lines} lines");
+            var lines = Lines(head);
+            if (lines > 1) parts.Add(clip.Cut || clip.Text.Length > head.Length ? $"{lines}+ lines" : $"{lines} lines");
         }
         return string.Join(" · ", parts);
     }
 
-    DataObject DragData()
+    /// Null when it was deleted a moment ago.
+    DataObject? DragData()
     {
         if (!clip.Remote && (clip.ImagePath ?? clip.Paths.FirstOrDefault()) is { } p && File.Exists(p))
         {
@@ -1087,7 +1239,7 @@ sealed class Row : Border
             data.SetFileDropList(new System.Collections.Specialized.StringCollection { p });
             return data;
         }
-        return new DataObject(DataFormats.UnicodeText, clip.Text);
+        return model.Db.Whole(clip) is { } whole ? new DataObject(DataFormats.UnicodeText, whole.Text) : null;
     }
 }
 
@@ -1118,12 +1270,15 @@ sealed class Tile : Border
         {
             // SF Symbols' text.alignleft: four rounded lines, heavier than the Fluent glyph.
             Background = UI.Wash;
-            var lines = new Canvas { Width = 12, Height = 10, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
-            foreach (var (y, w) in new[] { (0.75, 12.0), (3.6, 8.0), (6.4, 12.0), (9.25, 7.0) })
-                lines.Children.Add(new Line { X1 = 0.75, X2 = w - 0.75, Y1 = y, Y2 = y, Stroke = UI.Muted, StrokeThickness = 1.5, StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round });
-            Child = lines;
+            Child = new System.Windows.Shapes.Path
+            {
+                Data = lines, Width = 12, Height = 10, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
+                Stroke = UI.Muted, StrokeThickness = 1.5, StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round,
+            };
         }
     }
+
+    static readonly Geometry lines = Geometry.Parse("M0.75,0.75 H11.25 M0.75,3.6 H7.25 M0.75,6.4 H11.25 M0.75,9.25 H6.25");
 
     void Symbol(string glyph, Color tint, double angle = 0)
     {
@@ -1196,7 +1351,14 @@ sealed class PanelView : Grid
         filterRow.Children.Add(tab);
         Add(filterRow, 1);
         list = LazyList();
+        list.ItemsSource = rows;
         listArea.Children.Add(list);
+        var clipboard = UI.Icon(UI.Clipboard, 26, UI.Muted);
+        clipboard.HorizontalAlignment = nothing.HorizontalAlignment = HorizontalAlignment.Center;
+        nothing.Margin = new Thickness(0, 8, 0, 0);
+        empty.Children.Add(clipboard);
+        empty.Children.Add(nothing);
+        listArea.Children.Add(empty);
         // Below the list, the row that stands in for history free doesn't show.
         var listColumn = new Grid();
         listColumn.RowDefinitions.Add(new RowDefinition());
@@ -1215,6 +1377,7 @@ sealed class PanelView : Grid
             switch (what)
             {
                 case Change.Clips: RenderRows(); break;
+                case Change.Locked: locked.Update(); break;
                 case Change.Selection: Select(); break;
                 case Change.Filter: backToTop = true; RenderFilters(); break;
                 case Change.Query:
@@ -1269,6 +1432,7 @@ sealed class PanelView : Grid
         scroller.AppendChild(new FrameworkElementFactory(typeof(ItemsPresenter)));
         box.Template = new ControlTemplate(typeof(ListBox)) { VisualTree = scroller };
         VirtualizingPanel.SetIsVirtualizing(box, true);
+        VirtualizingPanel.SetVirtualizationMode(box, VirtualizationMode.Recycling);
         VirtualizingPanel.SetScrollUnit(box, ScrollUnit.Pixel);
         var item = new Style(typeof(ListBoxItem));
         item.Setters.Add(new Setter(Control.TemplateProperty, new ControlTemplate(typeof(ListBoxItem)) { VisualTree = new FrameworkElementFactory(typeof(ContentPresenter)) }));
@@ -1278,8 +1442,12 @@ sealed class PanelView : Grid
         return box;
     }
 
+    string? shownFilter;
+
     void RenderFilters()
     {
+        if (shownFilter == model.Filter) return;
+        shownFilter = model.Filter;
         filters.Children.Clear();
         foreach (var (tag, title) in Model.Filters)
         {
@@ -1298,41 +1466,59 @@ sealed class PanelView : Grid
     /// A new search or filter shows its results from the top; a delete or a new clip keeps the list where it was.
     bool backToTop;
 
+    /// What an empty list says.
+    readonly TextBlock nothing = UI.Label("", 13, UI.Muted);
+    readonly StackPanel empty = new() { HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+
     void RenderRows()
     {
-        listArea.Children.Clear();
-        listArea.Children.Add(list);
-        list.ItemsSource = model.Clips.Select((c, i) => new RowItem(c, i, i == model.Clips.Count - 1, model)).ToList();
+        Fill(model.Clips);
         locked.Update();
         if (backToTop && list.Items.Count > 0) list.ScrollIntoView(list.Items[0]);
         backToTop = false;
-        if (model.Clips.Count == 0)
+        nothing.Text = model.Query.Length == 0 ? "Copy anything — it lands here" : "No matches";
+        empty.Visibility = model.Clips.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        ShowPreview();
+    }
+
+    ObservableCollection<RowItem> rows = new();
+
+    /// Changes only the rows that differ, so a copy that arrives makes one row instead of drawing them all again.
+    void Fill(List<Clip> clips)
+    {
+        var next = clips.ToDictionary(c => c.Id);
+        var same = new HashSet<long>(rows.Where(r => next.TryGetValue(r.Clip.Id, out var c) && c == r.Clip).Select(r => r.Clip.Id));
+        if (rows.Count + clips.Count - 2 * same.Count > 20)   // mostly different: a new list is quicker than many small changes
         {
-            var empty = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
-            var icon = UI.Icon(UI.Clipboard, 26, UI.Muted);
-            icon.HorizontalAlignment = HorizontalAlignment.Center;
-            empty.Children.Add(icon);
-            var text = UI.Label(model.Query.Length == 0 ? "Copy anything — it lands here" : "No matches", 13, UI.Muted);
-            text.Margin = new Thickness(0, 8, 0, 0);
-            text.HorizontalAlignment = HorizontalAlignment.Center;
-            empty.Children.Add(text);
-            listArea.Children.Add(empty);
+            rows = new(clips.Select((c, i) => new RowItem(c, i, i == clips.Count - 1, model)));
+            list.ItemsSource = rows;
             return;
         }
-        ShowPreview();
+        for (var i = rows.Count - 1; i >= 0; i--) if (!same.Contains(rows[i].Clip.Id)) rows.RemoveAt(i);
+        for (var i = 0; i < clips.Count; i++)
+        {
+            if (i == rows.Count || rows[i].Clip.Id != clips[i].Id) rows.Insert(i, new RowItem(clips[i], i, i == clips.Count - 1, model));
+            else rows[i].Move(i, i == clips.Count - 1);
+        }
+        while (rows.Count > clips.Count) rows.RemoveAt(clips.Count);
     }
 
     /// Rows repaint their own highlight; the list only scrolls.
     void Select()
     {
-        if (list.ItemsSource is List<RowItem> items && items.FirstOrDefault(r => r.Clip.Id == model.Selection) is { } sel) list.ScrollIntoView(sel);
+        if (rows.FirstOrDefault(r => r.Clip.Id == model.Selection) is { } sel) list.ScrollIntoView(sel);
         ShowPreview();
     }
 
+    PreviewPane? preview;
+
     void ShowPreview()
     {
-        foreach (var old in listArea.Children.OfType<PreviewPane>().ToList()) listArea.Children.Remove(old);
-        if (model.Previewing && model.Selected is { } sel) listArea.Children.Add(new PreviewPane(sel));
+        var clip = model.Previewing ? model.Selected : null;
+        if (preview?.Item == clip) return;
+        if (preview != null) listArea.Children.Remove(preview);
+        preview = clip == null ? null : new PreviewPane(clip, model.Db.Whole(clip)?.Text);
+        if (preview != null) listArea.Children.Add(preview);
     }
 
     FrameworkElement Footer()
@@ -1379,8 +1565,12 @@ sealed class PreviewPane : Border
     static string Shown(string text) =>
         text.Length > 100_000 ? Store.Head(text, 100_000) + "\n\n… the rest is too long to preview, but it pastes in full" : text;
 
-    public PreviewPane(Clip clip)
+    public readonly Clip Item;
+
+    /// `text` is all of the clip's text when the list has only its start.
+    public PreviewPane(Clip clip, string? text = null)
     {
+        Item = clip;
         Background = new SolidColorBrush(Color.FromRgb(0x0F, 0x0E, 0x0D));
         if (clip.ImagePath is { } p) Child = new Thumb(p, 1400, fit: true) { Margin = new Thickness(12), Background = Brushes.Transparent };
         else if (clip.Paths is { Length: > 0 } paths)
@@ -1402,7 +1592,7 @@ sealed class PreviewPane : Border
             // (a 100,000-character preview took about 0.5 s to appear, now about 0.2 s).
             Child = new TextBox
             {
-                Text = Shown(clip.Text), IsReadOnly = true, BorderThickness = new Thickness(0), Background = Brushes.Transparent, Foreground = UI.Primary,
+                Text = Shown(text ?? clip.Text), IsReadOnly = true, BorderThickness = new Thickness(0), Background = Brushes.Transparent, Foreground = UI.Primary,
                 FontFamily = new FontFamily("Cascadia Mono, Consolas"), FontSize = 12, TextWrapping = TextWrapping.Wrap, Padding = new Thickness(14),
                 VerticalScrollBarVisibility = ScrollBarVisibility.Hidden,
             };
@@ -2006,9 +2196,10 @@ sealed class App : Application
         ShutdownMode = ShutdownMode.OnExplicitShutdown;
         var pro = ProLaunch.Install();
         pro.Changed += () => Dispatcher.BeginInvoke(new Action(model.Refresh));
+        model.PanelOpen = () => panel.IsVisible;
+        model.PeekOpen = () => peek.IsVisible || bubbleHover || peekHover;
         DirectServer.RefusedForLimit = _ => Dispatcher.BeginInvoke(new Action(() => { if (!panel.IsVisible) ShowPanel(); model.Upgrade = "devices"; }));
         model.Writer.Write(db => db.Prune());   // storage only: lists already leave out anything older than 7 days
-        model.Refresh();
 
         face = new BubbleView(model);
         bubble = new FloatingWindow(64, 64, keyable: false) { Content = face, Opacity = HideBubble ? 0 : IdleAlpha };
@@ -2036,12 +2227,13 @@ sealed class App : Application
         model.PrefsChanged = () => { SyncScreenshots(); SyncDownloads(); ImportFolders(); };
         model.ShowError = (title, reason) => Modal(() => Alert.Show(panel, title, reason, "OK", cancel: null));
 
-        capture = new Capture(model.Writer, copied => { if (copied) { ShowBubble(); Captured(); } else RefreshLists(); });
+        capture = new Capture(model.Writer, copied => { if (copied) { ShowBubble(); Captured(); } else model.Refresh(); });
         StartSync();
         SyncScreenshots();
         SyncDownloads();
         ImportFolders();
         After(8, ImportFolders);
+        After(4, () => Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(Prepare)));
         Every(3600, () => { model.Writer.Write(db => db.Prune()); ImportFolders(); });
 
         messages = new HwndSource(new HwndSourceParameters("ClipBubble messages") { ParentWindow = new IntPtr(-3) });
@@ -2068,7 +2260,7 @@ sealed class App : Application
         LinkedDevices.DirectIds = () => sync.Direct?.Peers.All().Select(p => p.Id) ?? Enumerable.Empty<string>();
         sync.Apply = c => Dispatcher.BeginInvoke(new Action(() => ApplySynced(c)));
         // Many items arrive at once when a link first reconciles: one refresh covers them all.
-        sync.Received = () => { if (Interlocked.Exchange(ref receivedPending, 1) == 0) Dispatcher.BeginInvoke(new Action(() => { receivedPending = 0; RefreshLists(); })); };
+        sync.Received = () => { if (Interlocked.Exchange(ref receivedPending, 1) == 0) Dispatcher.BeginInvoke(new Action(() => { receivedPending = 0; model.Refresh(); })); };
         sync.New = () => { if (Interlocked.Exchange(ref newPending, 1) == 0) Dispatcher.BeginInvoke(new Action(() => { newPending = 0; Captured(); })); };
         sync.Status = () => Dispatcher.BeginInvoke(new Action(model.SyncChanged));
         sync.Transfers = t => Dispatcher.BeginInvoke(new Action(() => model.SetTransfers(t)));
@@ -2279,6 +2471,8 @@ sealed class App : Application
     {
         if (c.Remote) { model.Sync?.Get(c.Hash); return; }
         var target = panel.IsVisible ? pasteTarget : Win.GetForegroundWindow();
+        if (model.Db.Whole(c) is not { } whole) { model.ShowError("Couldn't copy that", "It was deleted a moment ago."); return; }
+        c = whole;
         // Files that came from another machine go on with their paths here: that copy still moves this item up.
         Recorder.Expect(Recorder.CaptureHash(c), c.Hash);
         if (Board.Write(c) is { } why) { model.ShowError("Couldn't copy that", why); return; }
@@ -2308,6 +2502,7 @@ sealed class App : Application
             if (e.Key == Key.Escape && (Keyboard.FocusedElement as FrameworkElement)?.Tag is not SettingsView.Recording) { model.ShowSettings = false; e.Handled = true; }
             return;
         }
+        Clip? Chosen() { model.Settle(); return model.Selected; }
         var ctrl = Keyboard.Modifiers.HasFlag(ModifierKeys.Control);
         var alt = Keyboard.Modifiers.HasFlag(ModifierKeys.Alt);
         var key = e.Key == Key.System ? e.SystemKey : e.Key;
@@ -2316,17 +2511,18 @@ sealed class App : Application
         {
             case Key.Down: model.Move(1); break;
             case Key.Up: model.Move(-1); break;
-            case Key.Enter: if (model.Selected is { } c) Pick(c, !alt); break;
+            case Key.Enter: if (Chosen() is { } c) Pick(c, !alt); break;
             case Key.Tab: model.CycleFilter(Keyboard.Modifiers.HasFlag(ModifierKeys.Shift) ? -1 : 1); break;
             case Key.Escape:
                 if (model.Previewing) model.Previewing = false;
                 else if (model.Query.Length > 0) model.Query = "";
                 else HidePanel();
                 break;
-            case Key.Delete when ctrl: if (model.Selected is { } d) model.Delete(d); break;   // not Ctrl+Backspace: that deletes a word in the search box
-            case Key.Y when ctrl: model.Previewing = !model.Previewing; break;
+            case Key.Delete when ctrl: if (Chosen() is { } d) model.Delete(d); break;   // not Ctrl+Backspace: that deletes a word in the search box
+            case Key.Y when ctrl: model.Settle(); model.Previewing = !model.Previewing; break;
             case >= Key.D1 and <= Key.D9 when ctrl:
                 var n = key - Key.D1;
+                model.Settle();
                 if (n < model.Clips.Count) Pick(model.Clips[n], !alt);
                 break;
             default: e.Handled = false; break;
@@ -2443,7 +2639,7 @@ sealed class App : Application
     {
         if (!pulseOnly)
         {
-            RefreshLists();
+            model.Refresh();
             if (!panel.IsVisible) model.Unseen++;
         }
         pulse = true;
@@ -2453,13 +2649,6 @@ sealed class App : Application
         pulseWork = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1.1) };
         pulseWork.Tick += (_, _) => { pulseWork.Stop(); pulse = false; RefreshMood(); RestBubble(); };
         pulseWork.Start();
-    }
-
-    /// History changed, but there's nothing new to announce.
-    void RefreshLists()
-    {
-        model.ReloadRecent();
-        if (panel.IsVisible) model.Reload();
     }
 
     bool BubbleNeeded => panel.IsVisible || peek.IsVisible || bubbleHover || pulse || dragging || pressed;
@@ -2520,6 +2709,18 @@ sealed class App : Application
 
     // MARK: Panel
 
+    /// Loads and lays out the panel once while nothing is going on, so the first open doesn't wait for fonts, pictures
+    /// and code that's never run before.
+    void Prepare()
+    {
+        if (panel.IsVisible) return;
+        model.Reload();
+        var card = (FrameworkElement)panel.Content;
+        card.Measure(new Size(panel.Width, panel.Height));
+        card.Arrange(new Rect(0, 0, panel.Width, panel.Height));
+        card.UpdateLayout();
+    }
+
     void Toggle() { if (panel.IsVisible) HidePanel(); else ShowPanel(); }
 
     /// Opens the panel anchored to the bubble's corner, growing toward the screen center.
@@ -2567,7 +2768,8 @@ sealed class App : Application
         peekWork = new DispatcherTimer { Interval = TimeSpan.FromSeconds(want ? 0.3 : 0.2) };
         peekWork.Tick += (_, _) => { peekWork.Stop(); if (want) ShowPeek(); else HidePeek(); };
         peekWork.Start();
-        if (want) SetAlpha(1); else RestBubble();
+        if (want) { model.ReloadRecent(); SetAlpha(1); }   // now, so its pictures are ready when it shows
+        else RestBubble();
     }
 
     void PlacePeek()
@@ -2600,7 +2802,6 @@ sealed class App : Application
     {
         // Re-check at show time: a click may have opened the panel while this was scheduled.
         if (peek.IsVisible || panel.IsVisible || dragging || !(bubbleHover || peekHover)) return;
-        model.ReloadRecent();
         model.Unseen = 0;
         UI.Fade(peek, 0, 0, from: 0);
         peek.Show();
